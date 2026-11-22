@@ -1,0 +1,34 @@
+{
+  "task_id": "S1-T03",
+  "angle": "conformance",
+  "reviewer_model": "opus-5.5-high",
+  "git_sha": "2f58e9367e3fc69b",
+  "coverage_summary": {
+    "lines_pct": 99.5085,
+    "regions_pct": 99.2897,
+    "functions_pct": 100.0,
+    "branches_pct": null
+  },
+  "bugs_logged": [],
+  "verdict": "FAIL",
+  "findings": [
+    {
+      "id": "S1-T03-CONF-R2-001",
+      "severity": "P0",
+      "file": "crates/lzma2-rs/src/lzma2.rs",
+      "line": 671,
+      "summary": "Regression: the streaming fast decoder corrupts valid liblzma streams when the dictionary wraps and output is consumed in small pieces",
+      "evidence": "The LzmaData fast loop (lzma2.rs:671-725 → lzma.rs:1064 decode_fast / :1611 decode_fast_fallback) mishandles dictionary wrap. With dict ≤32 KiB, output buffers of 777-8192 B and input chunks ≥1000 B, 49 of 525 decodes of C-encoded preset-6 XZ with CHECK_NONE (libtiff's default) are bad, and 22 of those return Ok with wrong bytes. Example: /tmp/rev-conf-conf-codec-2/xznone_k3_d32768.xz (`xz -t` valid; 1,000,000 B, --lzma2=dict=32KiB, check None) with in=4096/out=777 returns Ok, first wrong byte at offset 556346. Raw LZMA2 with dict 4-8 KiB: 6 of 42 bad. One-shot decompress/decode_to_vec are correct. libtiff scanline reads (small occ, whole strip as input) on small-dict LZMA strips would hit this.",
+      "remediation": "Fix the wrap handling in the fast path (bound copies by the distance to the dict end and to the output end), or fall back to the scalar path near wrap. Add a streaming small-output/small-dict differential test against liblzma."
+    },
+    {
+      "id": "S1-T03-CONF-R2-002",
+      "severity": "P3",
+      "file": "crates/lzma2-rs/src/xz.rs",
+      "line": 1043,
+      "summary": "Residuals: intentional 256 MiB dict cap; test gaps",
+      "evidence": "Dict props 36/37/40 are still rejected (intentional; presets ≤64 MiB are unaffected). The oracle tests have no dict-wrap or small-output streaming cases, which is how R2-001 was missed. Round-1 fixes verified: SyncFlush/FullFlush 540/540 against C; reserved check IDs decode by default like liblzma flags=0; input during a pending flush returns InvalidOptions; oracle tests now fail when liblzma is missing. Clean: 2177/2177 cross checks; 30000 mutants with 0 divergence and 0 panics; dict-wrap matrix (Rust encode → C decode) 531/532, the one failure being R2-001.",
+      "remediation": "Add dict-wrap and small-output streaming tests."
+    }
+  ]
+}

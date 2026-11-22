@@ -1,0 +1,15 @@
+{
+  "task_id": "S0-T01",
+  "angle": "coverage",
+  "reviewer_model": "hydrogen-l-tf-xhigh",
+  "git_sha": "72791361e66bc146",
+  "coverage_summary": {
+    "lines_pct": 99.7534,
+    "regions_pct": 99.6882,
+    "functions_pct": 100.0,
+    "branches_pct": null
+  },
+  "bugs_logged": [],
+  "verdict": "PASS",
+  "findings": []
+}

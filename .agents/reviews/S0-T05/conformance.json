@@ -1,0 +1,34 @@
+{
+  "task_id": "S0-T05",
+  "angle": "conformance",
+  "reviewer_model": "opus-5.5-high",
+  "git_sha": "72791361e66bc146",
+  "coverage_summary": {
+    "lines_pct": 100.0,
+    "regions_pct": 99.7768,
+    "functions_pct": 100.0,
+    "branches_pct": null
+  },
+  "bugs_logged": [],
+  "verdict": "PASS",
+  "findings": [
+    {
+      "id": "S0-T05-CONF-001",
+      "severity": "P3",
+      "file": "crates/c-variadic-abi/src/printf.rs",
+      "line": 466,
+      "summary": "The `L` (long double) length modifier is still rejected",
+      "evidence": "`libtiff_rs_vsnprintf_probe(buf, n, \"%Lf\", (long double)1.5)` returns -1, while glibc prints `1.500000`. All earlier P1/P2 conformance findings are resolved, which was re-checked as follows. By hand: the Win64 fixed=2/3 trampolines build a FlatStackVaList slot (trampoline.rs:131-142, 285-295); Win-ARM64 spills x2/x3..x7 contiguously below the caller's sp (:217-232, :367-382); AAPCS64 fixed=3 sets gr_offs=-40 with x3 at gr_top-40 (:311-327); Darwin frame records are set up with `mov x29, sp`. All five ABIs now implement fixed=2 and fixed=3, and the trampolines are called through variadic fn pointers on every CI leg (variadic_tests.rs:404-412). Empirically, a differential fuzz of 1,000,000 random `%[-+ #0][w][.p][hh|h|l|ll|z]{diuoxXfFeEgGcs}` cases against glibc snprintf on this host (varying cap 0..5 and 512, NULL/Latin-1/UTF-8 `%s`, ±0/Inf/NaN/subnormal/DBL_MAX doubles) gave 0 mismatches.",
+      "remediation": "Accept `L` with f/e/g/a (on x86_64 SysV it needs reading 80-bit x87 values from the overflow area; on Win64/AArch64-Darwin `long double` is a double), or document it as an intentional divergence."
+    },
+    {
+      "id": "S0-T05-CONF-002",
+      "severity": "P3",
+      "file": "crates/c-variadic-abi/src/printf.rs",
+      "line": 1,
+      "summary": "Three intentional output differences from glibc snprintf are undocumented",
+      "evidence": "Found by the fuzz and confirmed directly: (1) `%#g`/`%#G` when rounding carries into a new decade. For 999999.5, glibc 2.x prints `1.e+06` but C99 7.19.6.1 requires the trailing zeros to be kept; the Rust output `1.00000e+06` is the C99-correct one, so glibc is non-conforming here. (2) `%a`/`%A` when rounding carries: Rust `0x1p+368` vs glibc `0x2p+367`. C99 leaves the leading hex digit unspecified, so both are valid. (3) `%p` with `+`, space, `#`, `0` or precision (undefined behaviour in C): glibc applies them and Rust ignores them. libtiff error-handler text could differ from a glibc-linked libtiff in these corner cases.",
+      "remediation": "Document these choices in printf.rs module docs and, if desired, in a known-divergence list. No code change required."
+    }
+  ]
+}

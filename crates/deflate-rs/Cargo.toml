@@ -1,0 +1,19 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "deflate-rs"
+description = "Pure-Rust RFC 1950/1951/1952 zlib and libdeflate-equivalent codec for libtiff-rs-experimental"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+tiff-simd = { path = "../tiff-simd" }
+
+[dev-dependencies]
+diff-harness = { path = "../diff-harness" }
+
+[lints]
+workspace = true

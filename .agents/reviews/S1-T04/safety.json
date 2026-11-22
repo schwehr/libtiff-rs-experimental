@@ -1,0 +1,34 @@
+{
+  "task_id": "S1-T04",
+  "angle": "safety",
+  "reviewer_model": "gemini-4-neon-xhigh",
+  "git_sha": "2f58e9367e3fc69b",
+  "coverage_summary": {
+    "lines_pct": 99.5085,
+    "regions_pct": 99.2897,
+    "functions_pct": 100.0,
+    "branches_pct": null
+  },
+  "bugs_logged": [],
+  "verdict": "FAIL",
+  "findings": [
+    {
+      "id": "SAFE-S1T04-R2-001",
+      "severity": "P1",
+      "file": "crates/jbig1-rs/src/decode.rs",
+      "line": 1088,
+      "summary": "Unbudgeted at_moves vector growth in read_one_sde bypasses max_alloc_bytes (including decode_t85_strip)",
+      "evidence": "Round-1 findings SAFE-S1T04-001, 003, 004, and all three original SAFE-S1T04-002 vectors (sdes skeleton, peak 2-layer accounting, cumulative COMMENT accounting) are verified fixed. However, in `read_one_sde` (crates/jbig1-rs/src/decode.rs:1056-1089), each `marker::ATMOVE` pushes a `ParsedAtMove` (8 B) into `at_moves` without calling `try_account_alloc` until `SDNORM`/`SDRST` returns to `decode.rs:285` (and sorts `at_moves` at `:1025` first, allocating a sort scratch buffer). Empirically verified in both debug and `--release`: with `max_alloc_bytes = 1024`, an 800,022-byte stream of 100,000 valid `ATMOVE` markers (`FF 06 00 00 00 00 00 00`) allocates 1,048,632 B (`1024x` cap) before returning `Err(MissingStripeTerminator)` (never hitting `max_alloc_bytes`), and 1,848,632 B (`1805x` cap, including sort scratch) when followed by `SDNORM`. On `decode_t85_strip(&s, 16, 16)` (`strict_cap = 65,600 B`), allocation peaks at 1,048,632 B (`16.0x` cap) on EOF and 1,848,632 B (`28.2x` cap) with `SDNORM`.",
+      "remediation": "Call `try_account_alloc(alloc_used, core::mem::size_of::<ParsedAtMove>(), limits.max_alloc_bytes)?;` immediately before `at_moves.push(...)` at `crates/jbig1-rs/src/decode.rs:1088`, and remove the duplicate `at_moves` / `ScdPayload::Owned` charges at `decode.rs:274-285` that are already accounted incrementally inside `read_one_sde`."
+    },
+    {
+      "id": "SAFE-S1T04-R2-002",
+      "severity": "P3",
+      "file": "crates/jbig1-rs/src/template.rs",
+      "line": 198,
+      "summary": "Unchecked row_off + (x >> 3) addition overflow in public BitPlane::{get, get_in_bounds, set}",
+      "evidence": "Most SAFE-S1T04-005 public API panics are fixed, but `BitPlane::get` (`crates/jbig1-rs/src/template.rs:198`), `BitPlane::get_in_bounds` (`:211`), and `BitPlane::set` (`:226`) still compute `row_off + (ux >> 3)` / `row_off + (x >> 3)` with unchecked addition after `checked_mul(self.stride)`. Empirically verified: a caller-constructed `BitPlane { width: 100, height: 100, stride: usize::MAX, data: vec![] }` panics in debug (`attempt to add with overflow`) on `.get(8, 1)`, `.get_in_bounds(8, 1)`, and `.set(8, 1, 1)` (wraps harmlessly to `None` in release).",
+      "remediation": "Replace `row_off + (ux >> 3)` and `row_off + (x >> 3)` with `row_off.checked_add(...)` at `crates/jbig1-rs/src/template.rs:198, 211, 226`."
+    }
+  ]
+}

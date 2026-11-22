@@ -1,0 +1,47 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/c-variadic-abi",
+    "crates/tiff-simd",
+    "crates/diff-harness",
+    "crates/deflate-rs",
+    "crates/zstd-rs",
+    "crates/lzma2-rs",
+    "crates/jbig1-rs",
+    "crates/jpeg-rs",
+    "crates/webp-rs",
+    "crates/lerc-rs",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/google/libtiff-rs-experimental"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+missing_docs = "warn"
+rust_2018_idioms = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+cast_lossless = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+panic = "unwind"

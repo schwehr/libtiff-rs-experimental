@@ -1,0 +1,19 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "webp-rs"
+description = "Pure-Rust RIFF WebP (VP8 lossy, SharpYUV, VP8L lossless, ALPH) codec for libtiff-rs-experimental"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+tiff-simd = { path = "../tiff-simd" }
+
+[dev-dependencies]
+diff-harness = { path = "../diff-harness" }
+
+[lints]
+workspace = true

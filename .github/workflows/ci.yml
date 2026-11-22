@@ -1,0 +1,204 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+name: libtiff-rs-experimental CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.95.0"
+
+jobs:
+  hygiene-and-coverage:
+    name: Hygiene, >99% Coverage & Differential Oracle (Debian Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pin Rust ${{ env.RUST_VERSION }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+          components: clippy, rustfmt, llvm-tools-preview
+      - name: Install LLVM 21 & C reference libs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ca-certificates curl gnupg pkg-config libtiff-dev libgeotiff-dev python3-coverage
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm-21.list
+          sudo apt-get update && sudo apt-get install -y clang-21 llvm-21
+      - name: Format, Clippy, Licenses, Python & Rust >99% Coverage
+        env:
+          COVERAGE_FILE: /tmp/libtiff_rs_py.coverage
+        run: |
+          rustc --version | grep -F "1.95.0"
+          cargo fmt --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace --offline
+          python3 -m coverage run --branch --source=scripts --omit='scripts/tests/*' -m unittest discover -s scripts/tests -v
+          python3 -m coverage report --show-missing --fail-under=99.01
+          python3 scripts/check_licenses.py
+          python3 scripts/check_coverage.py
+
+  linux-debian-fedora-alpine:
+    name: Linux Matrix (${{ matrix.distro }} / ${{ matrix.arch }} / ${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: debian
+            arch: x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            rustflags: "-C relocation-model=pic -C link-arg=-Wl,-z,relro,-z,now"
+          - distro: debian
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            rustflags: "-C relocation-model=pic -C link-arg=-Wl,-z,relro,-z,now"
+          - distro: fedora
+            arch: x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            rustflags: "-C relocation-model=pic -C link-arg=-Wl,-z,relro,-z,now"
+          - distro: fedora
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            rustflags: "-C relocation-model=pic -C link-arg=-Wl,-z,relro,-z,now"
+          - distro: alpine
+            arch: x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            rustflags: "-C target-feature=-crt-static -C relocation-model=pic -C link-arg=-Wl,-z,relro,-z,now"
+          - distro: alpine
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            rustflags: "-C target-feature=-crt-static -C relocation-model=pic -C link-arg=-Wl,-z,relro,-z,now"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, verify ELF security/versioning, & test cdylib + staticlib in ${{ matrix.distro }}
+        run: |
+          docker build -f docker/${{ matrix.distro }}/Dockerfile -t libtiff-rs-${{ matrix.distro }} .
+          docker run --rm libtiff-rs-${{ matrix.distro }} sh -c '
+            set -euo pipefail
+            rustc --version | grep -F "1.95.0"
+            RUSTFLAGS="${{ matrix.rustflags }}" cargo test --workspace --offline --target "${{ matrix.target }}"
+            LIBTIFF_REAL_CC=clang LIBTIFF_VERSION_SCRIPT=/src/include/c_tests/variadic_abi.map \
+              RUSTFLAGS="${{ matrix.rustflags }} -C linker=/src/scripts/versioned_cc.sh" \
+              cargo build -p c-variadic-abi --offline --target "${{ matrix.target }}"
+            SO_PATH="target/${{ matrix.target }}/debug/libc_variadic_abi.so"
+            python3 scripts/check_abi_symbols.py "${SO_PATH}" include/c_tests/variadic_abi.map
+            make -C include/c_tests CC=clang LIB_DIR="/src/target/${{ matrix.target }}/debug" OUT_DIR=/tmp/c_tests_dyn run
+            STATIC_A="target/${{ matrix.target }}/debug/libc_variadic_abi.a"
+            test -f "${STATIC_A}"
+            clang -std=c11 -Wall -Wextra -Werror include/c_tests/variadic_abi_test.c "${STATIC_A}" -lpthread -ldl -lm -o /tmp/vtest_static
+            /tmp/vtest_static
+          '
+
+  windows-11-and-2011:
+    name: Windows 11 Dynamic CRT (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2022
+          - target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+          - target: x86_64-pc-windows-gnu
+            runner: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pin Rust ${{ env.RUST_VERSION }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+          targets: ${{ matrix.target }}
+      - name: Build & Test Dynamic CRT + C Variadic ABI (${{ matrix.target }})
+        env:
+          RUSTFLAGS: "-C target-feature=-crt-static"
+          LIBTIFF_ORACLE_OPTIONAL: "1"
+        run: |
+          cargo build -p c-variadic-abi --workspace --offline --target ${{ matrix.target }}
+          cargo test --workspace --offline --target ${{ matrix.target }}
+
+  windows-2011-nt61-smoke:
+    name: Windows 2011 (NT 6.1 / x86_64-win7-windows-msvc) Import Check
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned nightly with rust-src for Tier-3 win7 build-std
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-15
+          components: rust-src
+      - name: Build x86_64-win7-windows-msvc cdylib & verify NT 6.1 imports
+        run: |
+          cargo build -p c-variadic-abi --target x86_64-win7-windows-msvc -Zbuild-std=std,panic_unwind
+          python scripts/check_win2011_imports.py target/x86_64-win7-windows-msvc/debug/c_variadic_abi.dll
+
+  macos-universal2:
+    name: Recent macOS (${{ matrix.target }}) & Universal2
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            clang_arch: arm64
+            run_prefix: ""
+            oracle_optional: "0"
+          - target: x86_64-apple-darwin
+            clang_arch: x86_64
+            run_prefix: "arch -x86_64"
+            oracle_optional: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pin Rust ${{ env.RUST_VERSION }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: Install Homebrew libtiff & libgeotiff oracles
+        run: |
+          brew install libtiff libgeotiff
+      - name: Build, Test & Verify Universal2 + @rpath + C ABI
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-install_name,@rpath/libc_variadic_abi.dylib"
+          DYLD_FALLBACK_LIBRARY_PATH: "/opt/homebrew/lib:/usr/local/lib"
+          LIBTIFF_ORACLE_OPTIONAL: ${{ matrix.oracle_optional }}
+        run: |
+          cargo test --workspace --offline --target ${{ matrix.target }}
+          clang -arch ${{ matrix.clang_arch }} -std=c11 -Wall -Wextra -Werror \
+            include/c_tests/variadic_abi_test.c \
+            -Ltarget/${{ matrix.target }}/debug -lc_variadic_abi \
+            -Wl,-rpath,"$(pwd)/target/${{ matrix.target }}/debug" -lm -o /tmp/vtest
+          ${{ matrix.run_prefix }} /tmp/vtest
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            cargo build -p c-variadic-abi --offline --target x86_64-apple-darwin
+            lipo -create \
+              target/aarch64-apple-darwin/debug/libc_variadic_abi.dylib \
+              target/x86_64-apple-darwin/debug/libc_variadic_abi.dylib \
+              -output /tmp/libc_variadic_abi_universal.dylib
+            lipo -info /tmp/libc_variadic_abi_universal.dylib
+            otool -D /tmp/libc_variadic_abi_universal.dylib | grep -F "@rpath/libc_variadic_abi.dylib"
+            otool -L /tmp/libc_variadic_abi_universal.dylib
+          fi
+
+  release-perf-gate:
+    name: Release SIMD Throughput Gate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+      - run: |
+          cargo run --release --offline -p tiff-simd --example simd_bench -- --check

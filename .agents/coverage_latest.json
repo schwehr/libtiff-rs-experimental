@@ -1,0 +1,245 @@
+{
+  "crates/c-variadic-abi": {
+    "lines": {
+      "count": 843,
+      "covered": 843,
+      "percent": 100.0
+    },
+    "regions": {
+      "count": 1344,
+      "covered": 1341,
+      "percent": 99.7768
+    },
+    "functions": {
+      "count": 74,
+      "covered": 74,
+      "percent": 100.0
+    },
+    "branches": {
+      "count": 0,
+      "covered": 0,
+      "percent": 0.0
+    }
+  },
+  "crates/deflate-rs": {
+    "lines": {
+      "count": 6892,
+      "covered": 6845,
+      "percent": 99.318
+    },
+    "regions": {
+      "count": 10081,
+      "covered": 9997,
+      "percent": 99.1667
+    },
+    "functions": {
+      "count": 273,
+      "covered": 273,
+      "percent": 100.0
+    },
+    "branches": {
+      "count": 0,
+      "covered": 0,
+      "percent": 0.0
+    }
+  },
+  "crates/diff-harness": {
+    "lines": {
+      "count": 269,
+      "covered": 268,
+      "percent": 99.6283
+    },
+    "regions": {
+      "count": 419,
+      "covered": 416,
+      "percent": 99.284
+    },
+    "functions": {
+      "count": 33,
+      "covered": 33,
+      "percent": 100.0
+    },
+    "branches": {
+      "count": 0,
+      "covered": 0,
+      "percent": 0.0
+    }
+  },
+  "crates/jbig1-rs": {
+    "lines": {
+      "count": 3189,
+      "covered": 3180,
+      "percent": 99.7178
+    },
+    "regions": {
+      "count": 4865,
+      "covered": 4831,
+      "percent": 99.3011
+    },
+    "functions": {
+      "count": 163,
+      "covered": 163,
+      "percent": 100.0
+    },
+    "branches": {
+      "count": 0,
+      "covered": 0,
+      "percent": 0.0
+    }
+  },
+  "crates/jpeg-rs": {
+    "lines": {
+      "count": 9973,
+      "covered": 9931,
+      "percent": 99.5789
+    },
+    "regions": {
+      "count": 15942,
+      "covered": 15808,
+      "percent": 99.1595
+    },
+    "functions": {
+      "count": 359,
+      "covered": 359,
+      "percent": 100.0
+    },
+    "branches": {
+      "count": 0,
+      "covered": 0,
+      "percent": 0.0
+    }
+  },
+  "crates/lerc-rs": {
+    "lines": {
+      "count": 7425,
+      "covered": 7377,
+      "percent": 99.3535
+    },
+    "regions": {
+      "count": 11310,
+      "covered": 11222,
+      "percent": 99.2219
+    },
+    "functions": {
+      "count": 363,
+      "covered": 363,
+      "percent": 100.0
+    },
+    "branches": {
+      "count": 0,
+      "covered": 0,
+      "percent": 0.0
+    }
+  },
+  "crates/lzma2-rs": {
+    "lines": {
+      "count": 5918,
+      "covered": 5865,
+      "percent": 99.1044
+    },
+    "regions": {
+      "count": 8649,
+      "covered": 8579,
+      "percent": 99.1907
+    },
+    "functions": {
+      "count": 262,
+      "covered": 262,
+      "percent": 100.0
+    },
+    "branches": {
+      "count": 0,
+      "covered": 0,
+      "percent": 0.0
+    }
+  },
+  "crates/tiff-simd": {
+    "lines": {
+      "count": 6537,
+      "covered": 6532,
+      "percent": 99.9235
+    },
+    "regions": {
+      "count": 13363,
+      "covered": 13336,
+      "percent": 99.7979
+    },
+    "functions": {
+      "count": 288,
+      "covered": 288,
+      "percent": 100.0
+    },
+    "branches": {
+      "count": 0,
+      "covered": 0,
+      "percent": 0.0
+    }
+  },
+  "crates/webp-rs": {
+    "lines": {
+      "count": 8303,
+      "covered": 8257,
+      "percent": 99.446
+    },
+    "regions": {
+      "count": 13439,
+      "covered": 13330,
+      "percent": 99.1889
+    },
+    "functions": {
+      "count": 278,
+      "covered": 278,
+      "percent": 100.0
+    },
+    "branches": {
+      "count": 0,
+      "covered": 0,
+      "percent": 0.0
+    }
+  },
+  "crates/zstd-rs": {
+    "lines": {
+      "count": 6200,
+      "covered": 6178,
+      "percent": 99.6452
+    },
+    "regions": {
+      "count": 9982,
+      "covered": 9899,
+      "percent": 99.1685
+    },
+    "functions": {
+      "count": 309,
+      "covered": 309,
+      "percent": 100.0
+    },
+    "branches": {
+      "count": 0,
+      "covered": 0,
+      "percent": 0.0
+    }
+  },
+  "workspace_total": {
+    "lines": {
+      "count": 55549,
+      "covered": 55276,
+      "percent": 99.5085
+    },
+    "regions": {
+      "count": 89394,
+      "covered": 88759,
+      "percent": 99.2897
+    },
+    "functions": {
+      "count": 2402,
+      "covered": 2402,
+      "percent": 100.0
+    },
+    "branches": {
+      "count": 0,
+      "covered": 0,
+      "percent": 0.0
+    },
+    "branches_measured": false
+  }
+}

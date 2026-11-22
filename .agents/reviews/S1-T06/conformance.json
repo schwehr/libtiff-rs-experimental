@@ -1,0 +1,52 @@
+{
+  "task_id": "S1-T06",
+  "angle": "conformance",
+  "reviewer_model": "opus-5.5-high",
+  "git_sha": "2f58e9367e3fc69b",
+  "coverage_summary": {
+    "lines_pct": 99.5085,
+    "regions_pct": 99.2897,
+    "functions_pct": 100.0,
+    "branches_pct": null
+  },
+  "bugs_logged": [],
+  "verdict": "FAIL",
+  "findings": [
+    {
+      "id": "S1-T06-CONF-R2-001",
+      "severity": "P2",
+      "file": "crates/webp-rs/src/sharpyuv.rs",
+      "line": 182,
+      "summary": "SharpYUV is still not bit-exact with libsharpyuv on smooth gradients",
+      "evidence": "266 of 300 now match SharpYuvConvert (was 0/60). The mismatches are only on gradient and sinusoid images (28 and 6), max diff 15, in Y and UV. The result is identical with libsharpyuv forced to its C path, so this is a real Rust divergence (`target2/release/h sharp 300 17`, iteration 33, 27x58). The oracle test uses a single 96x96 edge image (differential_oracle.rs:614-700). Sharp YUV now defaults to off, as libwebp does.",
+      "remediation": "Match libsharpyuv's iteration and convergence rules and its fixed-point update order. Add gradient and sinusoid images to the oracle test."
+    },
+    {
+      "id": "S1-T06-CONF-R2-002",
+      "severity": "P2",
+      "file": "crates/webp-rs/src/vp8.rs",
+      "line": 2031,
+      "summary": "Truncated VP8 partitions are still accepted where libwebp returns NOT_ENOUGH_DATA",
+      "evidence": "7 of 400 chunk truncations decode in Rust while libwebp returns status 7, and 118 of 6000 fuzz cases are accepted by Rust only, mostly status 7 (/tmp/rev-conf-conf-codec-4/repro2/vp8_truncated_accepted.webp).",
+      "remediation": "Apply libwebp's br->eof_ semantics on every partition and fail the decode when the bool decoder runs past the end."
+    },
+    {
+      "id": "S1-T06-CONF-R2-003",
+      "severity": "P2",
+      "file": "crates/webp-rs/src/vp8.rs",
+      "line": 1446,
+      "summary": "Residual VP8 decode-core divergence on two streams that libwebp's C and SSE2 paths agree on",
+      "evidence": "2 of 50 checked fuzz output diffs disagree with libwebp, whose C and SSE2 paths agree with each other: repro2/vp8_residual_diff_a.webp (6x31, the whole Y plane of MB(0,0) differs) and vp8_residual_diff_b.webp (16 V pixels in one MB). These are mutated streams and the root cause is not isolated. The other 48 diffs were libwebp SSE2-vs-C artifacts, and Rust matches the C path in all of them.",
+      "remediation": "Find the root cause with the two reproducers, likely a token/partition edge case or a coefficient clamp, and add them as regression vectors."
+    },
+    {
+      "id": "S1-T06-CONF-R2-004",
+      "severity": "P3",
+      "file": "crates/webp-rs/src/lib.rs",
+      "line": 1,
+      "summary": "Minor API differences; every Round-1 P0/P1 is verified fixed",
+      "evidence": "In RGB mode Rust skips ALPH, so a corrupt ALPH still returns Ok where libwebp fails (repro2/alph_corrupt_rgb_ignored.webp). Bare VP8/VP8L without RIFF is rejected; libwebp accepts it, but libtiff always writes RIFF. BUG-SPEC-001 has been removed as recommended. Round-1 fixes verified: lossless C→Rust 800/800 and Rust→C 390/390 (Select tie fixed); 800 encodes with 0 panics or C rejections; lossy libwebp→Rust 1200/1200 byte-exact including fancy and non-fancy upsampling and raw YUV; libtiff COMPRESSION_WEBP strips 17/17; IDCT i16 wrapping with 0 panics in 10k fuzz cases; container items fixed. Forced Scalar, SSE4.1 and AVX2 give identical results.",
+      "remediation": "Decode ALPH in RGB mode for validation; optionally accept bare VP8/VP8L."
+    }
+  ]
+}

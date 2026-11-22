@@ -1,0 +1,19 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "lzma2-rs"
+description = "Pure-Rust XZ container and LZMA2 codec for libtiff-rs-experimental"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+tiff-simd = { path = "../tiff-simd" }
+
+[dev-dependencies]
+diff-harness = { path = "../diff-harness" }
+
+[lints]
+workspace = true

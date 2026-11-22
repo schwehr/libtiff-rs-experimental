@@ -1,0 +1,14 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+/target/
+**/*.profraw
+**/*.profdata
+**/*.gcno
+**/*.gcda
+/fuzz/corpus/
+/fuzz/artifacts/
+__pycache__/
+*.pyc
+.agents/tmp/
+include/c_tests/build/

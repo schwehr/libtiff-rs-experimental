@@ -1,0 +1,52 @@
+{
+  "task_id": "S1-T01",
+  "angle": "performance",
+  "reviewer_model": "fable-5.2-xhigh",
+  "git_sha": "2f58e9367e3fc69b",
+  "coverage_summary": {
+    "lines_pct": 99.5085,
+    "regions_pct": 99.2897,
+    "functions_pct": 100.0,
+    "branches_pct": null
+  },
+  "bugs_logged": [],
+  "verdict": "FAIL",
+  "findings": [
+    {
+      "id": "PERF-S1T01-R2-001",
+      "severity": "P1",
+      "file": "crates/deflate-rs/src/libdeflate.rs",
+      "line": 3128,
+      "summary": "LibdeflateCompressor at levels 10-12 returns Ok with a zlib stream that does not decode to the input (found while benchmarking; outside the performance angle).",
+      "evidence": "On 3 of my 12 inputs (the hold-outs art8, waves8 and f32p3), 9 of 144 dataset x level cases: zlib, libdeflate and deflate_rs::zlib_decompress all reject the level 10-12 output with an Adler-32 / data-check error, and on waves8 the decoded bytes differ from the source from offset 1,505,075. Levels 1-9 round-trip on all 12 inputs. The output is deterministic (a fresh compressor gives the same bytes), and for each input there is a prefix length at which it starts: 2,124,920 B (art8), 1,523,695 B (waves8, levels 11-12) and 2,102,192 B (f32p3); one byte shorter round-trips. Levels 10-12 are the new near-optimal path (tokenize_near_optimal, line 3128); I did not look for the cause. Reported to the conformance reviewer in board post #109. Reproducers (inputs and bad outputs): /usr/local/google/home/schwehr/.gemini/jetski/brain/58918567-d83d-43c4-bca6-a24dd9277f4f/scratch/stage1a/r2-repro. The level 10-12 timings on these inputs therefore do not count as passes. Setup: AMD EPYC 7B13 (x86-64 only), rustc 1.95.0, workspace release profile, pinned to the least-busy cores, Rust and C batches alternated sample by sample, minimum over 5-25 samples (3 for calls longer than 1 s), two independent runs; a range is min..max over the runs. Ratios are Rust throughput divided by C throughput on the same bytes; the gate is 0.90. Twelve inputs, capped at 3 MiB: the three round-1 inputs (raster8, dem16, elf) and nine hold-outs that were not used in round 1: three real images after TIFF Predictor 2 (photo8, art8, waves8), the photo without predictor, a 16-bit raster after Predictor 2, a float raster after Predictor 3, C header text, random bytes, and a second synthetic raster at a different size and seed. C side: zlib 1.3.2, libdeflate 1.23, zstd 1.5.7, liblzma 5.8.4. Every stream was cross-decoded before timing. Not measured: aarch64, TIFF strip/tile throughput end to end. Causes are from reading the code, not a profiler. Harness and logs: /usr/local/google/home/schwehr/.gemini/jetski/brain/58918567-d83d-43c4-bca6-a24dd9277f4f/scratch/codecbench2 (r2_*.txt, r2f_*.txt); inputs: /usr/local/google/home/schwehr/.gemini/jetski/brain/58918567-d83d-43c4-bca6-a24dd9277f4f/scratch/stage1a/make_inputs.py.",
+      "remediation": "Find and fix the corruption in the level 10-12 path, and add a differential round-trip test at every level 1-12 on multi-megabyte real-image inputs (the round-trip tests evidently did not cover inputs of this size at these levels)."
+    },
+    {
+      "id": "PERF-S1T01-R2-002",
+      "severity": "P2",
+      "file": "crates/deflate-rs/src/libdeflate.rs",
+      "line": 576,
+      "summary": "Whole-buffer inflate is still 11%-31% slower than libdeflate on 8 of the 9 hold-out inputs (0.69-0.89), although it reaches 0.89-0.92 on the round-1 inputs.",
+      "evidence": "LibdeflateDecompressor::zlib_decompress against libdeflate, decoding zlib level-6 streams: round-1 inputs raster8 0.92 (587 vs 637 MB/s), dem16 0.89, elf 0.90-0.91; hold-outs photo8 0.87, art8 0.89-0.91, waves8 0.69-0.71 (2.6 vs 3.7 GB/s), photoraw 0.88, u16 0.87, f32p3 0.89, text 0.82, random 0.80-0.82, second synthetic raster 0.92. Level-1 and libdeflate level-12 streams give the same picture (0.84-0.93 and 0.70-0.91 on hold-outs). Round 1 measured 0.48-0.57, so this is a large improvement that stops just short of the gate on real data; the two synthetic rasters are the only inputs clearly above 0.90. The streaming path is fixed: ZlibDecoder is 1.1-6.2x of zlib's inflate at both 64 KiB and row-sized (3072 B) output, and zlib_decompress is 1.1-3.8x of uncompress.",
+      "remediation": "Profile the fast loop (decode_block_symbols_fast_inner, line 576) on the hold-out inputs, in particular long-match copies (waves8) and text; gate on real-image inputs, not only on the synthetic rasters."
+    },
+    {
+      "id": "PERF-S1T01-R2-003",
+      "severity": "P2",
+      "file": "crates/deflate-rs/src/libdeflate.rs",
+      "line": 2316,
+      "summary": "Incompressible input is compressed 15%-54% slower than C: LibdeflateCompressor 0.46-0.69 of libdeflate at levels 6-12, ZlibEncoder 0.84-0.85 of zlib at levels 6 and 9.",
+      "evidence": "2 MiB of random bytes, output size equal to C's in every case. LibdeflateCompressor: level 6 44 vs 95 MB/s (0.46-0.48), level 9 44 vs 89 MB/s (0.50-0.51), level 12 29 vs 42 MB/s (0.69); level 1 is 15x faster than libdeflate. ZlibEncoder: level 6 39.8 vs 47.0 MB/s (0.85), level 9 0.84-0.85, level 1 0.91-0.92. On the 11 compressible inputs ZlibEncoder is 0.91-1.45 at levels 1, 6 and 9 (round 1: 0.75-0.90 on rasters) and LibdeflateCompressor levels 1-9 are 0.92 or better, so the round-1 encoder findings are otherwise fixed. Noisy 16-bit imagery and already-compressed payloads are close to incompressible.",
+      "remediation": "Detect incompressible regions early at levels 2-12 (as level 1 evidently does) and emit stored blocks without running the full match search; do the same in ZlibEncoder."
+    },
+    {
+      "id": "PERF-S1T01-R2-004",
+      "severity": "P2",
+      "file": "crates/deflate-rs/src/libdeflate.rs",
+      "line": 1030,
+      "summary": "On a smooth-gradient image LibdeflateCompressor levels 6 and 9 write 29% and 39% more bytes than libdeflate at the same level while running 3x and 13x faster.",
+      "evidence": "waves8 (1920x1200 real image, Predictor 2): level 6 output 28.9% larger than libdeflate's at 379 vs 123 MB/s; level 9 output 38.5% larger at 220 vs 16 MB/s; level 1 6.1% larger. C header text is 7.9% (level 1) and 6.6% (level 6) larger. On the other inputs the size difference is within 5%. The speed ratios for these rows are therefore not like for like: the encoder is doing much less search than libdeflate does at that level on highly compressible data. I did not identify which heuristic is responsible (candidates: choose_match_min_length at line 1030 and the per-chunk parameter switch near line 2368). As in round 1, I count a size gap above 10% under the >10% rule; this is a judgment call.",
+      "remediation": "Compare match statistics against libdeflate on waves8 at levels 6 and 9 and restore the search depth on highly compressible data; add an output-size check (within a few percent of libdeflate per level) to the differential tests."
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "task_id": "S0-T06",
+  "angle": "coverage",
+  "reviewer_model": "hydrogen-l-tf-xhigh",
+  "git_sha": "72791361e66bc146",
+  "coverage_summary": {
+    "lines_pct": 99.7534,
+    "regions_pct": 99.6882,
+    "functions_pct": 100.0,
+    "branches_pct": null
+  },
+  "bugs_logged": [],
+  "verdict": "PASS",
+  "findings": [
+    {
+      "id": "COV-S0T06-001",
+      "severity": "P3",
+      "file": "crates/tiff-simd/src/color.rs",
+      "line": 288,
+      "summary": "Remaining uncovered crate lines across tiff-simd and diff-harness are mathematically or architecturally unreachable",
+      "evidence": "With checksum.rs at 116/116 lines (100.0%) and 227/227 regions (100.0%), predictor.rs at 785/785 lines (100.0%), swab.rs at 191/191 lines (100.0%), and diff-harness oracle.rs at 155/155 lines (100.0%) and 257/257 regions (100.0%), crates/tiff-simd achieves 1316/1321 lines (99.6215%), 2399/2406 regions (99.7091%), and 74/74 functions (100.0%), while crates/diff-harness achieves 268/269 lines (99.6283%), 416/419 regions (99.284%), and 33/33 functions (100.0%). The remaining 6 unexecuted lines across the workspace are clamp_u8 <0 / >255 branches on u8 RGB inputs (color.rs:288,290), non-AVX2 cached SimdLevel arms on an AVX2 host (lib.rs:58,59,61), and Unix non-null Drop handle guard (dynlib.rs:166).",
+      "remediation": "No action required; all practical paths, 5-table YCbCr differential checks, and assertions exceed 99.0%."
+    }
+  ]
+}

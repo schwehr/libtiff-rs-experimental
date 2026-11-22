@@ -1,0 +1,34 @@
+{
+  "task_id": "S0-T05",
+  "angle": "performance",
+  "reviewer_model": "fable-5.2-xhigh",
+  "git_sha": "72791361e66bc146",
+  "coverage_summary": {
+    "lines_pct": 99.7534,
+    "regions_pct": 99.6882,
+    "functions_pct": 100.0,
+    "branches_pct": null
+  },
+  "bugs_logged": [],
+  "verdict": "PASS",
+  "findings": [
+    {
+      "id": "PERF-S0T05-001",
+      "severity": "P3",
+      "file": "crates/c-variadic-abi/src/printf.rs",
+      "line": 244,
+      "summary": "The formatter is allocation-free, bounded and O(precision), but still 1.2x-1.9x slower than glibc snprintf on typical libtiff messages (2.6x-3.5x for plain literals and %g).",
+      "evidence": "crates/c-variadic-abi is unchanged since round 2; re-measured at this digest with the same results within noise. Through libtiff_rs_vsnprintf_probe: 0 heap allocations for every format tried; vsnprintf(buf, 16, \"%*d\", 50000000, 1) takes about 2 microseconds with no heap use (glibc 2.5 ms); \"%.10s\" on a 1 MiB string takes 41-46 ns (glibc 29 ns); output is byte-identical to glibc on all 12 formats. Remaining gap against glibc snprintf into a 512-byte buffer, four runs: 59-character literal 53-54 ns vs 16-21 ns (2.6-3.5x); \"%d\" 40-44 vs 34 ns (1.2-1.3x); \"%u\" 56-57 vs 38 ns (1.5x); \"%s\" 37-44 vs 27 ns (1.4-1.6x); \"%s: Bad value %u for \\\"%s\\\" tag\" 130-134 vs 77-78 ns (1.7x); \"%s: Read error at scanline %u; got %lld bytes, expected %lld\" 190-191 vs 106 ns (1.8x); \"    %3lu: [%8llu, %8llu]\\n\" 134-142 vs 103-115 ns (1.2-1.4x); \"%08x %5d %-5d|%c\" 149-153 vs 116-118 ns (1.3x); \"%.15g %f %e\" 719-781 vs 413-423 ns (1.7-1.9x); \"%g\" 371-395 vs 115 ns (3.2-3.4x); \"%.2f\" 126-138 vs 183-185 ns (0.7x, faster); \"%p\" 38-39 vs 34 ns (1.1x). Likely contributors, from reading the code rather than profiling: the literal scan is a byte-at-a-time `position` (line 255); every piece goes through `dyn ByteSink` and `dyn VaArgSource` calls; format_radix_buf divides by a runtime base per digit (lines 499-503); each float conversion zero-fills one or two 1 KiB StackWriter buffers and %g formats the value twice (lines 657, 677, 707-729). Rated P3, not P2, as a judgment call: the round-1 P2s were per-call heap allocation, unbounded memory and O(strlen) reads, all now gone; what remains is a constant factor of tens of nanoseconds per message on diagnostic paths (error and warning text, TIFFPrintDirectory, GTIFPrint), none of which is a PRD section 7 throughput target. The 1.1x-of-libc target suggested in round 1 is not met. Setup: AMD EPYC 7B13 (Zen 3, AVX2), rustc 1.95.0 with the workspace release profile (opt-level=3, thin LTO), pinned core, min of 31 timed samples, 4096-pixel rows unless noted; the Sse41 and Scalar tiers were forced through the *_with_level entry points. C baselines: exported functions of the system libtiff 4.7.2 and zlib 1.3.2, glibc snprintf, and libtiff's static tif_predict.c loops re-typed into a scratch C file (bit-exact against the Rust kernels) built with gcc 15.2 -O2 and re-checked with gcc -O3 and clang 21 -O2. Throwaway std-only harness and run logs (r4_*.txt; round3/ for the clang and gcc -O3 comparisons), outside the workspace: /usr/local/google/home/schwehr/.gemini/jetski/brain/58918567-d83d-43c4-bca6-a24dd9277f4f/scratch/perfbench.",
+      "remediation": "Follow-up, not blocking: scan literals a word at a time, specialise base-10 and base-16 digit generation, avoid zero-initialising the float scratch buffers, derive the %g fixed form from the digits of the single %e pass, and consider a monomorphised sink for the bounded snprintf path. Re-benchmark at API level against C libtiff once TIFFPrintDirectory and GTIFPrint exist."
+    },
+    {
+      "id": "PERF-S0T05-002",
+      "severity": "P3",
+      "file": "crates/c-variadic-abi/src/trampoline.rs",
+      "line": 91,
+      "summary": "The x86-64 SysV trampoline entry costs 1.3x-1.6x of a gcc-compiled variadic function (+1.2 to +10 ns); the other ABIs could not be measured here.",
+      "evidence": "libtiff_rs_varargs_probe_2 against an equivalent gcc -O2 variadic function, four runs: no variadic arguments 4.95-4.98 vs 3.73 ns (1.33x); 3 ints with AL = 0 6.5-6.8 vs 4.8-4.9 ns (1.34-1.42x); 3 ints + 2 doubles 9.3 vs 6.8 ns (1.36x); 8 ints + 10 doubles 27.6 vs 17.7 ns (1.54-1.56x). The AL == 0 skip of the XMM spill is intact (lines 97-98), dispatchers work on a local copy of the va_list (lines 395, 420, 451), and catch_unwind adds no measurable cost. Rated P3 because 1-3 ns per call is well below 10% of what a real TIFFGetField/TIFFSetField/TIFFError body does. The Win64, AAPCS64, Darwin ARM64 and Windows ARM64 trampolines were reviewed by reading only; this x86-64 Linux host cannot run them.",
+      "remediation": "No change needed for Phase 0. Re-measure against C libtiff's TIFFGetField/TIFFSetField when those entry points exist, on each ABI."
+    }
+  ]
+}

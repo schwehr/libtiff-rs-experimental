@@ -1,0 +1,27 @@
+{
+  "task_id": "S1-T01",
+  "angle": "spec",
+  "reviewer_model": "gemini-4-carbon-high",
+  "git_sha": "2f58e9367e3fc69b",
+  "coverage_summary": {
+    "lines_pct": 99.5085,
+    "regions_pct": 99.2897,
+    "functions_pct": 100.0,
+    "branches_pct": null
+  },
+  "bugs_logged": [
+    "BUG-CODEC-003"
+  ],
+  "verdict": "PASS",
+  "findings": [
+    {
+      "id": "SPEC-S1T01-R2-001",
+      "severity": "P3",
+      "file": "crates/deflate-rs/src/libdeflate.rs",
+      "line": 763,
+      "summary": "Fast dynamic DEFLATE distance subtable lookup (`len > 10`) relies on 64-bit `dist > op` overflow rather than explicitly checking illegal RFC 1951 distance symbols `30`/`31`",
+      "evidence": "Per RFC 1951 Section 3.2.6, distance symbols `30` and `31` may participate in dynamic Huffman tree code-length assignment (`HDIST = 31` or `32`) and must be rejected if encountered in compressed data. When `sym` `30` or `31` has code length `11..=15`, `fast_table_entry(true, sym, sl)` (`crates/deflate-rs/src/libdeflate.rs:179-182`) stores `0xC000_0000 | sl` in `d_lut`'s secondary subtable. In `decode_block_symbols_fast_inner` (`lines 756-767`), `(de & 0x4000_0000) != 0` is checked only before the secondary lookup (`line 757`), not after `de = fast.d_lut[...]` (`line 763`). On all 64-bit targets, any Kraft-complete distance tree with `active_max >= 11` assigns non-zero codeword bits to `sym` `30`/`31`, so `(bb.wrapping_shl(0u32.wrapping_sub(de)) >> 0) >> 1` produces `dist >= 2^49 > op` and safely returns `Err(CorruptStream(\"distance exceeds decoded output\"))`; however, checking `(de & 0x4000_0000) != 0` after line 763 avoids `usize` truncation on 32-bit targets and reports the exact `\"invalid distance symbol\"` reason.",
+      "remediation": "Add `if (de & 0x4000_0000) != 0 { b = 0xFE; break 'outer false; }` immediately after the secondary `fast.d_lut` lookup at `crates/deflate-rs/src/libdeflate.rs:764`."
+    }
+  ]
+}

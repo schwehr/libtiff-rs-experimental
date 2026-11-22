@@ -1,0 +1,61 @@
+{
+  "task_id": "S1-T03",
+  "angle": "safety",
+  "reviewer_model": "gemini-4-neon-xhigh",
+  "git_sha": "2f58e9367e3fc69b",
+  "coverage_summary": {
+    "lines_pct": 99.5085,
+    "regions_pct": 99.2897,
+    "functions_pct": 100.0,
+    "branches_pct": null
+  },
+  "bugs_logged": [],
+  "verdict": "FAIL",
+  "findings": [
+    {
+      "id": "SAFE-S1T03-R2-001",
+      "severity": "P0",
+      "file": "crates/lzma2-rs/src/lzma.rs",
+      "line": 2058,
+      "summary": "Circular-dictionary live-history clobber in decode_fast_fallback silently corrupts streaming LZMA2/XZ decodes",
+      "evidence": "In `LzmaDecoder::decode_fast_fallback` (crates/lzma2-rs/src/lzma.rs:2055-2058), the fast 8-byte wildcopy branch checks `if (no_wrap || dict_pos > dist) && dist >= 7 && len <= 8` and unconditionally writes 8 bytes into `dict_buf[dict_pos..dict_pos + 8]`. When `dict_full == true` (`!no_wrap`), `dict_buf[dict_pos + len .. dict_pos + 8]` holds live circular-buffer history that has not yet been overwritten, so every short match (`len < 8`) clobbers `8 - len` bytes of live dictionary history. Empirically verified in both debug and `--release`: on a valid Rust-encoded `dict_size = 4096` stream (20,000 B containing `len = 4, dist = 15` before `len = 16, dist = 4094`), one-shot `decode_to_vec` matches the original while streaming `Lzma2Decoder::decompress` (1024 B output) silently returns `Ok` with corrupted bytes at offsets `5124..5127` (`[239, 72, 150]` vs expected `[79, 185, 66]`).",
+      "remediation": "Gate the 8-byte over-write branch at `crates/lzma2-rs/src/lzma.rs:2055` strictly on `no_wrap` (`!dict_full`), and use an exact `len`-byte copy `out[..len].copy_from_slice(&hist[src_idx..src_idx + len])` when `dict_full` is true."
+    },
+    {
+      "id": "SAFE-S1T03-R2-002",
+      "severity": "P1",
+      "file": "crates/lzma2-rs/src/lzma.rs",
+      "line": 2046,
+      "summary": "decode_fast_fallback bypasses valid_history() after dictionary reset in direct mode, leaking pre-reset bytes and accepting illegal distances",
+      "evidence": "In direct one-shot mode after a dictionary reset (`0xE0` / `0x01`), `dict.hist_start > 0` forces `no_wrap = false` while `dict_full = false`. At `crates/lzma2-rs/src/lzma.rs:2046`, `decode_fast_fallback` computes `let valid_hist = if no_wrap { dict_pos } else { dict_cap };` instead of `(dict_pos - hist_start).min(dict_cap)`, and enables ring-buffer modulo wrapping at `:2072-2075`. Empirically verified in both debug and `--release`: on a 2-chunk LZMA2 (and wrapped XZ) stream where Chunk 1 writes 512x`'A'` and Chunk 2 resets the dictionary (`0xE0`), writes `'B'`, and emits illegal match `dist = 50, len = 20` (`valid_history == 1`), streaming `Lzma2Decoder`/`XzDecoder` reject with `Err(CorruptData(\"LZMA match distance exceeds available history\"))`, whereas one-shot `lzma2::decode_to_vec` and `lzma2_rs::decompress` return `Ok(912 B)` leaking `\"BAAAAAAAAAAAAAAAAAAAA\"` across the dictionary reset. Line 2089 also unconditionally adds `self.dict.pending_emit += produced` in direct mode.",
+      "remediation": "Compute `valid_hist` using `(dict_pos - hist_start).min(dict_cap)` whenever `self.dict.direct` is true, disable circular wrapping in direct mode, and guard line 2089 with `if !self.dict.direct`."
+    },
+    {
+      "id": "SAFE-S1T03-R2-003",
+      "severity": "P1",
+      "file": "crates/lzma2-rs/src/xz.rs",
+      "line": 1985,
+      "summary": "Pre-validation 256 MiB->OOM allocation bomb, uncapped header.uncompressed_size, and unclamped buffer doubling (residual of SAFE-S1T03-003)",
+      "evidence": "Although `DEFAULT_MAX_OUTPUT_SIZE = Some(256 MiB)` was added (`lzma2.rs:12`, `xz.rs:1133`), three memory-budget bypasses remain in both debug and `--release`: (1) `xz.rs:1985-1986` pre-allocates `init_cap = header.uncompressed_size.min(cap_limit)` before decoding any LZMA2 data — a 32-byte truncated XZ header declaring `uncompressed_size = 256 MiB` allocates `268,435,464 B` (256 MiB) before returning `Err(UnexpectedEof)` (and OOM-aborts under `unlimited()`); (2) `xz.rs:2001` (and `:1468`) does not tighten `Lzma2DecodeOptions::max_output_size` with `header.uncompressed_size` — a 7,240-byte XZ block declaring `uncompressed_size = 16` with a 32 MiB zero LZMA2 payload decompresses all 32 MiB (`peak_alloc = 49.1 MiB`, 1.09s debug / 83ms release) before rejecting at `xz.rs:2017`; (3) `Dict::ensure_chunk_cap` (`lzma.rs:710`) doubles `self.buf` without clamping to `max_output_size`, allowing a 17 MiB payload with `17 MiB + 4 KiB` cap to peak at `25,735,472 B` (`1.44x` cap; up to ~2x).",
+      "remediation": "Cap `init_cap` by a bounded input-proportional heuristic (e.g. `(max_in * 4).clamp(4096, 4 MiB).min(cap_limit)`), tighten `Lzma2DecodeOptions::max_output_size` with `header.uncompressed_size` when present, and clamp `Dict::ensure_chunk_cap` target growth to `max_output_size`."
+    },
+    {
+      "id": "SAFE-S1T03-R2-004",
+      "severity": "P2",
+      "file": "crates/lzma2-rs/src/lzma2.rs",
+      "line": 408,
+      "summary": "Lzma2Decoder::decompress drains stale pending_emit bytes before checking DecState::Failed",
+      "evidence": "While `XzDecoder` now sticks in `XzDecState::Failed` (`SAFE-S1T03-002` fixed), `Lzma2Decoder::decompress` (`crates/lzma2-rs/src/lzma2.rs:408-425`) drains `self.core.dict.pending_emit()` BEFORE matching `self.state` for `DecState::Failed`. Empirically verified in both debug and `--release`: after a mid-chunk corrupt match fails at `lzma2.rs:739` (`Err(CorruptData)`), setting `DecState::Failed` while `pending_emit > 0`, a follow-up `decompress(&[], &mut [0u8; 1], StreamAction::Finish)` returns `Ok(StepResult { consumed: 0, produced: 1, status: Continue })` instead of failing.",
+      "remediation": "Check `if matches!(self.state, DecState::Failed)` before draining `pending_emit` at `crates/lzma2-rs/src/lzma2.rs:408`, and clear `pending_emit` upon transitioning to `DecState::Failed`."
+    },
+    {
+      "id": "SAFE-S1T03-R2-005",
+      "severity": "P2",
+      "file": "crates/lzma2-rs/src/match_finder.rs",
+      "line": 192,
+      "summary": "Public MatchFinder and RangeEncoder/RangeDecoder methods panic on invalid caller arguments (residual of SAFE-S1T03-005)",
+      "evidence": "Although `BlockHeader::encode_bytes`, `bit_price*`, `num_bits >= 32` guards, and streaming Index CRC32 were fixed, public modules `match_finder` and `range_coder` (exported via `pub mod` in `lib.rs:17-18`) still expose panicking APIs. Empirically verified: (1) `MatchFinder::history_tail(10)` on an empty window (`match_finder.rs:192-193`) and `MatchFinder::match_len_at_dist(10, 0, 10)` after `feed(b\"ABCD\")` (`match_finder.rs:442-443`) panic in BOTH debug and release (`attempt to subtract with overflow` / slice OOB); (2) `MatchFinder::find_matches` on an empty window (`:871`) advances `stream_pos > write_pos`, causing `available()` (`:171`) and subsequent `find_matches` to panic in debug; (3) `RangeEncoder::encode_bit(&mut 2049, 0)` (`range_coder.rs:219-225`) and `RangeDecoder::decode_bit(&mut 2049, ...)` (`range_coder.rs:363-368`) panic in debug (`attempt to multiply/subtract with overflow`).",
+      "remediation": "Clamp `*prob` to `K_BIT_MODEL_TOTAL` in `encode_bit`/`decode_bit`, and bounds-check `MatchFinder` public methods (or restrict internal match-finder helpers to `pub(crate)`)."
+    }
+  ]
+}

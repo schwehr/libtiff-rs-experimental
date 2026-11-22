@@ -1,0 +1,13 @@
+libtiff-rs-experimental
+Copyright 2026 Google LLC
+
+This product includes software developed under the Apache License, Version 2.0.
+
+Clean-Room Provenance Notice:
+- All Rust crates, C headers, build scripts, and tests in this workspace are
+  original clean-room implementations authored under the Apache-2.0 license.
+- Format designs derive strictly from public specifications listed in TIFF-NOTES.md
+  (Adobe TIFF 6.0, Adobe TIFF Technical Notes 1-3, BigTIFF, ITU-T T.4/T.6/T.81/T.82,
+  ISO/IEC 11544, RFC 1950/1951/1952/6386/8878, Esri LERC, OGC GeoTIFF 1.0/1.1,
+  OGC COG, SQLite Database File Format v3, and IOGP Guidance Note 7-2).
+- Zero C/C++ libraries or copyleft (GPL/LGPL/AGPL) dependencies are linked or bundled.

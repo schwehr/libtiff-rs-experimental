@@ -1,0 +1,59 @@
+{
+  "$comment": "Copyright 2026 Google LLC | SPDX-License-Identifier: Apache-2.0",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "libtiff-rs-experimental Multi-Model Task Review Report",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "task_id",
+    "angle",
+    "reviewer_model",
+    "git_sha",
+    "coverage_summary",
+    "bugs_logged",
+    "verdict",
+    "findings"
+  ],
+  "properties": {
+    "task_id": { "type": "string", "pattern": "^S[0-2]-T[0-9]{2}$" },
+    "angle": {
+      "type": "string",
+      "enum": ["conformance", "safety", "performance", "coverage", "spec"]
+    },
+    "reviewer_model": { "type": "string", "minLength": 3 },
+    "git_sha": { "type": "string", "minLength": 7 },
+    "coverage_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lines_pct", "regions_pct", "functions_pct"],
+      "properties": {
+        "lines_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "regions_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "functions_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "branches_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 }
+      }
+    },
+    "bugs_logged": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^BUG-(LIBTIFF|CODEC|GEOTIFF|SPEC)-[0-9]{3}$" }
+    },
+    "verdict": { "type": "string", "enum": ["PASS", "FAIL"] },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "severity", "file", "line", "summary", "evidence", "remediation"],
+        "properties": {
+          "id": { "type": "string", "minLength": 3 },
+          "severity": { "type": "string", "enum": ["P0", "P1", "P2", "P3"] },
+          "file": { "type": "string", "minLength": 1 },
+          "line": { "type": "integer", "minimum": 0 },
+          "summary": { "type": "string", "minLength": 1 },
+          "evidence": { "type": "string", "minLength": 1 },
+          "remediation": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}

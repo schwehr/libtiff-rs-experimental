@@ -1,0 +1,73 @@
+{
+  "task_id": "S1-T07",
+  "angle": "conformance",
+  "reviewer_model": "opus-5.5-high",
+  "git_sha": "2f58e9367e3fc69b",
+  "coverage_summary": {
+    "lines_pct": 99.5085,
+    "regions_pct": 99.2897,
+    "functions_pct": 100.0,
+    "branches_pct": null
+  },
+  "bugs_logged": [
+    "BUG-CODEC-001",
+    "BUG-CODEC-004"
+  ],
+  "verdict": "FAIL",
+  "findings": [
+    {
+      "id": "S1-T07-CONF-R2-001",
+      "severity": "P1",
+      "file": "crates/lerc-rs/src/bitstuffer.rs",
+      "line": 425,
+      "summary": "BitStuffer LUT mode is still rejected in the pre-v3 flavour that libLerc's v2 encoder emits",
+      "evidence": "bitstuffer.rs:425-430 rejects the LUT bit (raw_bits>32) for versions below 3. C→Rust errors dropped from 166 to 1 and matrix errors from 20 to 1, but valid libLerc v2 blobs still fail (/tmp/rev-conf-lerc-diff2/cases_r2/c2r_rerr_2526.bin, u8 4x90 nb3; mx_rerr_21103.bin).",
+      "remediation": "Support LUT decoding for all LERC2 versions that libLerc writes it for."
+    },
+    {
+      "id": "S1-T07-CONF-R2-002",
+      "severity": "P1",
+      "file": "crates/lerc-rs/src/lerc2.rs",
+      "line": 4845,
+      "summary": "v6 lossless float BitPlane with plane flag >1 is rejected",
+      "evidence": "2 of 2304 matrix cases (v6 lossless f32/f64, nDepth 3, mask, 64x64) fail with 'unsupported BitPlane plane flag' (lerc2.rs:4845, flg>1): cases_r2/mx_rerr_663103.bin and mx_rerr_763103.bin. libLerc decodes them.",
+      "remediation": "Implement the remaining BitPlane flag values per libLerc's FPL decoder."
+    },
+    {
+      "id": "S1-T07-CONF-R2-003",
+      "severity": "P1",
+      "file": "crates/lerc-rs/src/lerc2.rs",
+      "line": 1100,
+      "summary": "libLerc still rejects some Rust-encoded blobs",
+      "evidence": "Rust→C: SIGSEGV went from 104 to 0, but 4 of 1500 are still rejected by libLerc with status 1 (r2c_cfail_{389,550,888,1399}.bin). Three of them are the last band of nb3/nm3 blobs; 888 is v5 f64 with mz=1e-6 and fails at the final partial tile row. These are files GDAL or libtiff could not read.",
+      "remediation": "Compare the per-band and last-tile-row layout against libLerc's encoder and add these four as regression tests."
+    },
+    {
+      "id": "S1-T07-CONF-R2-004",
+      "severity": "P2",
+      "file": "crates/lerc-rs/src/lerc2.rs",
+      "line": 1,
+      "summary": "Mutated blobs that both decoders accept decode to different valid-pixel values",
+      "evidence": "With fixed-up checksums: 82, 26 and 34 cases at 6000/3000/3000 iterations (seeds default, 33, 44), e.g. cases_r2/fz_accdiff_113.bin (C=c3, R=c2). This points to residual arithmetic or rounding differences on unusual but parseable headers.",
+      "remediation": "Find the root cause with fz_accdiff_113 (likely quantisation or offset rounding vs libLerc's double arithmetic)."
+    },
+    {
+      "id": "S1-T07-CONF-R2-005",
+      "severity": "P2",
+      "file": "BUGS.md",
+      "line": 57,
+      "summary": "The BUG-CODEC-001 mechanism and the BUG-CODEC-004 text need correcting",
+      "evidence": "BUG-CODEC-001 reproduces as written (4/4 SIGSEGV under the guard page, status 0 on the heap) and the workspace test calls libLerc. But the crash depends on the bytes after the blob, not on hitting the guard page: with 64 KiB of trailing 0x00 or 0x11 it still segfaults, and with ≥8 B (67-byte blob) or ≥4 B (68-byte blob) of trailing 0xAA it returns status 1 (bug001/r3). BUG-CODEC-004 reproduces (child exits 139), but the text is wrong in two ways: the flag byte is 0x81, not 'bits67=0'/0x80, and 'crashes on numBits=0' is an overgeneralisation, since 9 Rust blobs with numBits=0 blocks decode in C with status 0.",
+      "remediation": "Describe BUG-CODEC-001 as data-dependent over-read and misparse (with the trailing-byte experiment), and correct BUG-CODEC-004's byte value and scope."
+    },
+    {
+      "id": "S1-T07-CONF-R2-006",
+      "severity": "P3",
+      "file": "crates/lerc-rs/src/lerc2.rs",
+      "line": 2276,
+      "summary": "Residual P3s; Round-1 P0s verified fixed",
+      "evidence": "Rejecting 8 fz_panic blobs that C accepts as 'invalid z range' (no panic now). v6 lossless float writes 0 at masked pixels where C writes values. Error codes differ (1890 per 6000). The multi-band zMin getBlobInfo mismatch remains (c2r_info_423). There is still no randomized differential test in-tree. Fixed: Huffman delta (matrix 65→0, r2c 43→0); v6 nDepth>1 garbage; 0 aborts and 0 panics in 12000 fuzz iterations; column check; nMasks WrongParam; trailing bytes; NaN encode. Clean: 999 control cases with 0 signals; deflate/zstd chain 600/600; Rust self round-trip 1491 with 0 bound violations; c2r byte-exact 1485/1500 and 2979/3000; fast Huffman/int paths with 0 valid mismatches.",
+      "remediation": "Add a randomized C↔Rust differential test, and write libLerc-compatible values at masked pixels."
+    }
+  ]
+}

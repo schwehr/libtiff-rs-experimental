@@ -1,0 +1,16 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "diff-harness"
+description = "dlopen differential oracle and BUGS.md divergence verifier vs system libtiff/libgeotiff"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+tiff-simd = { path = "../tiff-simd" }
+
+[lints]
+workspace = true

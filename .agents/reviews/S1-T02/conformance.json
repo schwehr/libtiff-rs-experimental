@@ -1,0 +1,34 @@
+{
+  "task_id": "S1-T02",
+  "angle": "conformance",
+  "reviewer_model": "opus-5.5-high",
+  "git_sha": "2f58e9367e3fc69b",
+  "coverage_summary": {
+    "lines_pct": 99.5085,
+    "regions_pct": 99.2897,
+    "functions_pct": 100.0,
+    "branches_pct": null
+  },
+  "bugs_logged": [],
+  "verdict": "FAIL",
+  "findings": [
+    {
+      "id": "S1-T02-CONF-R2-001",
+      "severity": "P0",
+      "file": "crates/zstd-rs/src/compress.rs",
+      "line": 2382,
+      "summary": "Regression: after a Raw-block fallback the encoder restores `rep` but not the Huffman/FSE table state, producing silently undecodable frames",
+      "evidence": "In compress.rs:2380-2384 (one-shot) and 2612-2616 (Encoder), the Raw fallback restores `rep = saved_rep` but leaves `prev_huf` and the `seq_scratch` FSE slots as if the compressed block had been emitted. A following block can use Repeat or treeless modes referring to tables the decoder never received. libzstd reports 'Data corruption detected' and zstd-rs 'repeat FSE sequence mode with no previous table', while compress/finish return Ok. One-shot multi-block inputs of mixed compressibility: 12 of 480 corrupt at L3/L19 (/tmp/rev-conf-conf-codec-1/zt2/oneshot_t5_l3.zst + .src). Encoder with write+flush: 60 of about 13k fail, at every level from -5 to 11. A 24 MiB input at L19/L22 is also rejected by C.",
+      "remediation": "Snapshot and restore the whole entropy state (Huffman and the three FSE tables plus their repeat-mode flags) on Raw/RLE fallback, and add a C-decode round-trip test on mixed-compressibility multi-block inputs and with flush."
+    },
+    {
+      "id": "S1-T02-CONF-R2-002",
+      "severity": "P3",
+      "file": "crates/zstd-rs/src/decompress.rs",
+      "line": 353,
+      "summary": "Residual edge cases",
+      "evidence": "Unchanged P3s: Block_Size=0 handling (libzstd is inconsistent between modes), the 128 MiB one-shot window cap, and 154 of 30k corrupt tails accepted by C with wrong output. New, to investigate: 11 of 20000 dictionary mutants that Rust decodes Ok while C streaming stalls. Fixed: ZS-1 (fhd 0x70 now decodes). Clean: C→Rust 14,006/14,006; dictionaries plus multi-frame 2320/2320; compress_bound parity over 300k sizes; 60k mutants with 0 panics and 0 Rust-accepts-where-C-rejects; no-flush Encoder (the libtiff ZSTD_e_continue/e_end pattern) 720/720 round-trip with C.",
+      "remediation": "Document the choices."
+    }
+  ]
+}

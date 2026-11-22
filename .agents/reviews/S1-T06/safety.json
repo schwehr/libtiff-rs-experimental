@@ -1,0 +1,52 @@
+{
+  "task_id": "S1-T06",
+  "angle": "safety",
+  "reviewer_model": "gemini-4-neon-xhigh",
+  "git_sha": "2f58e9367e3fc69b",
+  "coverage_summary": {
+    "lines_pct": 99.5085,
+    "regions_pct": 99.2897,
+    "functions_pct": 100.0,
+    "branches_pct": null
+  },
+  "bugs_logged": [],
+  "verdict": "FAIL",
+  "findings": [
+    {
+      "id": "SAFE-S1T06-R2-001",
+      "severity": "P0",
+      "file": "crates/tiff-simd/src/webp_simd.rs",
+      "line": 1067,
+      "summary": "Heap buffer over-read UB (4-byte OOB load / SIGSEGV) and corrupted SAD output in aarch64 NEON vp8_sse4x4 / vp8_sad4x4 kernels",
+      "evidence": "Safe public functions `tiff_simd::webp_simd::vp8_sse4x4` / `vp8_sse4x4_with_level` (webp_simd.rs:746,757, invoked by `webp-rs/src/vp8.rs`) and `vp8_sad4x4` / `vp8_sad4x4_with_level` (`:780,791`) guard slice lengths via `check_rect_bounds(a.len(), a_stride, 4, 4)` (`:38-45`), which requires only `3 * a_stride + 4` bytes (e.g., 16 bytes for `a_stride = 4`), then dispatch on `aarch64` NEON to `neon_vp8_sse_nxn::<4>` (`:1049-1081`) and `neon_vp8_sad_nxn::<4>` (`:1084-1111`). Inside the `else` (`N == 4`) branch, BOTH unsafe kernels unconditionally execute `vld1_u8(a.as_ptr().add(r * a_stride))` and `vld1_u8(b.as_ptr().add(r * b_stride))` (`webp_simd.rs:1067-1068` and `:1101-1102`), which load 8 bytes per row. On row `r = 3`, only 4 bytes remain in the slice (`offset 12..16`), causing a 4-byte out-of-bounds heap read (Undefined Behavior / page-boundary SIGSEGV on `aarch64`). Furthermore, `neon_vp8_sad_nxn::<4>` (`:1104-1106`) executes `vpaddl_u8(vabd_u8(va, vb))` + `vmovl_u16` + `vaddvq_u32(acc)` across ALL 8 lanes, incorporating 4 OOB garbage bytes per row into the returned SAD.",
+      "remediation": "In both `neon_vp8_sse_nxn::<4>` (`webp_simd.rs:1066-1078`) and `neon_vp8_sad_nxn::<4>` (`:1100-1107`), load exactly 4 bytes per row via `u32::from_ne_bytes` into a zero-extended `u64` / `vreinterpret_u8_u64(vdup_n_u64(u64::from(u32::from_ne_bytes(...))))` (or `vld1_lane_u32` into a zeroed `uint32x2_t` lane 0), so only `a[r * a_stride .. r * a_stride + 4]` is read and lanes `4..8` are deterministically zero."
+    },
+    {
+      "id": "SAFE-S1T06-R2-002",
+      "severity": "P1",
+      "file": "crates/webp-rs/src/vp8l.rs",
+      "line": 941,
+      "summary": "Untrusted-input u16 addition overflow panic in read_vp8l_stream_header when entropy image references all 65,536 meta-prefix group IDs",
+      "evidence": "All nine Round-1 findings (SAFE-S1T06-001..009) are verified fixed in both debug and release. However, the new Round-2 dense group remapper in `read_vp8l_stream_header` (`crates/webp-rs/src/vp8l.rs:936-943`) initializes `let mut next_dense = 0u16;` and increments `next_dense += 1;` for each used group ID in `0..num_stream` (`num_stream` up to `65536` since `gid = (px >> 8) & 0xFFFF`). When a crafted meta-prefix `entropy_img` covers all 65,536 group IDs, the 65,536th iteration executes `65535u16 + 1`. Empirically verified: a 131,136-byte RIFF WebP (`1024x1024`, `hbits = 2`, `256x256` `entropy_img` referencing all 65,536 gids) passed to `webp_rs::decode_rgba` panics in debug / `overflow-checks = true` builds at `crates/webp-rs/src/vp8l.rs:941:21` (`attempt to add with overflow`).",
+      "remediation": "Change `next_dense` to `usize` (or `u32`) at `crates/webp-rs/src/vp8l.rs:937` and store `map[gid] = next_dense as u16` before `next_dense += 1` (since `gid <= 65535`, `next_dense` before increment is always `<= 65535`)."
+    },
+    {
+      "id": "SAFE-S1T06-R2-003",
+      "severity": "P2",
+      "file": "crates/tiff-simd/src/webp_simd.rs",
+      "line": 1,
+      "summary": "All 186 newly added unsafe blocks in tiff-simd::webp_simd lack required // SAFETY: proof comments",
+      "evidence": "Static audit of `crates/tiff-simd/src/webp_simd.rs` (3,595 lines, actively used by `webp-rs`) found 186 `unsafe` blocks/functions and 0 `// SAFETY:` comments across the entire file. This violates the safety gate rule requiring every `unsafe` block and SIMD intrinsic call to carry an explicit `// SAFETY:` proof documenting CPU feature guards, pointer/slice bounds invariants, and alignment requirements (and directly contributed to the missing `N == 4` 8-byte `vld1_u8` over-read proof in SAFE-S1T06-R2-001).",
+      "remediation": "Add accurate `// SAFETY:` proof comments to every `unsafe fn` and `unsafe` block in `crates/tiff-simd/src/webp_simd.rs` explicitly proving CPU feature detection, slice/stride length bounds for every load/store width, and non-aliasing/alignment invariants."
+    },
+    {
+      "id": "SAFE-S1T06-R2-004",
+      "severity": "P3",
+      "file": "crates/webp-rs/src/sharpyuv.rs",
+      "line": 271,
+      "summary": "Public SharpYUV fast path (iterations: 0) overflows i32 on extreme caller-supplied YuvMatrix coefficients",
+      "evidence": "When `rgb_to_yuv420_sharp` / `rgba_to_yuv420_sharp` is called with `SharpYuvConfig { iterations: 0, .. }` and extreme custom `YuvMatrix` coefficients (e.g., `rgb_to_y: [i32::MAX; 4]`), it dispatches to `convert_to_yuv420_fast` (`crates/webp-rs/src/sharpyuv.rs:271,281,317,319,337,339,348,351`), which evaluates matrix dot products in `i32` (whereas the iterative path at `:756-822` widens to `i64`). Empirically verified: panics in debug at `sharpyuv.rs:271:30` (`attempt to multiply with overflow`) and wraps silently in release.",
+      "remediation": "Widen the matrix dot-product arithmetic in `convert_to_yuv420_fast` (`crates/webp-rs/src/sharpyuv.rs:266-360`) to `i64` to match the iterative path."
+    }
+  ]
+}

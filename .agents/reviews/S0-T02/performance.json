@@ -1,0 +1,25 @@
+{
+  "task_id": "S0-T02",
+  "angle": "performance",
+  "reviewer_model": "fable-5.2-xhigh",
+  "git_sha": "72791361e66bc146",
+  "coverage_summary": {
+    "lines_pct": 99.7534,
+    "regions_pct": 99.6882,
+    "functions_pct": 100.0,
+    "branches_pct": null
+  },
+  "bugs_logged": [],
+  "verdict": "PASS",
+  "findings": [
+    {
+      "id": "PERF-S0T02-001",
+      "severity": "P3",
+      "file": ".github/workflows/ci.yml",
+      "line": 195,
+      "summary": "The release-perf-gate job still cannot fail on a regression: simd_bench --check only prints throughput.",
+      "evidence": "ci.yml:195-204 runs `cargo run --release --offline -p tiff-simd --example simd_bench -- --check` on one x86_64 runner. simd_bench.rs takes the minimum of 5 passes (lines 24-40), but --check only lowers the iteration count (lines 43-45): the source has no baseline, threshold or failing exit. No aarch64 runner executes it, so the NEON tier is never timed. The CI changes made this round (macOS oracle settings) do not affect performance.",
+      "remediation": "Make --check compare each kernel against a baseline measured in the same process (the scalar level, or the libtiff/zlib oracles from diff-harness), exit non-zero below 0.90x, and run the job on an aarch64 runner as well."
+    }
+  ]
+}

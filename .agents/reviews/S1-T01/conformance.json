@@ -1,0 +1,36 @@
+{
+  "task_id": "S1-T01",
+  "angle": "conformance",
+  "reviewer_model": "opus-5.5-high",
+  "git_sha": "2f58e9367e3fc69b",
+  "coverage_summary": {
+    "lines_pct": 99.5085,
+    "regions_pct": 99.2897,
+    "functions_pct": 100.0,
+    "branches_pct": null
+  },
+  "bugs_logged": [
+    "BUG-CODEC-003"
+  ],
+  "verdict": "FAIL",
+  "findings": [
+    {
+      "id": "S1-T01-CONF-R2-001",
+      "severity": "P0",
+      "file": "crates/deflate-rs/src/inflate.rs",
+      "line": 73,
+      "summary": "Regression: copy_match_fast underflows `op - period` on valid streams and panics in any overflow-checked build",
+      "evidence": "When dist<8 and mlen>8, inflate.rs:71-73 computes `period = ceil(8/dist)*dist` and then `sbase = op - period`, with op < period near the start of the output. A constant-colour RGB strip (`[200,100,50]*4096`, zlib-compressed, 12288 B) and `b'ab'*40 + 3000 random bytes` both panic with 'attempt to subtract with overflow' through zlib_decompress and occ-sized streaming in the dev/test profile (repro /tmp/rev-conf-conf-codec-1/rgb.txt line 4, periodic2.txt; 7 of 15k fuzz mutants). In release builds without overflow checks the wrapped index comes back in range (off≥16>period), so output happens to be correct. Common TIFF data therefore panics under `cargo test` and in any downstream crate built with overflow-checks.",
+      "remediation": "Use `op + off - period` indexing, guarded by `off >= period`, or wrapping_sub with an explicit comment. Add constant-colour and short-period regression tests in a debug build."
+    },
+    {
+      "id": "S1-T01-CONF-R2-002",
+      "severity": "P3",
+      "file": "BUGS.md",
+      "line": 79,
+      "summary": "BUG-CODEC-003 text gives the wrong code lengths; remaining minor divergences",
+      "evidence": "Both claims reproduce: `4b1c0300` gives C SUCCESS with 259 B while Rust rejects, and C accepts 67 of 5000 FHCRC-corrupted gzip headers. But BUGS.md:79 calls symbols 286/287 '7-bit codes 1100010/1100011'; in the fixed Huffman code they are 8-bit codes 11000110/11000111. Residual P3s: C INSUFFICIENT_SPACE vs Rust EOF/invalid symbol on 35 of 6000 truncated mutants (libdeflate zero-fill overread); free compress_bound exceeded at level 0 with wbits<15 (2448>2445, 17968>17935); `set_dictionary(&[])` sets FDICT where zlib does not, so C inflate returns Z_NEED_DICT. Round-1 fixes verified: the bound equals C in 600/600 with 0 panics; DF-3 error ordering 22→0 and 531→9; DF-4 libtiff ZIPDecode emulation 9995/10000, all 5 misses being R2-001. Clean: C zlib→Rust 1000/1000; libdeflate→Rust 500/500; Rust→C 999/1000 and 500/500; SIMD Adler-32/CRC-32 vs libz 262,656/262,656.",
+      "remediation": "Fix the bit patterns in BUG-CODEC-003; skip FDICT for an empty dictionary; optionally tighten compress_bound."
+    }
+  ]
+}

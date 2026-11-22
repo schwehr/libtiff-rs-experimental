@@ -1,0 +1,52 @@
+{
+  "task_id": "S1-T05",
+  "angle": "conformance",
+  "reviewer_model": "opus-5.5-high",
+  "git_sha": "2f58e9367e3fc69b",
+  "coverage_summary": {
+    "lines_pct": 99.5085,
+    "regions_pct": 99.2897,
+    "functions_pct": 100.0,
+    "branches_pct": null
+  },
+  "bugs_logged": [],
+  "verdict": "FAIL",
+  "findings": [
+    {
+      "id": "S1-T05-CONF-R2-001",
+      "severity": "P1",
+      "file": "crates/jpeg-rs/src/decode.rs",
+      "line": 1793,
+      "summary": "The 8-bit streaming fancy-upsampling path decodes some mixed chroma samplings to wrong pixels without an error",
+      "evidence": "decode_streaming_sequential_u8 (decode.rs:1674, 1793-1798) double-upsamples the held row 15 for components with vv == max_v and vh < max_h. Against libjpeg: Y2x2/Cb1x2/Cr1x1 20/30 mismatched (max diff 185); Y2x2/Cb1x1/Cr1x2 11/21 (max diff 170); random mixed samplings 22/339 (repro `jh mixed 1500 31`, /tmp/rev-conf-conf-codec-3/cases/mixed_*.jpg). Progressive, 12-bit, fancy_upsampling=false and decode_raw_planar are exact, as are TIFF YCbCr strips (Cb=Cr=1x1). First suspected by code reading by safety-rev's helper.",
+      "remediation": "Track per-component context rows correctly in the streaming upsampler, and add mixed-sampling differential tests."
+    },
+    {
+      "id": "S1-T05-CONF-R2-002",
+      "severity": "P1",
+      "file": "crates/jpeg-rs/src/encode.rs",
+      "line": 447,
+      "summary": "The lossless SOF3 encoder with Subsampling::Custom never downsamples chroma, so the written stream is silently wrong",
+      "evidence": "encode.rs:447-468 writes full-resolution data into subsampled component slots. Across 400 Rust encodes, full-resolution components are exact 400/400, but subsampled components match a box average of the input in only 4/400 (max diff 255). libjpeg decodes these streams without error (`jh llsub 400 5`, cases/llsub_bad_*.jpg).",
+      "remediation": "Downsample subsampled components before predictive coding, or reject subsampling in lossless mode."
+    },
+    {
+      "id": "S1-T05-CONF-R2-003",
+      "severity": "P2",
+      "file": "crates/jpeg-rs/src/decode.rs",
+      "line": 768,
+      "summary": "Truncation and corrupt-entropy recovery does not match libjpeg, which libtiff passes through as warnings",
+      "evidence": "On end of data, Rust drops the in-progress MCU and fills the rest with 128; libjpeg finishes that MCU with zero bits. On a bad Huffman code Rust gray-fills while libjpeg substitutes 0 and keeps decoding (decode.rs:768-778). Sequential truncations: only 12 of 6772 identical (cases/trunc_seq_gray.jpg). Progressive: 671 cases where Rust errors and C decodes. SOF3 lossless (lossless.rs:946): Rust errors on 9357 of 9357 truncations that C decodes with warnings.",
+      "remediation": "Port jdhuff's insufficient-data behaviour (zero-bit fill, warning) for sequential, progressive and lossless decoding."
+    },
+    {
+      "id": "S1-T05-CONF-R2-004",
+      "severity": "P3",
+      "file": "crates/jpeg-rs/tests/differential_oracle.rs",
+      "line": 1061,
+      "summary": "Residual lenient-mode differences and test gaps",
+      "evidence": "Lenient mode accepts 150 of 8000 fuzz cases libjpeg rejects (bogus DHT, duplicate SOF, unknown markers). Corrupt but syntactically valid streams differ (lossless off by 128 after bit flips, DCT ±1 on extreme coefficients; 415 cases). Raw-plane comparisons still allow ≤2 tolerance (differential_oracle.rs:1061-1063), and the 12-bit libtiff test (:1346-1348) is still vacuous. The libtiff raw-YCbCr v=2 half-stride observation remains unlogged and needs a decision before S1-T19. Round-1 fixes verified: 12-bit IDCT 528/528; 12-bit JPEGTables 600/600; upsampling 2000/2000; YCbCr→RGB 0 of 2.46M differing; lossless DRI/colour validation; force_baseline(false) quant parity for q 1..100; padding exact. SIMD vs scalar: 0 mismatches over 200k IDCT and 40k FDCT blocks plus color/upsample kernels. 8000 fuzz cases with 0 panics.",
+      "remediation": "Make raw comparisons exact and the 12-bit test non-vacuous; triage the libtiff v=2 behaviour into BUGS.md if confirmed."
+    }
+  ]
+}

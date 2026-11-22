@@ -1,0 +1,12 @@
+/* Copyright 2026 Google LLC
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+LIBTIFF_4.0 {
+  global:
+    libtiff_rs_varargs_probe_2;
+    libtiff_rs_varargs_probe_mixed;
+    libtiff_rs_vsnprintf_probe;
+  local:
+    *;
+};

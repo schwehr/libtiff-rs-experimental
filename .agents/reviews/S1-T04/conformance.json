@@ -1,0 +1,46 @@
+{
+  "task_id": "S1-T04",
+  "angle": "conformance",
+  "reviewer_model": "opus-5.5-high",
+  "git_sha": "2f58e9367e3fc69b",
+  "coverage_summary": {
+    "lines_pct": 99.5085,
+    "regions_pct": 99.2897,
+    "functions_pct": 100.0,
+    "branches_pct": null
+  },
+  "bugs_logged": [
+    "BUG-LIBTIFF-002",
+    "BUG-CODEC-002"
+  ],
+  "verdict": "FAIL",
+  "findings": [
+    {
+      "id": "S1-T04-CONF-R2-001",
+      "severity": "P2",
+      "file": "crates/jbig1-rs/src/decode.rs",
+      "line": 108,
+      "summary": "Regression: decode_t85_strip's memory cap counts per-stripe SDE metadata and rejects valid narrow, tall l0=1 images",
+      "evidence": "The cap (2×bytes + 64 KiB) at decode.rs:108-118 and :274-285 includes stripe metadata. 8×2000 and 1×5000 images with l0=1 fail with AllocationLimitExceeded, while libtiff and decode_bie decode them. 10 of 3300 self-roundtrips fail (/tmp/rev-conf-jbig-conf2/repro/t85_strip_alloc_8x2000_l0_1.bie).",
+      "remediation": "Size the cap from xd*yd/8 plus a per-stripe constant, or exclude transient SDE metadata."
+    },
+    {
+      "id": "S1-T04-CONF-R2-002",
+      "severity": "P2",
+      "file": "crates/jbig1-rs/src/decode.rs",
+      "line": 203,
+      "summary": "Trailing-data handling is still stricter than libtiff/libjbig",
+      "evidence": "Still rejected although libtiff accepts them: a trailing ABORT, a lone 0xFF, a trailing ATMOVE, and trailing garbage (184 of 9000 fuzz cases). NEWLEN without VLENGTH and a second NEWLEN are still rejected (61 cases, P3).",
+      "remediation": "Accept or ignore post-image marker segments and padding as libjbig does."
+    },
+    {
+      "id": "S1-T04-CONF-R2-003",
+      "severity": "P3",
+      "file": "BUGS.md",
+      "line": 52,
+      "summary": "BUG-LIBTIFF-002 still claims libtiff rejects mid-PSCD ATMOVE; BUG-CODEC-002's test child has no timeout",
+      "evidence": "libtiff decodes y_at 0..39 bit-exact (10/10), and tiff_oracle.rs:421-454 itself asserts this, contradicting the entry. BUG-CODEC-002 is accurate and reproducible (SIGABRT exit 134 from libjbig inside TIFFReadEncodedStrip), but the child process in tiff_oracle.rs:649-655 has no timeout. Round-1 fixes verified: d>0 layers 192/192; SDRST 0/3000 mismatches; overlapping ATMOVE rejected 240/240 with legal cases 400/400; DoS cases return in 0.00 s. Clean: libtiff→Rust 3225/3225; Rust→libtiff 3300/3300; 9000 fuzz cases with 0 panics and 0 hangs.",
+      "remediation": "Remove the mid-PSCD ATMOVE clause, and add a timeout to the child."
+    }
+  ]
+}

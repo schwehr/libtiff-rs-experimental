@@ -1,0 +1,20 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "lerc-rs"
+description = "Pure-Rust Esri LERC v1 and v2.0-v4.0 codec for libtiff-rs-experimental"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+deflate-rs = { path = "../deflate-rs" }
+zstd-rs = { path = "../zstd-rs" }
+
+[dev-dependencies]
+diff-harness = { path = "../diff-harness" }
+
+[lints]
+workspace = true

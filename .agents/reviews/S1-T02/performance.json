@@ -1,0 +1,43 @@
+{
+  "task_id": "S1-T02",
+  "angle": "performance",
+  "reviewer_model": "fable-5.2-xhigh",
+  "git_sha": "2f58e9367e3fc69b",
+  "coverage_summary": {
+    "lines_pct": 99.5085,
+    "regions_pct": 99.2897,
+    "functions_pct": 100.0,
+    "branches_pct": null
+  },
+  "bugs_logged": [],
+  "verdict": "FAIL",
+  "findings": [
+    {
+      "id": "PERF-S1T02-R2-001",
+      "severity": "P2",
+      "file": "crates/zstd-rs/src/decompress.rs",
+      "line": 212,
+      "summary": "Decompression is still below the gate on most inputs and stream types (0.52-0.89); it is at or above 0.90 mainly on level-3 and level-9 streams of the round-1 inputs.",
+      "evidence": "decompress_into (no allocation on either side) against ZSTD_decompress. Level-1 streams: raster8 0.57 (773 vs 1360 MB/s), dem16 0.64-0.65, elf 0.80, the seven compressible hold-outs 0.78-0.84, second synthetic raster 0.57. Level-19 streams: raster8 0.53, second synthetic raster 0.52, waves8 0.80, text 0.87, the rest 0.87-0.93. Level-3 streams: raster8, dem16 and the second synthetic raster 0.95-0.99; elf, photo8, photoraw, u16, f32p3, waves8 0.81-0.90. Level-9 streams (the only stream type round 1 timed): raster8 0.96-0.97, dem16 0.93-0.94, elf 0.89-0.90, hold-outs 0.82-0.96 with text 0.82-0.84, f32p3 0.87-0.88, waves8 0.88. Round 1 measured 0.29-0.32, so this is a large improvement, but the cases that clear the gate are concentrated on the stream type and inputs the fix was validated on. Streams made mostly of Huffman-coded literals (level 1 and 19 on the noisy rasters) are the slowest. decompress_into now makes no allocations (round 1: 280-1,035). Setup: AMD EPYC 7B13 (x86-64 only), rustc 1.95.0, workspace release profile, pinned to the least-busy cores, Rust and C batches alternated sample by sample, minimum over 5-25 samples (3 for calls longer than 1 s), two independent runs; a range is min..max over the runs. Ratios are Rust throughput divided by C throughput on the same bytes; the gate is 0.90. Twelve inputs, capped at 3 MiB: the three round-1 inputs (raster8, dem16, elf) and nine hold-outs that were not used in round 1: three real images after TIFF Predictor 2 (photo8, art8, waves8), the photo without predictor, a 16-bit raster after Predictor 2, a float raster after Predictor 3, C header text, random bytes, and a second synthetic raster at a different size and seed. C side: zlib 1.3.2, libdeflate 1.23, zstd 1.5.7, liblzma 5.8.4. Every stream was cross-decoded before timing. Not measured: aarch64, TIFF strip/tile throughput end to end. Causes are from reading the code, not a profiler. Harness and logs: /usr/local/google/home/schwehr/.gemini/jetski/brain/58918567-d83d-43c4-bca6-a24dd9277f4f/scratch/codecbench2 (r2_*.txt, r2f_*.txt); inputs: /usr/local/google/home/schwehr/.gemini/jetski/brain/58918567-d83d-43c4-bca6-a24dd9277f4f/scratch/stage1a/make_inputs.py.",
+      "remediation": "Profile literal decoding (huffman.rs decode_stream_fast, line 211, and the 4-stream path) and sequence execution on level-1 and level-19 streams of several inputs; gate on a matrix of stream levels and inputs rather than one stream per input."
+    },
+    {
+      "id": "PERF-S1T02-R2-002",
+      "severity": "P2",
+      "file": "crates/zstd-rs/src/compress.rs",
+      "line": 82,
+      "summary": "Level-1 compression is 21%-41% slower than libzstd on every real hold-out input (0.59-0.79) while being 1.8-2.2x faster on the round-1 synthetic rasters; level 3 is below the gate on four inputs.",
+      "evidence": "zstd_rs::compress against ZSTD_compress (compress_into gives the same ratios). Level 1: raster8 2.20x, dem16 1.83x, second synthetic raster 2.11x, elf 0.98; hold-outs photo8 0.68, art8 0.59-0.61, waves8 0.78, photoraw 0.77, u16 0.71, f32p3 0.75, text 0.62, random 0.31. Level 3: art8 0.83, waves8 0.77-0.81, text 0.80, second synthetic raster 0.88-0.89, random 0.39; the other seven 0.93-1.12. Levels 9 and 19 are at 0.96 or better everywhere except random at level 19 (0.53-0.60). The level-1 parameters skip ahead quickly when nothing matches (step shift 4 for inputs over 256 KiB, lines 95-104), which suits the noisy synthetic rasters, where matches are rare; on data with real matches the fast path itself is slower than libzstd's. Round 1 measured 0.19-0.60. Heap allocations per call are down from 1,700-4,300 to 11-220.",
+      "remediation": "Optimise the level-1 and level-3 match loops (find_sequences_fast and the double-fast path) on data with frequent matches, and gate on real-image and text inputs."
+    },
+    {
+      "id": "PERF-S1T02-R2-003",
+      "severity": "P2",
+      "file": "crates/zstd-rs/src/compress.rs",
+      "line": 1577,
+      "summary": "Output is 10%-57% larger than libzstd's at the same level on several inputs, most at the levels where the Rust encoder is faster.",
+      "evidence": "Rust size relative to libzstd. waves8: +22.8% (level 1), +13.8% (3), +31.5% (9), +56.6% (19), at 0.78x, 0.77-0.81x, 2.2x and 2.3x of libzstd's speed. Text: +11.6% (1), +17.7% (9), +21.3% (19), at 0.62x, 1.55x and 1.83x. elf: +18.3% (1), +10.1% (3). dem16: +14.0% (3). The remaining rows are within 9%. At levels 9 and 19 the encoder is therefore buying its speed with less search on highly compressible data (row-hash lazy search from line 1577, optimal parser from line 1867). I count a size gap above 10% under the >10% rule; this is a judgment call.",
+      "remediation": "Match libzstd's search depth and window at levels 9 and 19 on highly compressible inputs, and add an output-size check per level to the differential tests."
+    }
+  ]
+}

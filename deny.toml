@@ -1,0 +1,46 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+[graph]
+all-features = true
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+]
+exceptions = []
+
+[bans]
+# Note: `scripts/check_licenses.py` is the authoritative CI gate rejecting any crate
+# carrying a `links = ...` attribute or residing outside the Cargo workspace.
+multiple-versions = "deny"
+wildcards = "deny"
+highlight = "all"
+deny = [
+    # Forbid any C/C++ wrapper *-sys crates in the dependency tree
+    { name = "libc" },
+    { name = "cc" },
+    { name = "bindgen" },
+    { name = "cmake" },
+    { name = "pkg-config" },
+    { name = "flate2" },
+    { name = "libz-sys" },
+    { name = "libz-ng-sys" },
+    { name = "zstd-sys" },
+    { name = "lzma-sys" },
+    { name = "libjpeg-turbo-sys" },
+    { name = "libwebp-sys" },
+    { name = "libsqlite3-sys" },
+    { name = "proj-sys" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = []
+allow-git = []
