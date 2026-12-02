@@ -234,14 +234,18 @@ fn prevalidate_decompress_limit(
         });
     }
     let n_pixels = n_cols * n_rows;
-    if n_masks > 0 {
+    let valid_bytes_out = if n_masks == 0 {
+        None
+    } else {
         let m_out = valid_bytes_out.ok_or(LercError::WrongParam(
             "valid_bytes_out must be Some when n_masks > 0",
         ))?;
         if m_out.len() != n_pixels * n_masks {
             return Err(LercError::WrongParam("valid_bytes_out length mismatch"));
         }
-    }
+        Some(m_out)
+    };
+    let _ = valid_bytes_out;
     if let Some((u_len, v_len)) = nd_lens
         && (u_len != n_bands || v_len != n_bands)
     {

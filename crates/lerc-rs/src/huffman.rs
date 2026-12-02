@@ -108,7 +108,15 @@ impl HuffmanTable {
     /// Find the most compact circular `[i0, i1)` window covering all non-zero code lengths,
     /// then write the LERC2 Huffman header + code lengths (`BitStuffer2`) + packed canonical codes.
     pub fn write_to_memory(&self, flavor: BitStuffFlavor, out: &mut Vec<u8>) -> Result<()> {
-        let (i0, i1) = find_circular_span(&self.code_lengths)
+        if self.size == 0 || self.size > self.code_lengths.len() || self.size > self.codes.len() {
+            return Err(LercError::WrongParam("invalid HuffmanTable dimensions"));
+        }
+        if self.code_lengths[..self.size].iter().any(|&len| len > 32) {
+            return Err(LercError::WrongParam(
+                "HuffmanTable code length exceeds 32 bits",
+            ));
+        }
+        let (i0, i1) = find_circular_span(&self.code_lengths[..self.size])
             .ok_or(LercError::CorruptData("empty Huffman code table"))?;
         self.write_span_bytes(i0, i1, flavor, out);
         Ok(())
@@ -214,8 +222,8 @@ impl HuffmanTable {
     }
 
     /// Build a 12-bit primary lookup table plus fallback binary tree for codes longer than 12 bits.
-    fn build_decoder(&self) -> Result<(Vec<u16>, Option<DecodeTree>)> {
-        let mut lut = vec![0u16; LUT_SIZE];
+    fn build_decoder(&self) -> Result<(Box<[u16; LUT_SIZE]>, Option<DecodeTree>)> {
+        let mut lut = Box::new([0u16; LUT_SIZE]);
         let mut has_long = false;
         let mut nodes = Vec::new();
         for sym in 0..self.size {
@@ -936,7 +944,24 @@ fn count_huff_const_depth<const D: usize>(
 /// Encode `vals` (`Byte` or `Char`) using Huffman mode `1` (2D delta) or `2` (direct, `v4+`),
 /// returning `Some((mode, encoded_bytes))` if smaller than `max_bytes`.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub fn try_encode_huffman_u8(
+/// Precomputed 8-bit Huffman encoding decision and exact byte cost before packing symbols.
+pub(crate) struct HuffmanU8Plan {
+    mode: u8,
+    table: FastByteHuffman,
+    tbl_bytes: usize,
+    body_bytes: usize,
+    xor: u8,
+}
+
+impl HuffmanU8Plan {
+    #[inline]
+    pub(crate) fn encoded_len(&self) -> usize {
+        self.tbl_bytes + self.body_bytes
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_huffman_u8(
     vals: &[u8],
     n_cols: usize,
     n_rows: usize,
@@ -945,7 +970,7 @@ pub fn try_encode_huffman_u8(
     version: CodecVersion,
     max_bytes: usize,
     signed_char: bool,
-) -> Result<Option<(u8, Vec<u8>)>> {
+) -> Result<Option<HuffmanU8Plan>> {
     let (_n_pixels, total_band) = checked_huff_dims(n_cols, n_rows, n_depth, mask)?;
     if vals.len() != total_band {
         return Err(LercError::WrongParam("Huffman input length mismatch"));
@@ -1088,12 +1113,51 @@ pub fn try_encode_huffman_u8(
         .map_or(usize::MAX, |(_, a, b)| a.saturating_add(*b));
 
     if est2 < est1 && est2 < max_bytes {
-        let (table, tbl2, body2) = m2_opt.expect("est2 < usize::MAX");
-        let mut out = Vec::with_capacity(tbl2 + body2);
-        table.write_non_empty(flavor, &mut out);
+        let (table, tbl_bytes, body_bytes) = m2_opt.expect("est2 < usize::MAX");
+        return Ok(Some(HuffmanU8Plan {
+            mode: 2,
+            table,
+            tbl_bytes,
+            body_bytes,
+            xor,
+        }));
+    }
+    if est1 < max_bytes {
+        return Ok(Some(HuffmanU8Plan {
+            mode: 1,
+            table: t1,
+            tbl_bytes: tbl1,
+            body_bytes: body1,
+            xor,
+        }));
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pack_huffman_u8_plan(
+    plan: &HuffmanU8Plan,
+    vals: &[u8],
+    n_cols: usize,
+    n_rows: usize,
+    n_depth: usize,
+    mask: Option<&[u8]>,
+    version: CodecVersion,
+) -> (u8, Vec<u8>) {
+    let flavor = if version == CodecVersion::Lerc2V2 {
+        BitStuffFlavor::V2
+    } else {
+        BitStuffFlavor::V3Plus
+    };
+    let table = &plan.table;
+    let xor = plan.xor;
+    let mut out = Vec::with_capacity(plan.tbl_bytes + plan.body_bytes);
+    table.write_non_empty(flavor, &mut out);
+    let body_start = out.len();
+    out.resize(body_start + plan.body_bytes, 0);
+
+    if plan.mode == 2 {
         if let Some(m) = mask {
-            let body_start = out.len();
-            out.resize(body_start + body2, 0);
             let mut writer = MsbWordWriter::new();
             let mut pos = 0usize;
             for (px, &mv) in m.iter().enumerate() {
@@ -1111,80 +1175,99 @@ pub fn try_encode_huffman_u8(
                 }
             }
             writer.finish_with_sentinel_slice(&mut out[body_start..], &mut pos);
+        } else if xor == 0 {
+            write_huffman_body_slice(vals, table, &mut out[body_start..]);
         } else {
-            let body_start = out.len();
-            out.resize(body_start + body2, 0);
-            if xor == 0 {
-                write_huffman_body_slice(vals, &table, &mut out[body_start..]);
-            } else {
-                let mut writer = MsbWordWriter::new();
-                let mut pos = 0usize;
-                for &v in vals {
-                    let idx = usize::from(v ^ xor);
+            let mut writer = MsbWordWriter::new();
+            let mut pos = 0usize;
+            for &v in vals {
+                let idx = usize::from(v ^ xor);
+                writer.write_bits_slice(
+                    table.codes[idx],
+                    usize::from(table.code_lengths[idx]),
+                    &mut out[body_start..],
+                    &mut pos,
+                );
+            }
+            writer.finish_with_sentinel_slice(&mut out[body_start..], &mut pos);
+        }
+        return (2u8, out);
+    }
+
+    let dst = &mut out[body_start..];
+    let mut writer = MsbWordWriter::new();
+    let mut pos = 0usize;
+    if let Some(m) = mask {
+        for d in 0..n_depth {
+            let mut prev = 0u8;
+            for r in 0..n_rows {
+                for c in 0..n_cols {
+                    let px = r * n_cols + c;
+                    if m[px] == 0 {
+                        continue;
+                    }
+                    let v = vals[px * n_depth + d];
+                    let pred = if c > 0 && m[px - 1] != 0 {
+                        prev
+                    } else if r > 0 && m[px - n_cols] != 0 {
+                        vals[(px - n_cols) * n_depth + d]
+                    } else {
+                        prev
+                    };
+                    let idx = usize::from(v.wrapping_sub(pred) ^ xor);
                     writer.write_bits_slice(
                         table.codes[idx],
                         usize::from(table.code_lengths[idx]),
-                        &mut out[body_start..],
+                        dst,
                         &mut pos,
                     );
+                    prev = v;
                 }
-                writer.finish_with_sentinel_slice(&mut out[body_start..], &mut pos);
             }
         }
-        debug_assert!(out.len() < max_bytes);
-        return Ok(Some((2u8, out)));
-    }
-
-    if est1 < max_bytes {
-        let table = &t1;
-        let mut out = Vec::with_capacity(tbl1 + body1);
-        table.write_non_empty(flavor, &mut out);
-        let body_start = out.len();
-        out.resize(body_start + body1, 0);
-        let dst = &mut out[body_start..];
-        let mut writer = MsbWordWriter::new();
-        let mut pos = 0usize;
-        if let Some(m) = mask {
-            for d in 0..n_depth {
-                let mut prev = 0u8;
-                for r in 0..n_rows {
-                    for c in 0..n_cols {
-                        let px = r * n_cols + c;
-                        if m[px] == 0 {
-                            continue;
-                        }
-                        let v = vals[px * n_depth + d];
-                        let pred = if c > 0 && m[px - 1] != 0 {
-                            prev
-                        } else if r > 0 && m[px - n_cols] != 0 {
-                            vals[(px - n_cols) * n_depth + d]
-                        } else {
-                            prev
-                        };
-                        let idx = usize::from(v.wrapping_sub(pred) ^ xor);
-                        writer.write_bits_slice(
-                            table.codes[idx],
-                            usize::from(table.code_lengths[idx]),
-                            dst,
-                            &mut pos,
-                        );
-                        prev = v;
-                    }
-                }
+    } else if n_depth == 1 {
+        for r in 0..n_rows {
+            let row = &vals[r * n_cols..(r + 1) * n_cols];
+            let pred0 = if r == 0 { 0u8 } else { vals[(r - 1) * n_cols] };
+            let idx0 = usize::from(row[0].wrapping_sub(pred0) ^ xor);
+            writer.write_bits_slice(
+                table.codes[idx0],
+                usize::from(table.code_lengths[idx0]),
+                dst,
+                &mut pos,
+            );
+            let mut left = row[0];
+            for &v in &row[1..] {
+                let idx = usize::from(v.wrapping_sub(left) ^ xor);
+                writer.write_bits_slice(
+                    table.codes[idx],
+                    usize::from(table.code_lengths[idx]),
+                    dst,
+                    &mut pos,
+                );
+                left = v;
             }
-        } else if n_depth == 1 {
+        }
+    } else {
+        let row_stride = n_cols * n_depth;
+        for d in 0..n_depth {
             for r in 0..n_rows {
-                let row = &vals[r * n_cols..(r + 1) * n_cols];
-                let pred0 = if r == 0 { 0u8 } else { vals[(r - 1) * n_cols] };
-                let idx0 = usize::from(row[0].wrapping_sub(pred0) ^ xor);
+                let row = &vals[r * row_stride..(r + 1) * row_stride];
+                let pred0 = if r == 0 {
+                    0u8
+                } else {
+                    vals[(r - 1) * row_stride + d]
+                };
+                let mut left = row[d];
+                let idx0 = usize::from(left.wrapping_sub(pred0) ^ xor);
                 writer.write_bits_slice(
                     table.codes[idx0],
                     usize::from(table.code_lengths[idx0]),
                     dst,
                     &mut pos,
                 );
-                let mut left = row[0];
-                for &v in &row[1..] {
+                for px in row[n_depth..].chunks_exact(n_depth) {
+                    let v = px[d];
                     let idx = usize::from(v.wrapping_sub(left) ^ xor);
                     writer.write_bits_slice(
                         table.codes[idx],
@@ -1195,44 +1278,41 @@ pub fn try_encode_huffman_u8(
                     left = v;
                 }
             }
-        } else {
-            let row_stride = n_cols * n_depth;
-            for d in 0..n_depth {
-                for r in 0..n_rows {
-                    let row = &vals[r * row_stride..(r + 1) * row_stride];
-                    let pred0 = if r == 0 {
-                        0u8
-                    } else {
-                        vals[(r - 1) * row_stride + d]
-                    };
-                    let mut left = row[d];
-                    let idx0 = usize::from(left.wrapping_sub(pred0) ^ xor);
-                    writer.write_bits_slice(
-                        table.codes[idx0],
-                        usize::from(table.code_lengths[idx0]),
-                        dst,
-                        &mut pos,
-                    );
-                    for px in row[n_depth..].chunks_exact(n_depth) {
-                        let v = px[d];
-                        let idx = usize::from(v.wrapping_sub(left) ^ xor);
-                        writer.write_bits_slice(
-                            table.codes[idx],
-                            usize::from(table.code_lengths[idx]),
-                            dst,
-                            &mut pos,
-                        );
-                        left = v;
-                    }
-                }
-            }
         }
-        writer.finish_with_sentinel_slice(dst, &mut pos);
-        debug_assert!(out.len() < max_bytes);
-        return Ok(Some((1u8, out)));
     }
+    writer.finish_with_sentinel_slice(dst, &mut pos);
+    (1u8, out)
+}
 
-    Ok(None)
+/// Try to Huffman-compress an 8-bit band (modes 1 and 2, skipping mode 2 on v2/v3),
+/// returning `Some((sub_mode, payload))` if strictly smaller than `max_bytes`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_encode_huffman_u8(
+    vals: &[u8],
+    n_cols: usize,
+    n_rows: usize,
+    n_depth: usize,
+    mask: Option<&[u8]>,
+    version: CodecVersion,
+    max_bytes: usize,
+    signed_char: bool,
+) -> Result<Option<(u8, Vec<u8>)>> {
+    let Some(plan) = plan_huffman_u8(
+        vals,
+        n_cols,
+        n_rows,
+        n_depth,
+        mask,
+        version,
+        max_bytes,
+        signed_char,
+    )?
+    else {
+        return Ok(None);
+    };
+    let res = pack_huffman_u8_plan(&plan, vals, n_cols, n_rows, n_depth, mask, version);
+    debug_assert!(res.1.len() < max_bytes);
+    Ok(Some(res))
 }
 
 /// Encode raw `u8` symbols using a Huffman table without 2D differencing (used e.g. by `BitPlane`).
@@ -1253,6 +1333,79 @@ pub fn encode_huffman_raw(syms: &[u8], flavor: BitStuffFlavor) -> Result<Option<
     Ok(Some(out))
 }
 
+#[inline]
+fn decode_huffman_syms_fast(
+    reader: &mut MsbWordReader<'_>,
+    lut_arr: &[u16; LUT_SIZE],
+    tree: Option<&DecodeTree>,
+    out: &mut [u8],
+    xor: u8,
+) -> Result<()> {
+    let count = out.len();
+    let mut i = 0usize;
+    let data = reader.data;
+    let data_len = data.len();
+    let mut buf = reader.buf;
+    let mut bits_left = reader.bits_left;
+    let mut byte_pos = reader.byte_pos;
+
+    while i + 1 < count && byte_pos + 8 <= data_len {
+        if bits_left < 24 {
+            let w = u32::from_le_bytes([
+                data[byte_pos],
+                data[byte_pos + 1],
+                data[byte_pos + 2],
+                data[byte_pos + 3],
+            ]);
+            buf |= u64::from(w) << (32 - bits_left);
+            bits_left += 32;
+            byte_pos += 4;
+        }
+        let e0 = lut_arr[(buf >> (64 - LUT_BITS)) as usize];
+        if e0 == 0 {
+            reader.buf = buf;
+            reader.bits_left = bits_left;
+            reader.byte_pos = byte_pos;
+            out[i] = decode_long_or_err(reader, tree)? ^ xor;
+            buf = reader.buf;
+            bits_left = reader.bits_left;
+            byte_pos = reader.byte_pos;
+            i += 1;
+            continue;
+        }
+        let l0 = u32::from(e0 >> 8);
+        buf <<= l0;
+        bits_left -= l0;
+        out[i] = (e0 as u8) ^ xor;
+
+        let e1 = lut_arr[(buf >> (64 - LUT_BITS)) as usize];
+        if e1 == 0 {
+            reader.buf = buf;
+            reader.bits_left = bits_left;
+            reader.byte_pos = byte_pos;
+            out[i + 1] = decode_long_or_err(reader, tree)? ^ xor;
+            buf = reader.buf;
+            bits_left = reader.bits_left;
+            byte_pos = reader.byte_pos;
+            i += 2;
+            continue;
+        }
+        let l1 = u32::from(e1 >> 8);
+        buf <<= l1;
+        bits_left -= l1;
+        out[i + 1] = (e1 as u8) ^ xor;
+        i += 2;
+    }
+
+    reader.buf = buf;
+    reader.bits_left = bits_left;
+    reader.byte_pos = byte_pos;
+    for slot in &mut out[i..] {
+        *slot = decode_next_sym(reader, lut_arr, tree)? ^ xor;
+    }
+    Ok(())
+}
+
 /// Decode a raw Huffman symbol stream of `count` bytes into `Vec<u8>`, returning `(bytes, consumed)`.
 pub fn decode_huffman_raw(
     src: &[u8],
@@ -1262,10 +1415,8 @@ pub fn decode_huffman_raw(
     let (table, tbl_used) = HuffmanTable::read_from_memory(src, flavor)?;
     let (lut, tree) = table.build_decoder()?;
     let mut reader = MsbWordReader::new(&src[tbl_used..]);
-    let mut out = Vec::with_capacity(count.min(64 * 1024));
-    for _ in 0..count {
-        out.push(decode_next_sym(&mut reader, &lut, tree.as_ref())?);
-    }
+    let mut out = vec![0u8; count];
+    decode_huffman_syms_fast(&mut reader, &lut, tree.as_ref(), &mut out, 0)?;
     let mut consumed = tbl_used + reader.bytes_consumed();
     if consumed + 4 <= src.len() {
         consumed += 4;
@@ -1323,10 +1474,10 @@ fn decode_long_or_err(reader: &mut MsbWordReader<'_>, tree: Option<&DecodeTree>)
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn decode_mode1_strided_fast<const CONST_STRIDE: usize>(
     reader: &mut MsbWordReader<'_>,
-    lut: &[u16],
+    lut_arr: &[u16; LUT_SIZE],
     tree: Option<&DecodeTree>,
     n_rows: usize,
     n_cols: usize,
@@ -1340,6 +1491,122 @@ fn decode_mode1_strided_fast<const CONST_STRIDE: usize>(
     } else {
         runtime_stride
     };
+    let data = reader.data;
+    let data_len = data.len();
+    let mut buf = reader.buf;
+    let mut bits_left = reader.bits_left;
+    let mut byte_pos = reader.byte_pos;
+
+    if CONST_STRIDE == 1 && xor == 0 {
+        for r in 0..n_rows {
+            let pred0 = if r == 0 { 0u8 } else { dst[(r - 1) * n_cols] };
+            let row = &mut dst[r * n_cols..(r + 1) * n_cols];
+            if bits_left < 16 {
+                while bits_left <= 32 && byte_pos + 4 <= data_len {
+                    let w = u32::from_le_bytes([
+                        data[byte_pos],
+                        data[byte_pos + 1],
+                        data[byte_pos + 2],
+                        data[byte_pos + 3],
+                    ]);
+                    buf |= u64::from(w) << (32 - bits_left);
+                    bits_left += 32;
+                    byte_pos += 4;
+                }
+            }
+            let e_init = lut_arr[(buf >> (64 - LUT_BITS)) as usize];
+            let sym0 = if e_init != 0 && u32::from(e_init >> 8) <= bits_left {
+                let len = u32::from(e_init >> 8);
+                buf <<= len;
+                bits_left -= len;
+                e_init as u8
+            } else {
+                reader.buf = buf;
+                reader.bits_left = bits_left;
+                reader.byte_pos = byte_pos;
+                let s = decode_next_sym(reader, lut_arr, tree)?;
+                buf = reader.buf;
+                bits_left = reader.bits_left;
+                byte_pos = reader.byte_pos;
+                s
+            };
+            let mut prev = pred0.wrapping_add(sym0);
+            row[0] = prev;
+            let mut c = 1usize;
+            while c + 1 < n_cols && byte_pos + 8 <= data_len {
+                if bits_left < 24 {
+                    let w = u32::from_le_bytes([
+                        data[byte_pos],
+                        data[byte_pos + 1],
+                        data[byte_pos + 2],
+                        data[byte_pos + 3],
+                    ]);
+                    buf |= u64::from(w) << (32 - bits_left);
+                    bits_left += 32;
+                    byte_pos += 4;
+                }
+                let e0 = lut_arr[(buf >> (64 - LUT_BITS)) as usize];
+                if e0 == 0 {
+                    reader.buf = buf;
+                    reader.bits_left = bits_left;
+                    reader.byte_pos = byte_pos;
+                    let s = decode_long_or_err(reader, tree)?;
+                    buf = reader.buf;
+                    bits_left = reader.bits_left;
+                    byte_pos = reader.byte_pos;
+                    prev = prev.wrapping_add(s);
+                    row[c] = prev;
+                    c += 1;
+                    continue;
+                }
+                let l0 = u32::from(e0 >> 8);
+                buf <<= l0;
+                bits_left -= l0;
+                prev = prev.wrapping_add(e0 as u8);
+                row[c] = prev;
+
+                let e1 = lut_arr[(buf >> (64 - LUT_BITS)) as usize];
+                if e1 == 0 {
+                    reader.buf = buf;
+                    reader.bits_left = bits_left;
+                    reader.byte_pos = byte_pos;
+                    let s = decode_long_or_err(reader, tree)?;
+                    buf = reader.buf;
+                    bits_left = reader.bits_left;
+                    byte_pos = reader.byte_pos;
+                    prev = prev.wrapping_add(s);
+                    row[c + 1] = prev;
+                    c += 2;
+                    continue;
+                }
+                let l1 = u32::from(e1 >> 8);
+                buf <<= l1;
+                bits_left -= l1;
+                prev = prev.wrapping_add(e1 as u8);
+                row[c + 1] = prev;
+                c += 2;
+            }
+            if c < n_cols {
+                reader.buf = buf;
+                reader.bits_left = bits_left;
+                reader.byte_pos = byte_pos;
+                while c < n_cols {
+                    let sym = decode_next_sym(reader, lut_arr, tree)?;
+                    prev = prev.wrapping_add(sym);
+                    row[c] = prev;
+                    c += 1;
+                }
+                buf = reader.buf;
+                bits_left = reader.bits_left;
+                byte_pos = reader.byte_pos;
+            }
+        }
+        reader.buf = buf;
+        reader.bits_left = bits_left;
+        reader.byte_pos = byte_pos;
+        return Ok(());
+    }
+
     let row_stride = n_cols * stride;
     for r in 0..n_rows {
         let pred0 = if r == 0 {
@@ -1348,58 +1615,87 @@ fn decode_mode1_strided_fast<const CONST_STRIDE: usize>(
             dst[(r - 1) * row_stride + d_off]
         };
         let row = &mut dst[r * row_stride..(r + 1) * row_stride];
-        let sym0 = decode_next_sym(reader, lut, tree)?;
+        reader.buf = buf;
+        reader.bits_left = bits_left;
+        reader.byte_pos = byte_pos;
+        let sym0 = decode_next_sym(reader, lut_arr, tree)?;
+        buf = reader.buf;
+        bits_left = reader.bits_left;
+        byte_pos = reader.byte_pos;
         let mut prev = pred0.wrapping_add(sym0 ^ xor);
         row[d_off] = prev;
         let mut c = 1usize;
-        while c + 1 < n_cols && reader.byte_pos + 8 <= reader.data.len() {
-            if reader.bits_left < 24 {
+        while c + 1 < n_cols && byte_pos + 8 <= data_len {
+            if bits_left < 24 {
                 let w = u32::from_le_bytes([
-                    reader.data[reader.byte_pos],
-                    reader.data[reader.byte_pos + 1],
-                    reader.data[reader.byte_pos + 2],
-                    reader.data[reader.byte_pos + 3],
+                    data[byte_pos],
+                    data[byte_pos + 1],
+                    data[byte_pos + 2],
+                    data[byte_pos + 3],
                 ]);
-                reader.buf |= u64::from(w) << (32 - reader.bits_left);
-                reader.bits_left += 32;
-                reader.byte_pos += 4;
+                buf |= u64::from(w) << (32 - bits_left);
+                bits_left += 32;
+                byte_pos += 4;
             }
-            let e0 = lut[(reader.buf >> (64 - LUT_BITS)) as usize];
+            let e0 = lut_arr[(buf >> (64 - LUT_BITS)) as usize];
             if e0 == 0 {
+                reader.buf = buf;
+                reader.bits_left = bits_left;
+                reader.byte_pos = byte_pos;
                 let s = decode_long_or_err(reader, tree)?;
+                buf = reader.buf;
+                bits_left = reader.bits_left;
+                byte_pos = reader.byte_pos;
                 prev = prev.wrapping_add(s ^ xor);
                 row[c * stride + d_off] = prev;
                 c += 1;
                 continue;
             }
             let l0 = u32::from(e0 >> 8);
-            reader.buf <<= l0;
-            reader.bits_left -= l0;
+            buf <<= l0;
+            bits_left -= l0;
             prev = prev.wrapping_add((e0 as u8) ^ xor);
             row[c * stride + d_off] = prev;
 
-            let e1 = lut[(reader.buf >> (64 - LUT_BITS)) as usize];
+            let e1 = lut_arr[(buf >> (64 - LUT_BITS)) as usize];
             if e1 == 0 {
+                reader.buf = buf;
+                reader.bits_left = bits_left;
+                reader.byte_pos = byte_pos;
                 let s = decode_long_or_err(reader, tree)?;
+                buf = reader.buf;
+                bits_left = reader.bits_left;
+                byte_pos = reader.byte_pos;
                 prev = prev.wrapping_add(s ^ xor);
                 row[(c + 1) * stride + d_off] = prev;
                 c += 2;
                 continue;
             }
             let l1 = u32::from(e1 >> 8);
-            reader.buf <<= l1;
-            reader.bits_left -= l1;
+            buf <<= l1;
+            bits_left -= l1;
             prev = prev.wrapping_add((e1 as u8) ^ xor);
             row[(c + 1) * stride + d_off] = prev;
             c += 2;
         }
-        while c < n_cols {
-            let sym = decode_next_sym(reader, lut, tree)?;
-            prev = prev.wrapping_add(sym ^ xor);
-            row[c * stride + d_off] = prev;
-            c += 1;
+        if c < n_cols {
+            reader.buf = buf;
+            reader.bits_left = bits_left;
+            reader.byte_pos = byte_pos;
+            while c < n_cols {
+                let sym = decode_next_sym(reader, lut_arr, tree)?;
+                prev = prev.wrapping_add(sym ^ xor);
+                row[c * stride + d_off] = prev;
+                c += 1;
+            }
+            buf = reader.buf;
+            bits_left = reader.bits_left;
+            byte_pos = reader.byte_pos;
         }
     }
+    reader.buf = buf;
+    reader.bits_left = bits_left;
+    reader.byte_pos = byte_pos;
     Ok(())
 }
 
@@ -1433,16 +1729,13 @@ pub(crate) fn decode_huffman_u8_into(
                 if mv != 0 {
                     let base = px * n_depth;
                     for slot in &mut dst[base..base + n_depth] {
-                        let sym = decode_next_sym(&mut reader, &lut, tree.as_ref())?;
+                        let sym = decode_next_sym(&mut reader, &*lut, tree.as_ref())?;
                         *slot = sym ^ xor;
                     }
                 }
             }
         } else {
-            for slot in dst.iter_mut() {
-                let sym = decode_next_sym(&mut reader, &lut, tree.as_ref())?;
-                *slot = sym ^ xor;
-            }
+            decode_huffman_syms_fast(&mut reader, &lut, tree.as_ref(), dst, xor)?;
         }
     } else if mode == 1 {
         if let Some(m) = mask {
@@ -1461,7 +1754,7 @@ pub(crate) fn decode_huffman_u8_into(
                         } else {
                             prev
                         };
-                        let sym = decode_next_sym(&mut reader, &lut, tree.as_ref())?;
+                        let sym = decode_next_sym(&mut reader, &lut[..], tree.as_ref())?;
                         let val = pred.wrapping_add(sym ^ xor);
                         dst[px * n_depth + d] = val;
                         prev = val;
@@ -1711,20 +2004,53 @@ mod huffman_cov_tests {
         };
         let (lut, tree) = incomplete.build_decoder().unwrap();
         let mut r2 = MsbWordReader::new(&[0, 0, 0, 0xC0, 0, 0, 0, 0]);
-        assert!(decode_next_sym(&mut r2, &lut, tree.as_ref()).is_err());
+        assert!(decode_next_sym(&mut r2, &*lut, tree.as_ref()).is_err());
         let r_eof_bytes = 0x0000_0800u32.to_le_bytes();
         let mut r_eof = MsbWordReader::new(&r_eof_bytes);
         for _ in 0..20 {
-            assert_eq!(decode_next_sym(&mut r_eof, &lut, tree.as_ref()).unwrap(), 0);
+            assert_eq!(
+                decode_next_sym(&mut r_eof, &*lut, tree.as_ref()).unwrap(),
+                0
+            );
         }
-        assert!(decode_next_sym(&mut r_eof, &lut, tree.as_ref()).is_err());
+        assert!(decode_next_sym(&mut r_eof, &*lut, tree.as_ref()).is_err());
 
-        // Trigger decode_long_or_err / decode_next_sym error in decode_mode1_strided_fast.
+        // Empty code table hits find_circular_span None + write_to_memory error.
+        let empty_tbl = HuffmanTable {
+            size: 2,
+            code_lengths: vec![0, 0],
+            codes: vec![0, 0],
+        };
+        assert!(
+            empty_tbl
+                .write_to_memory(BitStuffFlavor::V3Plus, &mut Vec::new())
+                .is_err()
+        );
+
+        // Trigger decode_long_or_err / decode_next_sym error in decode_mode1_strided_fast & decode_huffman_raw.
         let mut inc_blob = Vec::new();
         incomplete
             .write_to_memory(BitStuffFlavor::V3Plus, &mut inc_blob)
             .unwrap();
         let tbl_len = inc_blob.len();
+        let mut bad_tbl_blob = Vec::new();
+        dup_long
+            .write_to_memory(BitStuffFlavor::V3Plus, &mut bad_tbl_blob)
+            .unwrap();
+        assert!(
+            decode_huffman_u8_into(
+                &bad_tbl_blob,
+                1,
+                2,
+                1,
+                1,
+                None,
+                BitStuffFlavor::V3Plus,
+                false,
+                &mut [0u8; 2],
+            )
+            .is_err()
+        );
         // sym0 at c=0 for both n_depth=1 (<1>) and n_depth=2 (<0>)
         let mut inc_c0 = inc_blob[..tbl_len].to_vec();
         inc_c0.extend_from_slice(&0xC000_0000u32.to_le_bytes());
@@ -1769,39 +2095,45 @@ mod huffman_cov_tests {
         let mut inc_e0 = inc_blob[..tbl_len].to_vec();
         inc_e0.extend_from_slice(&0x6000_0000u32.to_le_bytes());
         inc_e0.extend_from_slice(&[0u8; 16]);
-        let mut d_e0 = vec![0u8; 8];
-        assert!(
-            decode_huffman_u8_into(
-                &inc_e0,
-                1,
-                8,
-                1,
-                1,
-                None,
-                BitStuffFlavor::V3Plus,
-                false,
-                &mut d_e0
-            )
-            .is_err()
-        );
+        let mut d_e0 = [0u8; 24];
+        for d in [1usize, 3] {
+            assert!(
+                decode_huffman_u8_into(
+                    &inc_e0,
+                    1,
+                    8,
+                    1,
+                    d,
+                    None,
+                    BitStuffFlavor::V3Plus,
+                    false,
+                    &mut d_e0[..8 * d]
+                )
+                .is_err()
+            );
+        }
+        assert!(decode_huffman_raw(&inc_e0, 8, BitStuffFlavor::V3Plus).is_err());
         // e1==0 at c=2: c=0 bit '0', c=1 bit '0', c=2 bits '11...' -> word 0 = 0x3000_0000
         let mut inc_e1 = inc_blob[..tbl_len].to_vec();
         inc_e1.extend_from_slice(&0x3000_0000u32.to_le_bytes());
         inc_e1.extend_from_slice(&[0u8; 16]);
-        assert!(
-            decode_huffman_u8_into(
-                &inc_e1,
-                1,
-                8,
-                1,
-                1,
-                None,
-                BitStuffFlavor::V3Plus,
-                false,
-                &mut d_e0
-            )
-            .is_err()
-        );
+        for d in [1usize, 3] {
+            assert!(
+                decode_huffman_u8_into(
+                    &inc_e1,
+                    1,
+                    8,
+                    1,
+                    d,
+                    None,
+                    BitStuffFlavor::V3Plus,
+                    false,
+                    &mut d_e0[..8 * d]
+                )
+                .is_err()
+            );
+        }
+        assert!(decode_huffman_raw(&inc_e1, 8, BitStuffFlavor::V3Plus).is_err());
         // Truncated masked mode=2 and mode=1 in decode_huffman_u8_into.
         let m4 = [1u8, 0, 1, 1];
         assert!(

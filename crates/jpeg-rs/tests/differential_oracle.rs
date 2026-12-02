@@ -1732,3 +1732,371 @@ fn verify_bug_libtiff_003_raw_ycbcr_v2_half_stride() {
         );
     }
 }
+
+// SAFETY: Caller passes valid `LibJpegOracle` handle, valid `sampling` slice within `MAX_COMPS_IN_SCAN`, and `pixels` covering `w * h * in_comp` bytes.
+unsafe fn c_encode_custom_8bit(
+    oracle: &LibJpegOracle,
+    w: u32,
+    h: u32,
+    in_cs: c_int,
+    in_comp: c_int,
+    quality: c_int,
+    optimize: bool,
+    restart_interval: u32,
+    sampling: &[(u8, u8)],
+    pixels: &[u8],
+) -> Vec<u8> {
+    // SAFETY: Invokes `libjpeg` 8-bit compression FFI symbols with initialized `CErrorMgr`/`CCompress` structs, valid row pointers bounded by `pixels`, and cleans up with `jpeg_destroy_compress`.
+    unsafe {
+        let std_err: unsafe extern "C" fn(*mut CErrorMgr) -> *mut CErrorMgr =
+            *oracle.lib.symbol("jpeg_std_error").unwrap();
+        let create_c: unsafe extern "C" fn(*mut CCompress, c_int, usize) =
+            *oracle.lib.symbol("jpeg_CreateCompress").unwrap();
+        let destroy_c: unsafe extern "C" fn(*mut CCompress) =
+            *oracle.lib.symbol("jpeg_destroy_compress").unwrap();
+        let mem_dest: unsafe extern "C" fn(*mut CCompress, *mut *mut c_uchar, *mut c_ulong) =
+            *oracle.lib.symbol("jpeg_mem_dest").unwrap();
+        let set_defaults: unsafe extern "C" fn(*mut CCompress) =
+            *oracle.lib.symbol("jpeg_set_defaults").unwrap();
+        let set_quality: unsafe extern "C" fn(*mut CCompress, c_int, c_int) =
+            *oracle.lib.symbol("jpeg_set_quality").unwrap();
+        let start_compress: unsafe extern "C" fn(*mut CCompress, c_int) =
+            *oracle.lib.symbol("jpeg_start_compress").unwrap();
+        let write_scanlines: unsafe extern "C" fn(*mut CCompress, *mut *mut u8, c_uint) -> c_uint =
+            *oracle.lib.symbol("jpeg_write_scanlines").unwrap();
+        let finish_compress: unsafe extern "C" fn(*mut CCompress) =
+            *oracle.lib.symbol("jpeg_finish_compress").unwrap();
+
+        let mut jerr = CErrorMgr {
+            bytes: [0u8; SIZEOF_ERR_MGR],
+        };
+        let mut cinfo = CCompress::new();
+        cinfo.write_ptr(0, std_err(&raw mut jerr));
+        create_c(&raw mut cinfo, JPEG_LIB_VERSION, SIZEOF_COMPRESS);
+
+        let mut out_ptr: *mut c_uchar = core::ptr::null_mut();
+        let mut out_len: c_ulong = 0;
+        mem_dest(&raw mut cinfo, &raw mut out_ptr, &raw mut out_len);
+
+        cinfo.write_u32(48, w);
+        cinfo.write_u32(52, h);
+        cinfo.write_i32(56, in_comp);
+        cinfo.write_i32(60, in_cs);
+        set_defaults(&raw mut cinfo);
+        set_quality(&raw mut cinfo, quality, 1);
+        cinfo.write_i32(264, i32::from(optimize));
+        cinfo.write_u32(280, restart_interval);
+
+        let comp_info: *mut u8 = cinfo.read_ptr(88);
+        for (idx, &(hs, vs)) in sampling.iter().enumerate() {
+            let c = comp_info.add(idx * SIZEOF_COMP_INFO);
+            c.add(8).cast::<i32>().write_unaligned(i32::from(hs));
+            c.add(12).cast::<i32>().write_unaligned(i32::from(vs));
+        }
+
+        start_compress(&raw mut cinfo, 1);
+        let row_stride = w as usize * in_comp as usize;
+        while cinfo.read_u32(304) < h {
+            let y = cinfo.read_u32(304) as usize;
+            let mut ptr = pixels[y * row_stride..].as_ptr().cast_mut();
+            write_scanlines(&raw mut cinfo, &raw mut ptr, 1);
+        }
+        finish_compress(&raw mut cinfo);
+        let bytes = core::slice::from_raw_parts(out_ptr, out_len as usize).to_vec();
+        destroy_c(&raw mut cinfo);
+        bytes
+    }
+}
+
+// SAFETY: Caller passes valid 12-bit `LibJpegOracle` handle, valid `sampling` slice, and `pixels` covering `w * h * in_comp` `u16` samples.
+unsafe fn c_encode_custom_12bit(
+    oracle: &LibJpegOracle,
+    w: u32,
+    h: u32,
+    in_cs: c_int,
+    in_comp: c_int,
+    quality: c_int,
+    optimize: bool,
+    restart_interval: u32,
+    sampling: &[(u8, u8)],
+    pixels: &[u16],
+) -> Vec<u8> {
+    // SAFETY: Invokes `libjpeg` 12-bit compression FFI symbols with initialized `CErrorMgr`/`CCompress` structs, valid `i16` row pointers, and destroys `cinfo` before returning.
+    unsafe {
+        let std_err: unsafe extern "C" fn(*mut CErrorMgr) -> *mut CErrorMgr =
+            *oracle.lib.symbol("jpeg_std_error").unwrap();
+        let create_c: unsafe extern "C" fn(*mut CCompress, c_int, usize) =
+            *oracle.lib.symbol("jpeg_CreateCompress").unwrap();
+        let destroy_c: unsafe extern "C" fn(*mut CCompress) =
+            *oracle.lib.symbol("jpeg_destroy_compress").unwrap();
+        let mem_dest: unsafe extern "C" fn(*mut CCompress, *mut *mut c_uchar, *mut c_ulong) =
+            *oracle.lib.symbol("jpeg_mem_dest").unwrap();
+        let set_defaults: unsafe extern "C" fn(*mut CCompress) =
+            *oracle.lib.symbol("jpeg_set_defaults").unwrap();
+        let set_quality: unsafe extern "C" fn(*mut CCompress, c_int, c_int) =
+            *oracle.lib.symbol("jpeg_set_quality").unwrap();
+        let start_compress: unsafe extern "C" fn(*mut CCompress, c_int) =
+            *oracle.lib.symbol("jpeg_start_compress").unwrap();
+        let write12: unsafe extern "C" fn(*mut CCompress, *mut *mut i16, c_uint) -> c_uint =
+            *oracle.lib.symbol("jpeg12_write_scanlines").unwrap();
+        let finish_compress: unsafe extern "C" fn(*mut CCompress) =
+            *oracle.lib.symbol("jpeg_finish_compress").unwrap();
+
+        let mut jerr = CErrorMgr {
+            bytes: [0u8; SIZEOF_ERR_MGR],
+        };
+        let mut cinfo = CCompress::new();
+        cinfo.write_ptr(0, std_err(&raw mut jerr));
+        create_c(&raw mut cinfo, JPEG_LIB_VERSION, SIZEOF_COMPRESS);
+
+        let mut out_ptr: *mut c_uchar = core::ptr::null_mut();
+        let mut out_len: c_ulong = 0;
+        mem_dest(&raw mut cinfo, &raw mut out_ptr, &raw mut out_len);
+
+        cinfo.write_u32(48, w);
+        cinfo.write_u32(52, h);
+        cinfo.write_i32(56, in_comp);
+        cinfo.write_i32(60, in_cs);
+        set_defaults(&raw mut cinfo);
+        cinfo.write_i32(72, 12);
+        set_quality(&raw mut cinfo, quality, 1);
+        cinfo.write_i32(264, i32::from(optimize));
+        cinfo.write_u32(280, restart_interval);
+
+        let comp_info: *mut u8 = cinfo.read_ptr(88);
+        for (idx, &(hs, vs)) in sampling.iter().enumerate() {
+            let c = comp_info.add(idx * SIZEOF_COMP_INFO);
+            c.add(8).cast::<i32>().write_unaligned(i32::from(hs));
+            c.add(12).cast::<i32>().write_unaligned(i32::from(vs));
+        }
+
+        start_compress(&raw mut cinfo, 1);
+        let row_stride = w as usize * in_comp as usize;
+        while cinfo.read_u32(304) < h {
+            let y = cinfo.read_u32(304) as usize;
+            let mut ptr = pixels[y * row_stride..].as_ptr().cast::<i16>().cast_mut();
+            write12(&raw mut cinfo, &raw mut ptr, 1);
+        }
+        finish_compress(&raw mut cinfo);
+        let bytes = core::slice::from_raw_parts(out_ptr, out_len as usize).to_vec();
+        destroy_c(&raw mut cinfo);
+        bytes
+    }
+}
+
+#[test]
+fn differential_round3_12bit_mixed_sampling_narrow_widths() {
+    let Some(oracle) = LibJpegOracle::open() else {
+        return;
+    };
+    let patterns: [[(u8, u8); 3]; 5] = [
+        [(1, 1), (4, 1), (1, 2)],
+        [(2, 2), (2, 1), (1, 1)],
+        [(1, 2), (2, 1), (1, 1)],
+        [(1, 1), (1, 2), (2, 1)],
+        [(2, 2), (1, 1), (1, 1)],
+    ];
+    for &pat in &patterns {
+        let sub = Subsampling::Custom([pat[0], pat[1], pat[2], (1, 1)]);
+        for w in 1..=16u32 {
+            for &h in &[17u32, 24u32] {
+                let mut rgb12 = Vec::with_capacity((w * h * 3) as usize);
+                for y in 0..h as usize {
+                    for x in 0..w as usize {
+                        rgb12.push(fold_12(x * 137 + y * 61));
+                        rgb12.push(fold_12(x * 53 + y * 149 + 600));
+                        rgb12.push(fold_12(x * 181 + y * 37 + 1500));
+                    }
+                }
+
+                // 1. C -> Rust bit-exact decode of 12-bit SOF1 mixed sampling (fancy upsampling)
+                // SAFETY: `rgb12` has exact length `w * h * 3` matching `JCS_RGB` and `oracle` is open.
+                let c_jpg = unsafe {
+                    c_encode_custom_12bit(&oracle, w, h, JCS_RGB, 3, 90, false, 0, &pat, &rgb12)
+                };
+                let rs_dec = decode(&c_jpg).unwrap();
+                assert_eq!(rs_dec.precision, 12);
+                // SAFETY: `c_jpg` is a complete 12-bit JPEG bitstream produced above for live `oracle`.
+                let (_, _, _, c_dec) = unsafe { oracle.decode_12bit(&c_jpg) };
+                assert_eq!(
+                    rs_dec.samples.as_u16().unwrap(),
+                    c_dec.as_slice(),
+                    "C->Rust 12-bit mixed sampling mismatch for {w}x{h} pat={pat:?}"
+                );
+
+                // Box upsampling smoke + bounds check
+                let rs_box = jpeg_rs::decode_with_options(
+                    &c_jpg,
+                    &DecodeOptions {
+                        fancy_upsampling: false,
+                        ..DecodeOptions::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(rs_box.samples.as_u16().unwrap().len(), (w * h * 3) as usize);
+
+                // 2. Rust -> C encode & bit-exact decode parity
+                let rs_jpg = encode_u16(
+                    &rgb12,
+                    &EncodeConfig::new(w, h, ColorSpace::YCbCr)
+                        .with_precision(12)
+                        .with_mode(EncodingMode::ExtendedSequential)
+                        .with_subsampling(sub)
+                        .with_quality(90),
+                )
+                .unwrap();
+                let rs_self = decode(&rs_jpg).unwrap();
+                // SAFETY: `rs_jpg` is a valid 12-bit JPEG bitstream encoded by `jpeg-rs` for live `oracle`.
+                let (_, _, _, c_from_rs) = unsafe { oracle.decode_12bit(&rs_jpg) };
+                assert_eq!(
+                    rs_self.samples.as_u16().unwrap(),
+                    c_from_rs.as_slice(),
+                    "Rust->C 12-bit mixed sampling mismatch for {w}x{h} pat={pat:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn differential_round3_subsampled_grayscale_non_interleaved() {
+    let Some(oracle) = LibJpegOracle::open() else {
+        return;
+    };
+    let samplings = [(2u8, 1u8), (1, 2), (2, 2), (3, 1), (4, 2)];
+    let dims = [(16u32, 16u32), (24, 24), (19, 25), (37, 29), (9, 17)];
+    let restart_intervals = [0u16, 1, 3, 8];
+
+    for &(hs, vs) in &samplings {
+        let sub = Subsampling::Custom([(hs, vs), (1, 1), (1, 1), (1, 1)]);
+        for &(w, h) in &dims {
+            let wu = w as usize;
+            let hu = h as usize;
+            let gray8: Vec<u8> = (0..wu * hu)
+                .map(|i| fold_u8((i % wu) * 13 + (i / wu) * 7 + 19))
+                .collect();
+            let gray12: Vec<u16> = (0..wu * hu)
+                .map(|i| fold_12((i % wu) * 197 + (i / wu) * 89 + 300))
+                .collect();
+
+            for &ri in &restart_intervals {
+                for &opt in &[false, true] {
+                    // --- 8-bit C -> Rust (sequential + raw planar + restarts) ---
+                    // SAFETY: `gray8` has `w * h` bytes matching `JCS_GRAYSCALE` (1 component) and `oracle` is live.
+                    let c_jpg8 = unsafe {
+                        c_encode_custom_8bit(
+                            &oracle,
+                            w,
+                            h,
+                            JCS_GRAYSCALE,
+                            1,
+                            85,
+                            opt,
+                            u32::from(ri),
+                            &[(hs, vs)],
+                            &gray8,
+                        )
+                    };
+                    // SAFETY: `c_jpg8` is a complete 8-bit JPEG bitstream and `oracle` is live.
+                    let (_, _, _, c_dec8) = unsafe { oracle.decode_8bit(&c_jpg8) };
+                    let rs_dec8 = decode(&c_jpg8).unwrap();
+                    assert_eq!(
+                        rs_dec8.samples.as_u8().unwrap(),
+                        c_dec8.as_slice(),
+                        "8b C->Rust gray {w}x{h} {hs}x{vs} ri={ri} opt={opt}"
+                    );
+                    let rs_raw8 =
+                        decode_raw_planar(&c_jpg8, None, &DecodeOptions::default()).unwrap();
+                    assert_eq!(rs_raw8.plane_dims, vec![(wu, hu)]);
+                    assert_eq!(rs_raw8.planes[0].as_u8().unwrap(), c_dec8.as_slice());
+
+                    // --- 8-bit Rust -> C (Baseline + Progressive + encode_raw_planar_u8) ---
+                    for &mode in &[EncodingMode::Baseline, EncodingMode::Progressive] {
+                        let cfg8 = EncodeConfig::new(w, h, ColorSpace::Grayscale)
+                            .with_subsampling(sub)
+                            .with_mode(mode)
+                            .with_restart_interval(ri)
+                            .with_optimize_huffman(opt)
+                            .with_quality(85);
+                        let rs_jpg8 = encode_u8(&gray8, &cfg8).unwrap();
+                        let rs_self8 = decode(&rs_jpg8).unwrap();
+                        // SAFETY: `rs_jpg8` is a valid 8-bit JPEG bitstream encoded by `jpeg-rs` for live `oracle`.
+                        let (_, _, _, c_from_rs8) = unsafe { oracle.decode_8bit(&rs_jpg8) };
+                        assert_eq!(
+                            rs_self8.samples.as_u8().unwrap(),
+                            c_from_rs8.as_slice(),
+                            "8b Rust->C gray {w}x{h} {hs}x{vs} {mode:?} ri={ri} opt={opt}"
+                        );
+                        assert!(psnr_u8(&gray8, &c_from_rs8) > 25.0);
+
+                        let raw_jpg8 =
+                            jpeg_rs::encode_raw_planar_u8(&[&gray8], &cfg8, None, TablesMode::BOTH)
+                                .unwrap();
+                        // SAFETY: `raw_jpg8` is a valid 8-bit JPEG bitstream encoded by `jpeg-rs` for live `oracle`.
+                        let (_, _, _, c_from_raw8) = unsafe { oracle.decode_8bit(&raw_jpg8) };
+                        assert_eq!(c_from_raw8, c_from_rs8);
+                    }
+
+                    // --- 12-bit C -> Rust & Rust -> C ---
+                    // SAFETY: `gray12` has `w * h` `u16` samples matching `JCS_GRAYSCALE` (1 component) and `oracle` is live.
+                    let c_jpg12 = unsafe {
+                        c_encode_custom_12bit(
+                            &oracle,
+                            w,
+                            h,
+                            JCS_GRAYSCALE,
+                            1,
+                            90,
+                            opt,
+                            u32::from(ri),
+                            &[(hs, vs)],
+                            &gray12,
+                        )
+                    };
+                    // SAFETY: `c_jpg12` is a complete 12-bit JPEG bitstream and `oracle` is live.
+                    let (_, _, _, c_dec12) = unsafe { oracle.decode_12bit(&c_jpg12) };
+                    let rs_dec12 = decode(&c_jpg12).unwrap();
+                    assert_eq!(
+                        rs_dec12.samples.as_u16().unwrap(),
+                        c_dec12.as_slice(),
+                        "12b C->Rust gray {w}x{h} {hs}x{vs} ri={ri} opt={opt}"
+                    );
+                    let rs_raw12 =
+                        decode_raw_planar(&c_jpg12, None, &DecodeOptions::default()).unwrap();
+                    assert_eq!(rs_raw12.plane_dims, vec![(wu, hu)]);
+                    assert_eq!(rs_raw12.planes[0].as_u16().unwrap(), c_dec12.as_slice());
+
+                    for &mode in &[EncodingMode::ExtendedSequential, EncodingMode::Progressive] {
+                        let cfg12 = EncodeConfig::new(w, h, ColorSpace::Grayscale)
+                            .with_precision(12)
+                            .with_subsampling(sub)
+                            .with_mode(mode)
+                            .with_restart_interval(ri)
+                            .with_optimize_huffman(opt)
+                            .with_quality(90);
+                        let rs_jpg12 = encode_u16(&gray12, &cfg12).unwrap();
+                        let rs_self12 = decode(&rs_jpg12).unwrap();
+                        // SAFETY: `rs_jpg12` is a valid 12-bit JPEG bitstream encoded by `jpeg-rs` for live `oracle`.
+                        let (_, _, _, c_from_rs12) = unsafe { oracle.decode_12bit(&rs_jpg12) };
+                        assert_eq!(
+                            rs_self12.samples.as_u16().unwrap(),
+                            c_from_rs12.as_slice(),
+                            "12b Rust->C gray {w}x{h} {hs}x{vs} {mode:?} ri={ri} opt={opt}"
+                        );
+
+                        let raw_jpg12 = jpeg_rs::encode_raw_planar_u16(
+                            &[&gray12],
+                            &cfg12,
+                            None,
+                            TablesMode::BOTH,
+                        )
+                        .unwrap();
+                        // SAFETY: `raw_jpg12` is a valid 12-bit JPEG bitstream encoded by `jpeg-rs` for live `oracle`.
+                        let (_, _, _, c_from_raw12) = unsafe { oracle.decode_12bit(&raw_jpg12) };
+                        assert_eq!(c_from_raw12, c_from_rs12);
+                    }
+                }
+            }
+        }
+    }
+}

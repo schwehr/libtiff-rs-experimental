@@ -46,11 +46,91 @@ dependencies = [
 ]
 
 [[package]]
+name = "libgeotiff-cabi"
+version = "0.1.0"
+dependencies = [
+ "c-variadic-abi",
+ "diff-harness",
+ "libgeotiff-core",
+ "libtiff-cabi",
+ "libtiff-core",
+ "proj-lite-rs",
+]
+
+[[package]]
+name = "libgeotiff-cli"
+version = "0.1.0"
+dependencies = [
+ "diff-harness",
+ "libgeotiff-core",
+ "libtiff-core",
+ "proj-lite-rs",
+]
+
+[[package]]
+name = "libgeotiff-core"
+version = "0.1.0"
+dependencies = [
+ "diff-harness",
+ "libtiff-core",
+ "proj-lite-rs",
+]
+
+[[package]]
+name = "libtiff-cabi"
+version = "4.7.2"
+dependencies = [
+ "c-variadic-abi",
+ "diff-harness",
+ "libtiff-core",
+ "tiff-simd",
+]
+
+[[package]]
+name = "libtiff-cli"
+version = "0.1.0"
+dependencies = [
+ "diff-harness",
+ "jpeg-rs",
+ "libtiff-core",
+]
+
+[[package]]
+name = "libtiff-core"
+version = "0.1.0"
+dependencies = [
+ "deflate-rs",
+ "diff-harness",
+ "jbig1-rs",
+ "jpeg-rs",
+ "lerc-rs",
+ "lzma2-rs",
+ "tiff-simd",
+ "webp-rs",
+ "zstd-rs",
+]
+
+[[package]]
 name = "lzma2-rs"
 version = "0.1.0"
 dependencies = [
  "diff-harness",
  "tiff-simd",
+]
+
+[[package]]
+name = "proj-lite-rs"
+version = "0.1.0"
+dependencies = [
+ "diff-harness",
+ "sqlite3-readonly-rs",
+]
+
+[[package]]
+name = "sqlite3-readonly-rs"
+version = "0.1.0"
+dependencies = [
+ "diff-harness",
 ]
 
 [[package]]

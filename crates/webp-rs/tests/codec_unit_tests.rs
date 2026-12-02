@@ -138,10 +138,11 @@ fn test_bool_coder_roundtrip_and_errors() {
     let tree: [i8; 6] = [0, 2, -1, 4, -2, -3];
     let probs = [120u8, 130, 140];
     for sym in 0..4u8 {
-        writer.write_tree(&tree, &probs, sym);
+        writer.write_tree(&tree, &probs, sym).unwrap();
     }
 
     let bytes = writer.finish();
+    assert_eq!(bytes.last().copied(), Some(0));
     let mut reader = Vp8BitReader::new(&bytes).unwrap();
     for (bit, prob) in seq {
         assert_eq!(reader.read_bit(prob), bit);
@@ -153,7 +154,7 @@ fn test_bool_coder_roundtrip_and_errors() {
     assert_eq!(reader.read_signed(6), 19);
     assert_eq!(reader.read_signed(4), 0);
     for sym in 0..4u8 {
-        assert_eq!(reader.read_tree(&tree, &probs), sym);
+        assert_eq!(reader.read_tree(&tree, &probs).unwrap(), sym);
     }
     assert!(reader.check_eof().is_ok());
 }
@@ -532,7 +533,7 @@ fn test_vp8_header_edge_cases_and_malformed_bitstreams() {
             let btree: [i8; 18] = [
                 0, 2, -1, 4, -2, 6, 8, 12, -3, 10, -4, -5, -6, 14, -7, 16, -8, -9,
             ];
-            p0_clean.write_tree(&btree, &[128; 9], bm);
+            p0_clean.write_tree(&btree, &[128; 9], bm).unwrap();
             let _ = bm;
         }
         p0_clean.write_bit(0, 142); // UV DC_PRED
@@ -3138,7 +3139,7 @@ fn test_round1_misc_coverage_vp8_sharpyuv_riff_lib_bool() {
             for sx in 0..4 {
                 if mb_idx == 3 && sy == 3 && sx == 3 {
                     // `above = 0, left = 0`, `mb_x = 1 == mb_w - 1`, `sy = 3`, `sx = 3` -> `vp8.rs:1051-1052`!
-                    p0.write_tree(&bmode_tree, &bprobs_0_0, 6);
+                    p0.write_tree(&bmode_tree, &bprobs_0_0, 6).unwrap();
                 } else {
                     p0.write_bit(0, 231);
                 }
@@ -3769,9 +3770,9 @@ fn test_vp8l_coverage_cold_tail_transforms_and_api_edges() {
             pbud.push(ec_c, ec_l);
         }
         for _gid in 0..128usize {
-            pack_pow2_normal(&mut pbud, 2, 280); // 2 KiB LUT
-            pack_pow2_normal(&mut pbud, 2, 256); // 2 KiB LUT
-            pack_pow2_normal(&mut pbud, 2, 256); // 2 KiB LUT
+            pack_pow2_normal(&mut pbud, 8, 280); // 1 KiB real LUT
+            pack_pow2_normal(&mut pbud, 8, 256); // 1 KiB real LUT
+            pack_pow2_normal(&mut pbud, 8, 256); // 1 KiB real LUT
             pack_single_sym(&mut pbud, 255);
             pack_single_sym(&mut pbud, 1);
         }
@@ -5423,4 +5424,1291 @@ fn test_vp8_idct_pass1_wrap16_repro() {
         &yuv.v[last_v_row..last_v_row + 8],
         &[118, 124, 115, 129, 0, 0, 255, 255]
     );
+}
+
+#[test]
+fn test_bool_tree_bounds_and_depth_validation() {
+    let valid = [0xAAu8; 8];
+    let mut r = Vp8BitReader::new(&valid).unwrap();
+    // Out-of-bounds probability index
+    assert!(matches!(
+        r.read_tree(&[0, -1], &[]),
+        Err(WebpError::InvalidBitstream(_))
+    ));
+    // Out-of-bounds node index (`idx + 1 >= tree.len()`)
+    assert!(matches!(
+        r.read_tree(&[0], &[128]),
+        Err(WebpError::InvalidBitstream(_))
+    ));
+    // i8::MIN leaf overflow
+    assert!(matches!(
+        r.read_tree(&[i8::MIN, i8::MIN], &[128]),
+        Err(WebpError::InvalidBitstream(_))
+    ));
+    // Cyclic / depth > 16 tree (`2 -> 2 -> 2 ...`)
+    assert!(matches!(
+        r.read_tree(&[2, 2, 2, 2], &[128, 128]),
+        Err(WebpError::InvalidBitstream(_))
+    ));
+
+    let mut w = Vp8BitWriter::new();
+    // Out-of-bounds node index in write_tree
+    assert!(matches!(
+        w.write_tree(&[0], &[128], 0),
+        Err(WebpError::InvalidInput(_))
+    ));
+    // Out-of-bounds probability index in write_tree
+    assert!(matches!(
+        w.write_tree(&[0, -1], &[], 0),
+        Err(WebpError::InvalidInput(_))
+    ));
+    // i8::MIN leaf overflow in write_tree
+    assert!(matches!(
+        w.write_tree(&[i8::MIN, i8::MIN], &[128], 0),
+        Err(WebpError::InvalidInput(_))
+    ));
+    // Cyclic / depth > 16 tree in write_tree
+    assert!(matches!(
+        w.write_tree(&[2, 2, 2, 2], &[128, 128], 0),
+        Err(WebpError::InvalidInput(_))
+    ));
+    // Missing symbol in valid tree
+    assert!(matches!(
+        w.write_tree(&[0, -1], &[128], 9),
+        Err(WebpError::InvalidInput(_))
+    ));
+}
+
+#[rustfmt::skip]
+const RFC_COEFF_UPDATE_PROBS: [u8; 1056] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 176, 246, 255, 255, 255, 255, 255, 255, 255, 255, 255, 223, 241, 252, 255,
+    255, 255, 255, 255, 255, 255, 255, 249, 253, 253, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 244, 252, 255, 255, 255, 255, 255, 255, 255, 255, 234, 254, 254,
+    255, 255, 255, 255, 255, 255, 255, 255, 253, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 246, 254, 255, 255, 255, 255, 255, 255, 255, 255, 239, 253,
+    254, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 254, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 248, 254, 255, 255, 255, 255, 255, 255, 255, 255, 251,
+    255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    251, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 254, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 254, 253, 255, 254, 255, 255, 255, 255, 255,
+    255, 250, 255, 254, 255, 254, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 217, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 225, 252, 241, 253, 255, 255, 254, 255, 255, 255, 255, 234, 250,
+    241, 250, 253, 255, 253, 254, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 223, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 238,
+    253, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 248, 254, 255, 255, 255,
+    255, 255, 255, 255, 255, 249, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 253, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 247, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 253, 254, 255,
+    255, 255, 255, 255, 255, 255, 255, 252, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 254,
+    255, 255, 255, 255, 255, 255, 255, 255, 253, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254,
+    253, 255, 255, 255, 255, 255, 255, 255, 255, 250, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    186, 251, 250, 255, 255, 255, 255, 255, 255, 255, 255, 234, 251, 244, 254, 255,
+    255, 255, 255, 255, 255, 255, 251, 251, 243, 253, 254, 255, 254, 255, 255, 255,
+    255, 255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 236, 253, 254, 255,
+    255, 255, 255, 255, 255, 255, 255, 251, 253, 253, 254, 254, 255, 255, 255, 255,
+    255, 255, 255, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 254, 254, 254,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 254,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 248, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 250, 254, 252, 254, 255, 255, 255, 255, 255, 255, 255, 248, 254,
+    249, 253, 255, 255, 255, 255, 255, 255, 255, 255, 253, 253, 255, 255, 255, 255,
+    255, 255, 255, 255, 246, 253, 253, 255, 255, 255, 255, 255, 255, 255, 255, 252,
+    254, 251, 254, 254, 255, 255, 255, 255, 255, 255, 255, 254, 252, 255, 255, 255,
+    255, 255, 255, 255, 255, 248, 254, 253, 255, 255, 255, 255, 255, 255, 255, 255,
+    253, 255, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 251, 254, 255, 255,
+    255, 255, 255, 255, 255, 255, 245, 251, 254, 255, 255, 255, 255, 255, 255, 255,
+    255, 253, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 251, 253, 255,
+    255, 255, 255, 255, 255, 255, 255, 252, 253, 254, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 252, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 249, 255, 254, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    253, 255, 255, 255, 255, 255, 255, 255, 255, 250, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+];
+
+fn build_synthetic_16x16_vp8(
+    show_frame: bool,
+    i16_mode: bool,
+    lf_level: u8,
+    tok_bytes: &[u8],
+) -> Vec<u8> {
+    let mut p0_real = Vp8BitWriter::new();
+    p0_real.write_bit(0, 128);
+    p0_real.write_bit(0, 128);
+    p0_real.write_bit(0, 128);
+    p0_real.write_bit(0, 128);
+    p0_real.write_literal(u32::from(lf_level & 63), 6);
+    p0_real.write_literal(0, 3);
+    p0_real.write_bit(0, 128);
+    p0_real.write_literal(0, 2);
+    p0_real.write_literal(0, 7);
+    for _ in 0..5 {
+        p0_real.write_bit(0, 128);
+    }
+    p0_real.write_bit(0, 128);
+    for &p in &RFC_COEFF_UPDATE_PROBS {
+        p0_real.write_bit(0, p);
+    }
+    p0_real.write_bit(0, 128); // mb_no_skip_coeff = 0
+    if i16_mode {
+        p0_real.write_bit(1, 145);
+        p0_real.write_bit(0, 156);
+        p0_real.write_bit(0, 163);
+    } else {
+        p0_real.write_bit(0, 145); // B_PRED
+        for _ in 0..16 {
+            p0_real.write_bit(0, 231); // B_DC_PRED
+        }
+    }
+    p0_real.write_bit(0, 142); // UV DC_PRED
+    let p0_b = p0_real.finish();
+    let tag = (u32::from(show_frame) << 4) | ((p0_b.len() as u32) << 5);
+    let mut vp8 = Vec::new();
+    vp8.extend_from_slice(&tag.to_le_bytes()[0..3]);
+    vp8.extend_from_slice(&[0x9D, 0x01, 0x2A]);
+    vp8.extend_from_slice(&16u16.to_le_bytes());
+    vp8.extend_from_slice(&16u16.to_le_bytes());
+    vp8.extend_from_slice(&p0_b);
+    vp8.extend_from_slice(tok_bytes);
+    vp8
+}
+
+#[test]
+fn test_vp8_show_frame_zero_rejected() {
+    let mut tok = Vp8BitWriter::new();
+    for _ in 0..32 {
+        tok.write_bit(0, 128);
+    }
+    let vp8_hidden = build_synthetic_16x16_vp8(false, true, 0, &tok.finish());
+    let hdr = parse_vp8_header(&vp8_hidden).unwrap();
+    assert!(!hdr.show_frame);
+    let webp_hidden = mux_vp8(&vp8_hidden, None, 16, 16, &MuxOptions::default()).unwrap();
+    assert!(matches!(
+        probe_info(&webp_hidden),
+        Err(WebpError::InvalidBitstream(_))
+    ));
+    assert!(matches!(
+        decode_rgb(&webp_hidden),
+        Err(WebpError::InvalidBitstream(_))
+    ));
+    assert!(matches!(
+        decode_rgba(&webp_hidden),
+        Err(WebpError::InvalidBitstream(_))
+    ));
+    assert!(matches!(
+        decode_vp8_yuv(&vp8_hidden, false),
+        Err(WebpError::InvalidBitstream(_))
+    ));
+}
+
+#[test]
+fn test_vp8_dct0_n16_eob_preservation_unit() {
+    // Verify `libwebp` `GetCoeffsFast` parity: reaching `n=16` via `DCT_0` returns `eob=16` (`nz=1`).
+    const BANDS: [usize; 16] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7];
+    let t3_dct0_ctx0: [u8; 8] = [24, 112, 52, 182, 81, 222, 121, 1];
+    let t0_dct0_ctx0: [u8; 8] = [128, 136, 98, 185, 101, 204, 152, 1];
+
+    // Case (a1) FIRST=0 (I4x4): block 0 writes EOB=1 (prob 202), then 16 DCT_0 bits to n=16;
+    // block 1 reads ctx=1 (`nz` == 1, prob [126, 38, 182]) and writes DC=+1, then EOB at band1 ctx1 (166).
+    let mut tok_a0 = Vp8BitWriter::new();
+    tok_a0.write_bit(1, 202);
+    for &b in &BANDS[0..16] {
+        tok_a0.write_bit(0, t3_dct0_ctx0[b]);
+    }
+    tok_a0.write_bit(1, 126);
+    tok_a0.write_bit(1, 38);
+    tok_a0.write_bit(0, 182);
+    tok_a0.write_bit(0, 128);
+    tok_a0.write_bit(0, 166);
+    for _ in 0..48 {
+        tok_a0.write_bit(0, 128);
+    }
+    let vp8_a0 = build_synthetic_16x16_vp8(true, false, 0, &tok_a0.finish());
+    let yuv_a0 = decode_vp8_yuv(&vp8_a0, false).unwrap();
+    assert_eq!(&yuv_a0.y[0..4], &[128, 128, 128, 128]);
+    assert_eq!(&yuv_a0.y[4..8], &[129, 129, 129, 129]);
+
+    // Case (a2) FIRST=1 (I16, Y2=0): Y1 block 0 enters loop (`t0[33]=253`), 15 DCT_0s to n=16 -> nz=1;
+    // block 1 reads ctx=1 (`[189, 129, 242]`) and writes AC[1]=+1, then EOB at band2 ctx1 (`181`).
+    let mut tok_a1 = Vp8BitWriter::new();
+    tok_a1.write_bit(0, 198); // Y2 EOB=0
+    tok_a1.write_bit(1, 253); // Y1 block 0 not EOB at n=1 (t0[33]=253)
+    for &b in &BANDS[1..16] {
+        tok_a1.write_bit(0, t0_dct0_ctx0[b]);
+    }
+    tok_a1.write_bit(1, 189); // block 1 EOB=1 (ctx=1)
+    tok_a1.write_bit(1, 129); // n=1 nonzero
+    tok_a1.write_bit(0, 242); // lit 1 -> +4
+    tok_a1.write_bit(0, 128); // +sign
+    tok_a1.write_bit(0, 181); // EOB at n=2, ctx=1
+    for _ in 0..48 {
+        tok_a1.write_bit(0, 128);
+    }
+    let vp8_a1 = build_synthetic_16x16_vp8(true, true, 0, &tok_a1.finish());
+    let yuv_a1 = decode_vp8_yuv(&vp8_a1, false).unwrap();
+    assert_eq!(&yuv_a1.y[0..4], &[128, 128, 128, 128]);
+    assert_ne!(&yuv_a1.y[4..8], &[128, 128, 128, 128]);
+}
+
+#[test]
+fn test_vp8l_1024_radial_alpha_roundtrip() {
+    let w = 1024usize;
+    let h = 1024usize;
+    let mut alpha = Vec::with_capacity(w * h);
+    let half_diag = f32::from(w as u16).hypot(f32::from(h as u16)) / 2.0;
+    for y in 0..h {
+        for x in 0..w {
+            let dx = f32::from(x as u16) - f32::from(w as u16) / 2.0;
+            let dy = f32::from(y as u16) - f32::from(h as u16) / 2.0;
+            let r = (dx * dx + dy * dy).sqrt() / half_diag;
+            alpha.push((255.0 * (1.9 - 2.2 * r)).round().clamp(0.0, 255.0) as u8);
+        }
+    }
+    let alph = webp_rs::vp8::encode_alph(
+        &alpha,
+        w as u32,
+        h as u32,
+        webp_rs::vp8::AlphaFilter::None,
+        true,
+    )
+    .unwrap();
+    let dec = webp_rs::vp8::decode_alph(&alph, w as u32, h as u32).unwrap();
+    assert_eq!(dec, alpha);
+}
+
+#[test]
+fn test_round3_coverage_completion() {
+    use webp_rs::encode_lossless_rgba;
+
+    // 1. `lib.rs` sharp-YUV RGBA + alpha compression true/false + `riff.rs` `mux_vp8l` partial metadata.
+    let mut rgba32 = vec![0u8; 32 * 32 * 4];
+    for y in 0..32usize {
+        for x in 0..32usize {
+            let i = (y * 32 + x) * 4;
+            rgba32[i] = ((x * 7 + y * 3) & 0xFF) as u8;
+            rgba32[i + 1] = ((x * 5 + y * 11) & 0xFF) as u8;
+            rgba32[i + 2] = ((x ^ y) * 9) as u8;
+            rgba32[i + 3] = 128 + ((x + y) & 63) as u8;
+        }
+    }
+    for alpha_compression in [false, true] {
+        let enc = encode_with_options(
+            &rgba32,
+            32,
+            32,
+            32 * 4,
+            PixelFormat::Rgba,
+            &EncodeOptions {
+                lossless: false,
+                quality: 75.0,
+                use_sharp_yuv: true,
+                alpha_compression,
+                ..EncodeOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(decode_rgba(&enc).unwrap().0, 32);
+    }
+
+    let tiny_vp8l =
+        encode_vp8l_rgba(&rgba32, 32, 32, 32 * 4, &Vp8lEncodeConfig::default()).unwrap();
+    for (iccp, exif, xmp) in [
+        (Some(b"ICCP".as_slice()), None, None),
+        (None, Some(b"EXIF".as_slice()), None),
+        (None, None, Some(b"<xmp/>".as_slice())),
+    ] {
+        let muxed = mux_vp8l(&tiny_vp8l, 32, 32, true, &MuxOptions { iccp, exif, xmp }).unwrap();
+        let dm = demux_webp(&muxed).unwrap();
+        assert_eq!(
+            (dm.iccp.is_some(), dm.exif.is_some(), dm.xmp.is_some()),
+            (iccp.is_some(), exif.is_some(), xmp.is_some())
+        );
+    }
+
+    // 2. `vp8l.rs` encoder: `allow_dp` (pal >= 180) lazy_dp (lvl=5), is_dp+use_tri (lvl=7/9),
+    //    `use_pred_over_pal == Some` smooth 200-color, `is_pal_packed && try_rle` (`check_exact`),
+    //    and `pred_est > nopred_est` fallback (`> 256` colors, exact repeating tiles).
+    let mut pal200 = Vec::with_capacity(200 * 4);
+    let mut prng = 0x9E37_79B9u32;
+    let mut next32 = || -> u32 {
+        prng ^= prng << 13;
+        prng ^= prng >> 17;
+        prng ^= prng << 5;
+        prng
+    };
+    for idx in 0..200u32 {
+        // Spread R/G/B sharply per index so Predictor residual entropy exceeds raw index entropy.
+        let h = idx.wrapping_mul(2_654_435_761);
+        pal200.push(((h >> 16) & 0xFF) as u8);
+        pal200.push(((h >> 8) & 0xFF) as u8);
+        pal200.push((h & 0xFF) as u8);
+        pal200.push(255);
+    }
+    let w_dp = 160usize;
+    let h_dp = 160usize;
+    let mut img_dp = vec![0u8; w_dp * h_dp * 4];
+    for i in 0..(w_dp * h_dp) {
+        let ci = if (400..720).contains(&i) {
+            // Exact 320-pixel match from top row (`dist_code == 2` & `best.len >= 256`!).
+            (next32() as usize) % 10 // overwrite below
+        } else {
+            (next32() as usize) % 200
+        };
+        img_dp[i * 4..i * 4 + 4].copy_from_slice(&pal200[ci * 4..ci * 4 + 4]);
+    }
+    // Create exact vertical row repeat (`dist_code == 2`, `len = 320 >= 256`) and a short match (`len = 10`)!
+    for y in 2..=4usize {
+        let src = (y - 1) * w_dp * 4;
+        let dst = y * w_dp * 4;
+        img_dp.copy_within(src..src + w_dp * 4, dst);
+    }
+    img_dp.copy_within(10 * 4..22 * 4, 2000 * 4);
+    // Horizontal constant run of 270 pixels (`dist_code == 2` and `best.len >= 256`) + non-dist1 280-px match (`skip_const`).
+    for x in 0..270usize {
+        let pos = (10 * w_dp + x) * 4;
+        img_dp[pos..pos + 4].copy_from_slice(&pal200[5 * 4..6 * 4]);
+    }
+    let pat24: Vec<usize> = (0..24).map(|k| (k * 7 + 3) % 190).collect();
+    let set_pat = |buf: &mut [u8], dst_start: usize, pat: &[usize]| {
+        for (k, &ci) in pat.iter().enumerate() {
+            let off = (dst_start + k) * 4;
+            buf[off..off + 4].copy_from_slice(&pal200[ci * 4..ci * 4 + 4]);
+        }
+    };
+    set_pat(&mut img_dp, 12 * w_dp, &pat24);
+    for x in 0..256usize {
+        let pos = (12 * w_dp + 24 + x) * 4;
+        img_dp[pos..pos + 4].copy_from_slice(&pal200[6 * 4..7 * 4]);
+    }
+    set_pat(&mut img_dp, 15 * w_dp, &pat24);
+    for x in 0..256usize {
+        let pos = (15 * w_dp + 24 + x) * 4;
+        img_dp[pos..pos + 4].copy_from_slice(&pal200[6 * 4..7 * 4]);
+    }
+    // Length-70 match (`48 <= len < 256`, triggers `seed_best.len >= 48` at next pos) + DP truncation (`short_cap`).
+    let pat70: Vec<usize> = (0..70).map(|k| (k * 13 + 7) % 190).collect();
+    set_pat(&mut img_dp, 40 * w_dp, &pat70);
+    set_pat(&mut img_dp, 42 * w_dp, &pat70);
+    let pat16: Vec<usize> = (0..16).map(|k| (k * 11 + 5) % 190).collect();
+    let pat20: Vec<usize> = (0..20).map(|k| (k * 17 + 1) % 190).collect();
+    set_pat(&mut img_dp, 45 * w_dp, &pat16);
+    set_pat(&mut img_dp, 45 * w_dp + 40, &pat20);
+    set_pat(&mut img_dp, 47 * w_dp, &pat16[..8]);
+    set_pat(&mut img_dp, 47 * w_dp + 5, &pat20);
+    // `lazy_dp` 2-step & 3-step deferred match opportunities (`pos+2` beats `pos`, `pos+3` beats `pos`).
+    let p4_2 = [pat24[10], pat24[11], pat24[0], pat24[1]];
+    let p4_3 = [pat24[12], pat24[13], pat24[14], pat24[0]];
+    set_pat(&mut img_dp, 30 * w_dp, &pat24);
+    set_pat(&mut img_dp, 30 * w_dp + 50, &p4_2);
+    set_pat(&mut img_dp, 32 * w_dp, &p4_2);
+    set_pat(&mut img_dp, 32 * w_dp + 2, &pat24);
+    set_pat(&mut img_dp, 35 * w_dp + 50, &p4_3);
+    set_pat(&mut img_dp, 38 * w_dp, &p4_3);
+    set_pat(&mut img_dp, 38 * w_dp + 3, &pat24);
+    for level in [5u8, 7, 9] {
+        let enc = encode_vp8l_rgba(
+            &img_dp,
+            w_dp as u32,
+            h_dp as u32,
+            w_dp * 4,
+            &Vp8lEncodeConfig { level, exact: true },
+        )
+        .unwrap();
+        assert_eq!(decode_vp8l_rgba(&enc).unwrap().3, img_dp);
+    }
+
+    // Smooth 200-color palette image (`use_pred_over_pal == Some(...)`).
+    let mut smooth200 = vec![0u8; 32 * 32 * 4];
+    for y in 0..32usize {
+        for x in 0..32usize {
+            let v = ((x * 6 + y * 6) % 200) as u8;
+            let i = (y * 32 + x) * 4;
+            smooth200[i] = v;
+            smooth200[i + 1] = v.wrapping_mul(3);
+            smooth200[i + 2] = v >> 1;
+            smooth200[i + 3] = 255;
+        }
+    }
+    let enc_s200 =
+        encode_vp8l_rgba(&smooth200, 32, 32, 32 * 4, &Vp8lEncodeConfig::default()).unwrap();
+    assert_eq!(decode_vp8l_rgba(&enc_s200).unwrap().3, smooth200);
+
+    // 16-color packed (`width_bits = 1`), `packed.len() = 256*256 = 65536 >= 16384`, 4 distinct regions + RLE.
+    let mut rle16 = vec![0u8; 512 * 256 * 4];
+    for y in 0..256usize {
+        for x in 0..512usize {
+            let q = ((y >= 128) as usize) * 2 + ((x >= 256) as usize);
+            let c = ((q * 4) + (((x >> 4) + (y >> 4)) & 3)) as u8;
+            let i = (y * 512 + x) * 4;
+            rle16[i] = c * 16;
+            rle16[i + 1] = 255 - c * 16;
+            rle16[i + 2] = c * 17;
+            rle16[i + 3] = 255;
+        }
+    }
+    let enc_rle = encode_lossless_rgba(&rle16, 512, 256, 5, true).unwrap();
+    assert_eq!(decode_rgba(&enc_rle).unwrap().2, rle16);
+
+    // 100-color single-channel image (`17 <= pal < 180`, `allow_dp=false`) at `level: 7` -> `hash_tri` (`use_tri`).
+    let mut tri100 = vec![0u8; 64 * 64 * 4];
+    for y in 0..64usize {
+        for x in 0..64usize {
+            let i = (y * 64 + x) * 4;
+            tri100[i] = 10;
+            tri100[i + 1] = ((next32() as usize) % 100) as u8;
+            tri100[i + 2] = 20;
+            tri100[i + 3] = 255;
+        }
+    }
+    let enc_tri100 = encode_vp8l_rgba(
+        &tri100,
+        64,
+        64,
+        64 * 4,
+        &Vp8lEncodeConfig {
+            level: 7,
+            exact: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(decode_vp8l_rgba(&enc_tri100).unwrap().3, tri100);
+
+    // Non-palette (`300` colors) 2-region 128x128 RLE image + 2-region `512x256` 4-color packed meta-RLE
+    // + `cb=4` refinement (`level: 7`) + `use_subg` 200-color smooth + zero-lit estimator.
+    let mut rle_meta4 = vec![0u8; 512 * 256 * 4];
+    for y in 0..256usize {
+        for x in 0..512usize {
+            let base = if y < 128 { 0usize } else { 2usize };
+            // 12 orig px (= 3 packed px) per run, shifted per row so `step_by(8)` sees >=60% runs and tokens >= 2048.
+            let c = base + (((x + (y * 5) % 12) / 12) & 1);
+            let i = (y * 512 + x) * 4;
+            rle_meta4[i] = (c * 70) as u8;
+            rle_meta4[i + 1] = (240 - c * 60) as u8;
+            rle_meta4[i + 2] = (c * 50) as u8;
+            rle_meta4[i + 3] = 255;
+        }
+    }
+    let enc_meta4 = encode_lossless_rgba(&rle_meta4, 512, 256, 5, true).unwrap();
+    assert_eq!(decode_rgba(&enc_meta4).unwrap().2, rle_meta4);
+
+    // Non-palette (>256 colors) 128x128 random 6-px runs of 12 local colors per 16-row band
+    // (`best_cb = 4`, `cb` refinement, `try_rle`, `check_exact` with `cache_bits > 0`).
+    let mut rle_cb4 = vec![0u8; 128 * 128 * 4];
+    let mut cur_c = 0u32;
+    for y in 0..128usize {
+        let band = ((y >> 4) * 12) as u32;
+        for x in 0..128usize {
+            let i = (y * 128 + x) * 4;
+            let c = if y < 3 && (y * 128 + x) < 280 {
+                300 + (y * 128 + x) as u32
+            } else {
+                if x % 6 == 0 {
+                    cur_c = band + ((next32() as usize) % 12) as u32;
+                }
+                cur_c
+            };
+            let h = c.wrapping_mul(2_654_435_761);
+            rle_cb4[i] = ((h >> 16) & 0xFF) as u8;
+            rle_cb4[i + 1] = ((h >> 8) & 0xFF) as u8;
+            rle_cb4[i + 2] = (h & 0xFF) as u8;
+            rle_cb4[i + 3] = 255;
+        }
+    }
+    for level in [4u8, 7] {
+        let enc = encode_lossless_rgba(&rle_cb4, 128, 128, level, true).unwrap();
+        assert_eq!(decode_rgba(&enc).unwrap().2, rle_cb4);
+    }
+
+    // 64x64 200-color smooth wrap-around green + constant R-G / B-G offsets (`use_subg=true` in `use_pred_over_pal`).
+    let mut subg_wrap = vec![0u8; 64 * 64 * 4];
+    for y in 0..64usize {
+        for x in 0..64usize {
+            let g = ((x * 23 + y * 31) % 200) as u8;
+            let i = (y * 64 + x) * 4;
+            subg_wrap[i] = g;
+            subg_wrap[i + 1] = g;
+            subg_wrap[i + 2] = g.wrapping_add(7);
+            subg_wrap[i + 3] = 255;
+        }
+    }
+    let enc_sgw = encode_lossless_rgba(&subg_wrap, 64, 64, 6, true).unwrap();
+    assert_eq!(decode_rgba(&enc_sgw).unwrap().2, subg_wrap);
+
+    // > 256 colors where `y >= 1, x >= 1` are all horizontal copies (`lit_count == 0` in `estimate_stream_cost_bits`).
+    let mut zero_lit = vec![0u8; 32 * 32 * 4];
+    for y in 0..32usize {
+        for x in 0..32usize {
+            let i = (y * 32 + x) * 4;
+            if y == 0 || x == 0 {
+                let c = (y * 32 + x) as u32;
+                let h = c.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                zero_lit[i] = (h >> 16) as u8;
+                zero_lit[i + 1] = (h >> 8) as u8;
+                zero_lit[i + 2] = h as u8;
+                zero_lit[i + 3] = 255;
+            } else {
+                let row0 = (y * 32) * 4;
+                zero_lit.copy_within(row0..row0 + 4, i);
+            }
+        }
+    }
+    let enc_zl = encode_lossless_rgba(&zero_lit, 32, 32, 6, true).unwrap();
+    assert_eq!(decode_rgba(&enc_zl).unwrap().2, zero_lit);
+
+    // 64x64 200-color smooth correlated channels (`use_pred_over_pal` + `use_subg=true`),
+    // 16x16 200-color `R=G, B=0` (`cc_opt=None`), and tiny `2x1` / `4x4` images (`pixels.len() < 4` & `< 64`).
+    let mut subg200 = vec![0u8; 64 * 64 * 4];
+    for y in 0..64usize {
+        for x in 0..64usize {
+            let g = ((x * 3 + y * 3) % 200) as u8;
+            let i = (y * 64 + x) * 4;
+            subg200[i] = g.wrapping_add(1);
+            subg200[i + 1] = g;
+            subg200[i + 2] = g.wrapping_add(2);
+            subg200[i + 3] = 255;
+        }
+    }
+    let enc_subg200 = encode_lossless_rgba(&subg200, 64, 64, 6, true).unwrap();
+    assert_eq!(decode_rgba(&enc_subg200).unwrap().2, subg200);
+
+    let mut flat16 = vec![0u8; 16 * 16 * 4];
+    for y in 0..16usize {
+        for x in 0..16usize {
+            let g = ((x + y * 13) % 200) as u8;
+            let i = (y * 16 + x) * 4;
+            flat16[i] = g;
+            flat16[i + 1] = g;
+            flat16[i + 2] = 0;
+            flat16[i + 3] = 255;
+        }
+    }
+    let enc_f16 = encode_lossless_rgba(&flat16, 16, 16, 6, true).unwrap();
+    assert_eq!(decode_rgba(&enc_f16).unwrap().2, flat16);
+
+    let tiny2x1 = [10u8, 20, 30, 40, 50, 60];
+    let enc_2x1 = encode_lossless_rgb(&tiny2x1, 2, 1, 6).unwrap();
+    assert_eq!(decode_rgb(&enc_2x1).unwrap().2, tiny2x1);
+    let mut tiny4x4 = vec![0u8; 4 * 4 * 3];
+    for (i, ch) in tiny4x4.chunks_exact_mut(3).enumerate() {
+        ch[0] = (i * 15) as u8;
+        ch[1] = (i * 17) as u8;
+        ch[2] = (i * 19) as u8;
+    }
+    let enc_4x4 = encode_lossless_rgb(&tiny4x4, 4, 4, 6).unwrap();
+    assert_eq!(decode_rgb(&enc_4x4).unwrap().2, tiny4x4);
+
+    // > 256 colors with exact 16x16 tiles repeated so `nopred_est < pred_est` (`7498` else).
+    let mut tile_img = vec![0u8; 64 * 64 * 3];
+    for y in 0..64usize {
+        for x in 0..64usize {
+            let tx = x & 15;
+            let ty = y & 15;
+            let i = (y * 64 + x) * 3;
+            let v = ((tx * 17) ^ (ty * 31)) as u8;
+            tile_img[i] = v.wrapping_mul(29);
+            tile_img[i + 1] = (tx * 16 + ty) as u8;
+            tile_img[i + 2] = ((tx ^ ty) * 19) as u8;
+        }
+    }
+    let enc_tile = encode_lossless_rgb(&tile_img, 64, 64, 6).unwrap();
+    assert_eq!(decode_rgb(&enc_tile).unwrap().2, tile_img);
+
+    // 3. `vp8l.rs` decoder `LitFull` (`max_lit_bits = 60 > 56`) for `(WithCache, NoMeta)`,
+    //    `(NoCache, WithMeta)`, and `(WithCache, WithMeta)`.
+    let cl_order: [usize; 19] = [
+        17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    ];
+    let assign_canon = |lens: &[u8]| -> Vec<(u32, u8)> {
+        let mut counts = [0u32; 16];
+        for &l in lens {
+            if l > 0 {
+                counts[usize::from(l)] += 1;
+            }
+        }
+        let mut next_code = [0u32; 16];
+        let mut code = 0u32;
+        for bits in 1..=15usize {
+            code = (code + counts[bits - 1]) << 1;
+            next_code[bits] = code;
+        }
+        lens.iter()
+            .map(|&l| {
+                if l == 0 {
+                    (0, 0)
+                } else {
+                    let c = next_code[usize::from(l)];
+                    next_code[usize::from(l)] += 1;
+                    let rev = u32::from((c as u16).reverse_bits() >> (16 - l));
+                    (rev, l)
+                }
+            })
+            .collect()
+    };
+    let pack_single = |p: &mut LsbBitPacker, sym: u32| {
+        p.push(1, 1);
+        p.push(0, 1);
+        if sym <= 1 {
+            p.push(0, 1);
+            p.push(sym, 1);
+        } else {
+            p.push(1, 1);
+            p.push(sym, 8);
+        }
+    };
+    let pack_simple2 = |p: &mut LsbBitPacker, s0: u32, s1: u32| {
+        p.push(1, 1);
+        p.push(1, 1);
+        if s0 <= 1 {
+            p.push(0, 1);
+            p.push(s0, 1);
+        } else {
+            p.push(1, 1);
+            p.push(s0, 8);
+        }
+        p.push(s1, 8);
+    };
+    let pack_deep16 = |p: &mut LsbBitPacker| -> Vec<(u32, u8)> {
+        let lens = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15];
+        let mut blens = [0u8; 19];
+        for l in &mut blens[1..=14] {
+            *l = 4;
+        }
+        blens[15] = 3;
+        let bcodes = assign_canon(&blens);
+        p.push(0, 1);
+        p.push(15, 4); // num_cl = 19
+        for &sym in &cl_order {
+            p.push(u32::from(blens[sym]), 3);
+        }
+        p.push(1, 1);
+        p.push(1, 3);
+        p.push(14, 4); // max_symbol = 16
+        for &l in &lens {
+            let (c, bl) = bcodes[usize::from(l)];
+            p.push(c, bl);
+        }
+        assign_canon(&lens)
+    };
+
+    for &(with_cache, with_meta) in &[(true, false), (false, true), (true, true)] {
+        let mut p = LsbBitPacker::new();
+        p.push(0x2F, 8);
+        if with_meta {
+            p.push(7, 14); // w=8
+            p.push(7, 14); // h=8
+        } else {
+            p.push(15, 14); // w=16
+            p.push(15, 14); // h=16
+        }
+        p.push(1, 1); // has_alpha
+        p.push(0, 3); // version
+        p.push(0, 1); // no transforms
+        if with_cache {
+            p.push(1, 1);
+            p.push(2, 4); // cache_bits = 2
+        } else {
+            p.push(0, 1);
+        }
+        if with_meta {
+            p.push(1, 1);
+            p.push(0, 3); // hbits = 2 -> 4x4 tiles, entropy_img 2x2
+            p.push(0, 1); // entropy_img no cache
+            pack_simple2(&mut p, 0, 1);
+            pack_single(&mut p, 0);
+            pack_single(&mut p, 0);
+            pack_single(&mut p, 255);
+            pack_single(&mut p, 0);
+            p.push(0, 1);
+            p.push(1, 1);
+            p.push(0, 1);
+            p.push(1, 1);
+        } else {
+            p.push(0, 1);
+        }
+        let gc = pack_deep16(&mut p);
+        let rc = pack_deep16(&mut p);
+        let bc = pack_deep16(&mut p);
+        let ac = pack_deep16(&mut p);
+        pack_single(&mut p, 0);
+        if with_meta {
+            for s in 0..5 {
+                let _ = s;
+                pack_single(&mut p, 0);
+            }
+            for y in 0..8usize {
+                if y < 4 {
+                    // Tile (0,0) = group 0 (`LitFull`!), alternating short & 60-bit pixels.
+                    for x in 0..4usize {
+                        let k = if x & 1 == 0 { 0 } else { 14 };
+                        p.push(gc[k].0, gc[k].1);
+                        p.push(rc[k].0, rc[k].1);
+                        p.push(bc[k].0, bc[k].1);
+                        p.push(ac[k].0, ac[k].1);
+                    }
+                    // Tile (1,0) = group 1 (all single sym -> 0 payload bits).
+                } else {
+                    // Tile (0,1) = group 0
+                    for _ in 0..4usize {
+                        p.push(gc[14].0, gc[14].1);
+                        p.push(rc[14].0, rc[14].1);
+                        p.push(bc[14].0, bc[14].1);
+                        p.push(ac[14].0, ac[14].1);
+                    }
+                }
+            }
+        } else {
+            for idx in 0..256usize {
+                if idx < 16 {
+                    p.push(gc[0].0, gc[0].1);
+                    p.push(rc[1].0, rc[1].1);
+                    p.push(bc[0].0, bc[0].1);
+                    p.push(ac[0].0, ac[0].1);
+                } else {
+                    p.push(gc[14].0, gc[14].1);
+                    p.push(rc[14].0, rc[14].1);
+                    p.push(bc[14].0, bc[14].1);
+                    p.push(ac[14].0, ac[14].1);
+                }
+            }
+        }
+        let bs = p.finish();
+        assert!(decode_vp8l_rgba(&bs).is_ok());
+        for trim in 1..=6usize {
+            assert!(decode_vp8l_rgba(&bs[..bs.len().saturating_sub(trim)]).is_err());
+        }
+    }
+
+    // `apply_cross_color_then_subg_row` (`[SubG, CC]` stream order -> CC then SubG, `w=32`).
+    {
+        let mut p = LsbBitPacker::new();
+        p.push(0x2F, 8);
+        p.push(31, 14); // w=32
+        p.push(3, 14); // h=4
+        p.push(0, 1);
+        p.push(0, 3);
+        // Transform 1: SubtractGreen (runs AFTER CrossColor during reverse transform application).
+        p.push(1, 1);
+        p.push(2, 2);
+        // Transform 2: CrossColor (bits=4 -> tile_w=16, 2x1 tiles: tile 0 nonzero, tile 1 zero).
+        p.push(1, 1);
+        p.push(1, 2);
+        p.push(2, 3);
+        p.push(0, 1); // no cache
+        pack_simple2(&mut p, 0, 5);
+        pack_simple2(&mut p, 0, 7);
+        pack_simple2(&mut p, 0, 3);
+        pack_single(&mut p, 255);
+        pack_single(&mut p, 0);
+        p.push(1, 1);
+        p.push(1, 1);
+        p.push(1, 1);
+        p.push(0, 1);
+        p.push(0, 1);
+        p.push(0, 1);
+        // End of transforms
+        p.push(0, 1);
+        p.push(0, 1); // no cache
+        p.push(0, 1); // no meta
+        pack_single(&mut p, 20);
+        pack_single(&mut p, 30);
+        pack_single(&mut p, 40);
+        pack_single(&mut p, 255);
+        pack_single(&mut p, 0);
+        let bs = p.finish();
+        assert_eq!(decode_vp8l_rgba(&bs).unwrap().0, 32);
+
+        // Also `[CC, SubG]` stream order (`subg && subg_first` inside `apply_row_nonpred_transforms`).
+        let mut p2 = LsbBitPacker::new();
+        p2.push(0x2F, 8);
+        p2.push(31, 14);
+        p2.push(3, 14);
+        p2.push(0, 1);
+        p2.push(0, 3);
+        p2.push(1, 1);
+        p2.push(1, 2);
+        p2.push(2, 3);
+        p2.push(0, 1);
+        pack_single(&mut p2, 0);
+        pack_single(&mut p2, 5);
+        pack_single(&mut p2, 7);
+        pack_single(&mut p2, 255);
+        pack_single(&mut p2, 0);
+        p2.push(1, 1);
+        p2.push(2, 2);
+        p2.push(0, 1);
+        p2.push(0, 1);
+        p2.push(0, 1);
+        pack_single(&mut p2, 20);
+        pack_single(&mut p2, 30);
+        pack_single(&mut p2, 40);
+        pack_single(&mut p2, 255);
+        pack_single(&mut p2, 0);
+        let bs2 = p2.finish();
+        assert_eq!(decode_vp8l_rgba(&bs2).unwrap().0, 32);
+    }
+
+    // 4. `vp8.rs` `q_ac < 8` (`quality: 98.0`) & `y16_evals == 4` (`quality: 85.0`).
+    let mut grad64 = vec![0u8; 64 * 64 * 3];
+    for y in 0..64usize {
+        for x in 0..64usize {
+            let i = (y * 64 + x) * 3;
+            grad64[i] = (x * 3 + y) as u8;
+            grad64[i + 1] = (128 + x - y) as u8;
+            grad64[i + 2] = (64 + y * 2) as u8;
+        }
+    }
+    for quality in [85.0f32, 98.0] {
+        let enc = encode_vp8_rgb(
+            &grad64,
+            64,
+            64,
+            64 * 3,
+            &Vp8EncodeConfig {
+                quality,
+                use_sharp_yuv: false,
+                use_loop_filter: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(decode_vp8_rgb(&enc, false, true).unwrap().0, 64);
+    }
+
+    // 5. Unique `9`-px horizontal runs (`rle_raw` beats greedy `raw`: hits `L6179..=6209` + `cache_bits > 0`)
+    //    plus `8`-color-per-band `9`-px runs (`EncodedToken::Cache` inside `prepare_and_measure_stream`).
+    let mut rle_uniq9 = vec![0u8; 128 * 128 * 4];
+    let mut cur_u = [0u8; 4];
+    let mut run_id = 0u32;
+    for y in 0..128usize {
+        for x in 0..128usize {
+            if x % 9 == 0 {
+                run_id += 1;
+                let h = run_id.wrapping_mul(2_654_435_761);
+                cur_u = [
+                    ((h >> 16) & 0xFF) as u8,
+                    ((h >> 8) & 0xFF) as u8,
+                    (h & 0xFF) as u8,
+                    255,
+                ];
+            }
+            let i = (y * 128 + x) * 4;
+            rle_uniq9[i..i + 4].copy_from_slice(&cur_u);
+        }
+    }
+    for level in [4u8, 6, 7] {
+        let enc = encode_lossless_rgba(&rle_uniq9, 128, 128, level, true).unwrap();
+        assert_eq!(decode_rgba(&enc).unwrap().2, rle_uniq9);
+    }
+
+    let mut rle_cache_meta = vec![0u8; 128 * 128 * 4];
+    let mut rng_cm = 0xCAFE_BABEu32;
+    let mut cur_cm = [0u8; 4];
+    for y in 0..128usize {
+        let band = if y < 64 { 0u32 } else { 10u32 };
+        for x in 0..128usize {
+            let i = (y * 128 + x) * 4;
+            let c = if y < 3 && (y * 128 + x) < 280 {
+                300 + (y * 128 + x) as u32
+            } else {
+                if x % 9 == 0 {
+                    rng_cm ^= rng_cm << 13;
+                    rng_cm ^= rng_cm >> 17;
+                    rng_cm ^= rng_cm << 5;
+                    cur_cm = {
+                        let k = band + (rng_cm % 8);
+                        let h = k.wrapping_mul(2_654_435_761);
+                        [
+                            ((h >> 16) & 0xFF) as u8,
+                            ((h >> 8) & 0xFF) as u8,
+                            (h & 0xFF) as u8,
+                            255,
+                        ]
+                    };
+                }
+                let _ = cur_cm;
+                0u32
+            };
+            if y < 3 && (y * 128 + x) < 280 {
+                let h = c.wrapping_mul(2_654_435_761);
+                rle_cache_meta[i] = ((h >> 16) & 0xFF) as u8;
+                rle_cache_meta[i + 1] = ((h >> 8) & 0xFF) as u8;
+                rle_cache_meta[i + 2] = (h & 0xFF) as u8;
+                rle_cache_meta[i + 3] = 255;
+            } else {
+                rle_cache_meta[i..i + 4].copy_from_slice(&cur_cm);
+            }
+        }
+    }
+    for level in [4u8, 6, 7] {
+        let enc = encode_lossless_rgba(&rle_cache_meta, 128, 128, level, true).unwrap();
+        assert_eq!(decode_rgba(&enc).unwrap().2, rle_cache_meta);
+    }
+}
+
+#[test]
+fn test_s1t19_w3r6_001_vp8l_and_alph_memory_budget_edges() {
+    use webp_rs::{
+        DecodeOptions, EncodeOptions, PixelFormat, WebpError, decode_with_options,
+        encode_with_options,
+    };
+
+    let build_bomb_vp8l_payload = |w: u32, h: u32, with_sig: bool| -> Vec<u8> {
+        let mut p = LsbBitPacker::new();
+        if with_sig {
+            p.push(0x2F, 8);
+            p.push(w - 1, 14);
+            p.push(h - 1, 14);
+            p.push(1, 1);
+            p.push(0, 3);
+        }
+        p.push(0, 1); // no transforms
+        p.push(0, 1); // no color cache
+        p.push(1, 1); // meta = 1
+        p.push(0, 3); // hbits = 2
+        p.push(0, 1); // eimg no cache
+        pack_single_sym(&mut p, 255); // green=255
+        pack_single_sym(&mut p, 255); // red=255 => gid=65535
+        pack_single_sym(&mut p, 0);
+        pack_single_sym(&mut p, 255);
+        pack_single_sym(&mut p, 0);
+        p.finish()
+    };
+
+    // 1. VP8L meta-Huffman bomb (`used`, `map`, `DecodeScratch`) under memory & single-alloc budgets.
+    let bomb256 = wrap_riff(&make_chunk(
+        VP8L_FOURCC,
+        &build_bomb_vp8l_payload(256, 256, true),
+    ));
+    for (mem_cap, single_cap) in [
+        (Some(2_000), None),  // fails DecodeScratch lengths (2,330 B) inside eimg
+        (Some(20_000), None), // fails eimg `used` (65,536 B)
+        (Some(80_000), None), // passes `used` (65,536 B), fails `map` (131,072 B)
+        (None, Some(64_000)), // fails `max_single` on `used` even when max_memory_bytes=None
+    ] {
+        for fmt in [PixelFormat::Rgba, PixelFormat::Rgb] {
+            let err = decode_with_options(
+                &bomb256,
+                fmt,
+                &DecodeOptions {
+                    max_memory_bytes: mem_cap,
+                    max_single_alloc_bytes: single_cap,
+                    ..DecodeOptions::default()
+                },
+            );
+            assert!(
+                matches!(err, Err(WebpError::AllocationLimitExceeded(_))),
+                "expected AllocationLimitExceeded for {mem_cap:?}/{single_cap:?}/{fmt:?}, got {err:?}"
+            );
+        }
+    }
+
+    // 2. DecodeScratch second-buffer (`sym_codes`) rejection at `2330 <= cap < 5402`.
+    let valid_16 = encode_with_options(
+        &vec![42u8; 16 * 16 * 4],
+        16,
+        16,
+        16 * 4,
+        PixelFormat::Rgba,
+        &EncodeOptions {
+            lossless: true,
+            ..EncodeOptions::default()
+        },
+    )
+    .unwrap();
+    for cap in [2_000usize, 4_000] {
+        let err = decode_with_options(
+            &valid_16,
+            PixelFormat::Rgba,
+            &DecodeOptions {
+                max_memory_bytes: Some(cap),
+                ..DecodeOptions::default()
+            },
+        );
+        assert!(matches!(err, Err(WebpError::AllocationLimitExceeded(_))));
+    }
+
+    // 3. Unused group (`!build_lut`) with 2-symbol simple code + used group 2-symbol simple budget.
+    {
+        let mut p = LsbBitPacker::new();
+        p.push(0x2F, 8);
+        p.push(15, 14);
+        p.push(15, 14);
+        p.push(1, 1);
+        p.push(0, 3);
+        p.push(0, 1); // no transforms
+        p.push(0, 1); // no cache
+        p.push(1, 1); // meta = 1
+        p.push(2, 3); // hbits = 4 => 1x1 eimg
+        p.push(0, 1); // eimg no cache
+        pack_single_sym(&mut p, 2); // green=2
+        pack_single_sym(&mut p, 0);
+        pack_single_sym(&mut p, 0);
+        pack_single_sym(&mut p, 255);
+        pack_single_sym(&mut p, 0);
+        // gid=0 (unused), gid=1 (unused), gid=2 (used):
+        for gid in 0..3 {
+            if gid == 1 {
+                // 2-symbol simple code skipped because `!build_lut`
+                p.push(1, 1);
+                p.push(1, 1);
+                p.push(0, 1);
+                p.push(0, 1);
+                p.push(1, 8);
+            } else if gid == 2 {
+                p.push(1, 1);
+                p.push(1, 1);
+                p.push(0, 1);
+                p.push(0, 1);
+                p.push(1, 8);
+            } else {
+                pack_single_sym(&mut p, 0);
+            }
+            pack_single_sym(&mut p, 0);
+            pack_single_sym(&mut p, 0);
+            pack_single_sym(&mut p, 255);
+            pack_single_sym(&mut p, 0);
+        }
+        for _ in 0..256 {
+            p.push(0, 1);
+        }
+        let riff = wrap_riff(&make_chunk(VP8L_FOURCC, &p.finish()));
+        let dec = decode_with_options(&riff, PixelFormat::Rgba, &DecodeOptions::default()).unwrap();
+        assert_eq!(dec.pixels.len(), 256 * 4);
+        // Budget covers eimg (4) + scratch (5402) + 1 group (144) = 5550, fails simple2 (8 B).
+        let err = decode_with_options(
+            &riff,
+            PixelFormat::Rgba,
+            &DecodeOptions {
+                max_memory_bytes: Some(5_550),
+                ..DecodeOptions::default()
+            },
+        );
+        assert!(matches!(err, Err(WebpError::AllocationLimitExceeded(_))));
+    }
+
+    // 4. `color_cache_bits = 10` (`non_zero = 1024 > 512`) exercises `sym_codes` capacity growth & single cap.
+    {
+        let mut p = LsbBitPacker::new();
+        p.push(0x2F, 8);
+        p.push(7, 14);
+        p.push(7, 14);
+        p.push(1, 1);
+        p.push(0, 3);
+        p.push(0, 1); // no transforms
+        p.push(1, 1); // use_color_cache = 1
+        p.push(10, 4); // cache_bits = 10 => alphabet = 1304
+        p.push(0, 1); // meta = 0
+        // Normal green code with 1024 symbols of length 10 (`non_zero = 1024 > 512`).
+        let mut bcode_lens = [0u8; 19];
+        bcode_lens[10] = 1;
+        bcode_lens[16] = 1;
+        let bcodes = assign_test_codes(&bcode_lens);
+        let num_cl = 14usize; // TEST_CL_ORDER[13] == 10
+        p.push(0, 1); // normal
+        p.push((num_cl - 4) as u32, 4);
+        for &sym in &TEST_CL_ORDER[..num_cl] {
+            p.push(u32::from(bcode_lens[sym]), 3);
+        }
+        // 1 + 170*6 + 3 = 1024 => 172 tokens -> use 8-bit max_sym (`172 - 2 = 170`).
+        p.push(1, 1);
+        p.push(3, 3); // length_nbits = 8
+        p.push(170, 8);
+        let (c10, l10) = bcodes[10];
+        let (c16, l16) = bcodes[16];
+        p.push(c10, l10);
+        for _ in 0..170 {
+            p.push(c16, l16);
+            p.push(3, 2); // repeat 6
+        }
+        p.push(c16, l16);
+        p.push(0, 2); // repeat 3
+        pack_single_sym(&mut p, 0);
+        pack_single_sym(&mut p, 0);
+        pack_single_sym(&mut p, 255);
+        pack_single_sym(&mut p, 0);
+        for _ in 0..64 {
+            p.push(0, 10);
+        }
+        let riff = wrap_riff(&make_chunk(VP8L_FOURCC, &p.finish()));
+        let dec = decode_with_options(&riff, PixelFormat::Rgba, &DecodeOptions::default()).unwrap();
+        assert_eq!(dec.pixels.len(), 64 * 4);
+        let err = decode_with_options(
+            &riff,
+            PixelFormat::Rgba,
+            &DecodeOptions {
+                max_single_alloc_bytes: Some(5_000), // rejects `1024 * 6 = 6144 B` sym_codes realloc
+                ..DecodeOptions::default()
+            },
+        );
+        assert!(matches!(err, Err(WebpError::AllocationLimitExceeded(_))));
+    }
+
+    // 5. `build_arena` skipped cleanly under tight budget while pixel output stays exact.
+    {
+        let mut img = vec![0u8; 32 * 32 * 4];
+        for (i, ch) in img.iter_mut().enumerate() {
+            *ch = ((i * 37) ^ (i >> 2)) as u8;
+        }
+        let riff = encode_with_options(
+            &img,
+            32,
+            32,
+            32 * 4,
+            PixelFormat::Rgba,
+            &EncodeOptions {
+                lossless: true,
+                level: 0,
+                exact: true,
+                ..EncodeOptions::default()
+            },
+        )
+        .unwrap();
+        let ref_dec =
+            decode_with_options(&riff, PixelFormat::Rgba, &DecodeOptions::default()).unwrap();
+        let tight_dec = decode_with_options(
+            &riff,
+            PixelFormat::Rgba,
+            &DecodeOptions {
+                max_memory_bytes: Some(12_000), // fits scratch+LUTs, skips optional 5,120 B arena
+                ..DecodeOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(tight_dec.pixels, ref_dec.pixels);
+    }
+
+    // 6. Lossy `VP8X + ALPH(VP8L bomb) + VP8` bounded in BOTH `Rgba` and `Rgb`, valid passes too.
+    {
+        let rgba = vec![120u8; 64 * 64 * 4];
+        let lossy_rgba = encode_with_options(
+            &rgba,
+            64,
+            64,
+            64 * 4,
+            PixelFormat::Rgba,
+            &EncodeOptions {
+                lossless: false,
+                quality: 75.0,
+                ..EncodeOptions::default()
+            },
+        )
+        .unwrap();
+        // Extract VP8 payload cleanly from `lossy_rgba` (VP8X + ALPH + VP8 ) or `lossy_rgb`
+        let lossy_rgb = encode_with_options(
+            &vec![120u8; 64 * 64 * 3],
+            64,
+            64,
+            64 * 3,
+            PixelFormat::Rgb,
+            &EncodeOptions {
+                lossless: false,
+                quality: 75.0,
+                ..EncodeOptions::default()
+            },
+        )
+        .unwrap();
+        let vp8_len = u32::from_le_bytes(lossy_rgb[16..20].try_into().unwrap()) as usize;
+        let vp8_payload = &lossy_rgb[20..20 + vp8_len];
+        let mut vp8x = [0u8; 10];
+        vp8x[0] = 0x10;
+        vp8x[4] = 63;
+        vp8x[7] = 63;
+        let mut alph = vec![0x01u8];
+        alph.extend_from_slice(&build_bomb_vp8l_payload(64, 64, false));
+        let mut body = Vec::new();
+        for (tag, data) in [
+            (b"VP8X", &vp8x[..]),
+            (b"ALPH", &alph[..]),
+            (b"VP8 ", vp8_payload),
+        ] {
+            body.extend_from_slice(tag);
+            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            body.extend_from_slice(data);
+            if data.len() & 1 == 1 {
+                body.push(0);
+            }
+        }
+        let mut bomb_vp8x = Vec::with_capacity(12 + body.len());
+        bomb_vp8x.extend_from_slice(b"RIFF");
+        bomb_vp8x.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+        bomb_vp8x.extend_from_slice(b"WEBP");
+        bomb_vp8x.extend_from_slice(&body);
+
+        for fmt in [PixelFormat::Rgba, PixelFormat::Rgb] {
+            let err = decode_with_options(
+                &bomb_vp8x,
+                fmt,
+                &DecodeOptions {
+                    max_memory_bytes: Some(20_000),
+                    max_single_alloc_bytes: Some(12_000),
+                    ..DecodeOptions::default()
+                },
+            );
+            assert!(matches!(err, Err(WebpError::AllocationLimitExceeded(_))));
+            let ok = decode_with_options(
+                &lossy_rgba,
+                fmt,
+                &DecodeOptions {
+                    max_memory_bytes: Some(20_000),
+                    max_single_alloc_bytes: Some(12_000),
+                    ..DecodeOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(ok.width, 64);
+        }
+    }
+
+    // 7. 1x4 VP8L ColorIndexing (wb=1, packed_width == orig_width == 1) in-place unpack path.
+    {
+        let mut p = LsbBitPacker::new();
+        p.push(0x2F, 8);
+        p.push(0, 14); // w - 1 = 0 => 1
+        p.push(3, 14); // h - 1 = 3 => 4
+        p.push(1, 1);
+        p.push(0, 3);
+        p.push(1, 1); // transform: ColorIndexing (table_size = 5 => wb = 1)
+        p.push(3, 2);
+        p.push(4, 8);
+        p.push(0, 1); // palette sub-image no cache
+        pack_single_sym(&mut p, 2);
+        pack_single_sym(&mut p, 0);
+        pack_single_sym(&mut p, 0);
+        pack_single_sym(&mut p, 255);
+        pack_single_sym(&mut p, 0);
+        p.push(0, 1); // end transforms
+        p.push(0, 1); // no cache
+        p.push(0, 1); // no meta
+        pack_single_sym(&mut p, 0);
+        pack_single_sym(&mut p, 0);
+        pack_single_sym(&mut p, 0);
+        pack_single_sym(&mut p, 255);
+        pack_single_sym(&mut p, 0);
+        let riff = wrap_riff(&make_chunk(VP8L_FOURCC, &p.finish()));
+        let dec = decode_with_options(&riff, PixelFormat::Rgba, &DecodeOptions::default()).unwrap();
+        assert_eq!(dec.pixels.len(), 16);
+        assert_eq!(&dec.pixels[..4], &[0, 2, 0, 255]);
+    }
 }

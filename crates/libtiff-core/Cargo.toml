@@ -1,0 +1,26 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "libtiff-core"
+description = "Pure-Rust Classic TIFF, BigTIFF, and MDI raster engine, IFD/tag system, built-in codecs, colorimetry, and RGBA pipeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+tiff-simd = { path = "../tiff-simd" }
+deflate-rs = { path = "../deflate-rs" }
+jpeg-rs = { path = "../jpeg-rs" }
+jbig1-rs = { path = "../jbig1-rs" }
+lerc-rs = { path = "../lerc-rs" }
+lzma2-rs = { path = "../lzma2-rs" }
+zstd-rs = { path = "../zstd-rs" }
+webp-rs = { path = "../webp-rs" }
+
+[dev-dependencies]
+diff-harness = { path = "../diff-harness" }
+
+[lints]
+workspace = true

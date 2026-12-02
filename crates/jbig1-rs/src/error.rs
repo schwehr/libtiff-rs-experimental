@@ -67,6 +67,11 @@ pub enum JbigError {
         /// Configured limit in bytes.
         limit: usize,
     },
+    /// Encoded output stream would exceed configured byte limit.
+    OutputLimitExceeded {
+        /// Configured maximum encoded output size in bytes.
+        limit: usize,
+    },
     /// BIH requested `DPLAST` reuse of a prior private DP table, but none was provided.
     MissingPreviousDpTable,
     /// Unknown or reserved marker code after `ESC` (`0xFF`).
@@ -80,7 +85,7 @@ pub enum JbigError {
     },
     /// Stream contained an `ABORT` (`0xFF 0x04`) marker.
     Aborted,
-    /// `NEWLEN` marker was illegal (e.g., `VLENGTH` disabled, out of bounds, or repeated).
+    /// `NEWLEN` marker was illegal (e.g., `VLENGTH` disabled or out of bounds).
     InvalidNewlen {
         /// Proposed new `YD`.
         new_yd: u32,
@@ -147,6 +152,9 @@ impl fmt::Display for JbigError {
                     f,
                     "allocation {requested} bytes exceeds limit {limit} bytes"
                 )
+            }
+            Self::OutputLimitExceeded { limit } => {
+                write!(f, "encoded JBIG1 output exceeds limit {limit} bytes")
             }
             Self::MissingPreviousDpTable => {
                 write!(f, "BIH specifies DPLAST without a prior private DP table")

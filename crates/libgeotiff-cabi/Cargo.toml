@@ -1,0 +1,28 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "libgeotiff-cabi"
+description = "Drop-in C ABI shared and static library for LibGeoTIFF 1.7.4"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[lib]
+name = "geotiff"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+c-variadic-abi = { path = "../c-variadic-abi" }
+libgeotiff-core = { path = "../libgeotiff-core" }
+proj-lite-rs = { path = "../proj-lite-rs" }
+libtiff-core = { path = "../libtiff-core" }
+
+[dev-dependencies]
+diff-harness = { path = "../diff-harness" }
+libtiff-cabi = { path = "../libtiff-cabi" }
+
+[lints]
+workspace = true

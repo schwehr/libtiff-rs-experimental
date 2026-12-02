@@ -1,0 +1,20 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "libgeotiff-core"
+description = "Pure-Rust GeoTIFF 1.0/1.1 key engine, XTIFF tags, SimpleTags, symbolic dictionaries, and projection normalization"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+libtiff-core = { path = "../libtiff-core" }
+proj-lite-rs = { path = "../proj-lite-rs" }
+
+[dev-dependencies]
+diff-harness = { path = "../diff-harness" }
+
+[lints]
+workspace = true

@@ -812,3 +812,147 @@ fn differential_unused_bit_0x70_and_fse_2state_exhaustive_vs_libzstd() {
     assert!(specific_verified);
     assert!(valid_trees_checked > 0 && invalid_trees_checked > 0);
 }
+
+#[test]
+fn differential_round2_raw_rle_fallback_preserves_repeat_state_and_streaming_flush() {
+    use zstd_rs::frame::{parse_block_header, parse_zstd_frame_header};
+
+    let Some(oracle) = open_optional(LibZstdOracle::open_system(), "libzstd") else {
+        return;
+    };
+
+    let make_comp = |len: usize, seed: u8| -> Vec<u8> {
+        let pat = b"alpha-beta-gamma-0123456789-delta-epsilon-zeta-";
+        let mut v = Vec::with_capacity(len);
+        let mut i = 0usize;
+        while v.len() < len {
+            let take = (len - v.len()).min(pat.len());
+            v.extend_from_slice(&pat[..take]);
+            if v.len() + 3 <= len {
+                v.push(b'[');
+                v.push(seed.wrapping_add((i & 31) as u8));
+                v.push(b'a'.wrapping_add(((i >> 5) & 15) as u8));
+                v.push(b']');
+            }
+            i += 1;
+        }
+        v.truncate(len);
+        v
+    };
+
+    let make_incompressible = |len: usize, mut s: u64| -> Vec<u8> {
+        let mut v = Vec::with_capacity(len);
+        while v.len() < len {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            v.extend_from_slice(&s.to_le_bytes());
+        }
+        v.truncate(len);
+        v
+    };
+
+    let inspect_blocks = |frame: &[u8]| -> Vec<BlockType> {
+        let hdr = parse_zstd_frame_header(frame).expect("valid frame header");
+        let mut pos = hdr.header_len;
+        let mut out = Vec::new();
+        loop {
+            let bh = parse_block_header(&frame[pos..]).expect("valid block header");
+            pos += 3;
+            out.push(bh.block_type);
+            let payload_len = match bh.block_type {
+                BlockType::Rle => 1,
+                BlockType::Raw | BlockType::Compressed => bh.block_size,
+            };
+            pos += payload_len;
+            if bh.last_block {
+                break;
+            }
+        }
+        out
+    };
+
+    // 1. One-shot multi-block frame mixing Compressed -> Raw -> Rle -> Compressed across levels.
+    let seg_len = 128 * 1024;
+    let mut full = Vec::with_capacity(seg_len * 4);
+    full.extend_from_slice(&make_comp(seg_len, b'a'));
+    full.extend_from_slice(&make_incompressible(seg_len, 0x9E37_79B9_7F4A_7C15));
+    full.extend_from_slice(&vec![b'Q'; seg_len]);
+    full.extend_from_slice(&make_comp(seg_len, b'a'));
+
+    for level in [1, 3, 9, 19, 22] {
+        let comp = compress(&full, level).expect("compress mixed blocks");
+        let blocks = inspect_blocks(&comp);
+        assert!(
+            blocks.contains(&BlockType::Raw),
+            "level {level} should emit at least one Raw block: {blocks:?}"
+        );
+        assert!(
+            blocks.contains(&BlockType::Rle),
+            "level {level} should emit at least one Rle block: {blocks:?}"
+        );
+        let first_fallback = blocks
+            .iter()
+            .position(|&b| matches!(b, BlockType::Raw | BlockType::Rle))
+            .unwrap();
+        assert!(
+            blocks[first_fallback + 1..].contains(&BlockType::Compressed),
+            "level {level} should emit Compressed after Raw/Rle fallback: {blocks:?}"
+        );
+
+        let dec_rs = decompress(&comp).expect("zstd-rs decompress mixed frame");
+        assert_eq!(dec_rs, full, "zstd-rs mismatch at level {level}");
+        let dec_c = oracle
+            .decompress(&comp, full.len())
+            .expect("libzstd decompress mixed frame");
+        assert_eq!(dec_c, full, "libzstd mismatch at level {level}");
+    }
+
+    let opts_chk = CompressOptions {
+        level: 19,
+        checksum: true,
+        window_size: Some(1 << 18),
+    };
+    let comp_chk = compress_with_options(&full, opts_chk).expect("compress L19 checksum");
+    assert_eq!(decompress(&comp_chk).unwrap(), full);
+    assert_eq!(oracle.decompress(&comp_chk, full.len()).unwrap(), full);
+
+    // 2. Streaming Encoder write() + flush() forcing exact Compressed -> Raw -> Rle -> Compressed.
+    let s1 = make_comp(48 * 1024, b'0');
+    let s2 = make_incompressible(48 * 1024, 0xD1B5_4A32_D192_ED03);
+    let s3 = vec![b'K'; 48 * 1024];
+    let s4 = make_comp(48 * 1024, b'0');
+    let mut streamed_expected = Vec::with_capacity(4 * 48 * 1024);
+    streamed_expected.extend_from_slice(&s1);
+    streamed_expected.extend_from_slice(&s2);
+    streamed_expected.extend_from_slice(&s3);
+    streamed_expected.extend_from_slice(&s4);
+
+    for level in [1, 3, 19, 22] {
+        let mut out = Vec::new();
+        let mut enc = Encoder::new(&mut out, level);
+        enc.write_all(&s1).unwrap();
+        enc.flush().unwrap();
+        enc.write_all(&s2).unwrap();
+        enc.flush().unwrap();
+        enc.write_all(&s3).unwrap();
+        enc.flush().unwrap();
+        enc.write_all(&s4).unwrap();
+        enc.finish().unwrap();
+
+        let blocks = inspect_blocks(&out);
+        assert!(
+            blocks.len() >= 4,
+            "streaming flush level {level} blocks={blocks:?}"
+        );
+        assert!(blocks.contains(&BlockType::Raw), "blocks={blocks:?}");
+        assert!(blocks.contains(&BlockType::Rle), "blocks={blocks:?}");
+        assert_eq!(blocks.last().copied(), Some(BlockType::Compressed));
+
+        assert_eq!(decompress(&out).unwrap(), streamed_expected);
+        assert_eq!(
+            oracle.decompress(&out, streamed_expected.len()).unwrap(),
+            streamed_expected
+        );
+    }
+}

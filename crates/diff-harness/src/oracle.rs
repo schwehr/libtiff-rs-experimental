@@ -121,6 +121,7 @@ impl LibTiffOracle {
         // SAFETY: `TIFFGetVersion` returns a static NUL-terminated C string.
         let ptr = unsafe { (self.get_version)() };
         assert!(!ptr.is_null(), "TIFFGetVersion returned NULL");
+        // SAFETY: Non-null pointer returned by `TIFFGetVersion` is a valid NUL-terminated static string.
         unsafe { CStr::from_ptr(ptr) }
             .to_string_lossy()
             .into_owned()
@@ -129,45 +130,53 @@ impl LibTiffOracle {
     /// Call C `TIFFDataWidth(data_type)`.
     #[must_use]
     pub fn data_width(&self, dtype: c_int) -> c_int {
+        // SAFETY: `TIFFDataWidth` is a pure function accepting any `TIFFDataType` discriminant.
         unsafe { (self.data_width)(dtype) }
     }
 
     /// Call C `TIFFSwabArrayOfShort` in place.
     pub fn swab_short(&self, buf: &mut [u16]) {
         let len = isize::try_from(buf.len()).unwrap_or(isize::MAX);
+        // SAFETY: `buf.as_mut_ptr()` is valid for `len` `u16` elements in place.
         unsafe { (self.swab_short)(buf.as_mut_ptr(), len) };
     }
 
     /// Call C `TIFFSwabArrayOfLong` in place.
     pub fn swab_long(&self, buf: &mut [u32]) {
         let len = isize::try_from(buf.len()).unwrap_or(isize::MAX);
+        // SAFETY: `buf.as_mut_ptr()` is valid for `len` `u32` elements in place.
         unsafe { (self.swab_long)(buf.as_mut_ptr(), len) };
     }
 
     /// Call C `TIFFSwabArrayOfLong8` in place.
     pub fn swab_long8(&self, buf: &mut [u64]) {
         let len = isize::try_from(buf.len()).unwrap_or(isize::MAX);
+        // SAFETY: `buf.as_mut_ptr()` is valid for `len` `u64` elements in place.
         unsafe { (self.swab_long8)(buf.as_mut_ptr(), len) };
     }
 
     /// Call C `TIFFSwabArrayOfTriples` in place.
     pub fn swab_triples(&self, buf: &mut [u8]) {
         let count = isize::try_from(buf.len() / 3).unwrap_or(isize::MAX);
+        // SAFETY: `buf.as_mut_ptr()` holds at least `count * 3` writable bytes.
         unsafe { (self.swab_triples)(buf.as_mut_ptr(), count) };
     }
 
     /// Call C `TIFFReverseBits` in place.
     pub fn reverse_bits(&self, buf: &mut [u8]) {
         let len = isize::try_from(buf.len()).unwrap_or(isize::MAX);
+        // SAFETY: `buf.as_mut_ptr()` is valid for `len` writable bytes.
         unsafe { (self.reverse_bits)(buf.as_mut_ptr(), len) };
     }
 
     /// Return the 256-byte bit reversal table from C `TIFFGetBitRevTable`.
     #[must_use]
     pub fn bit_rev_table(&self, reversed: bool) -> [u8; 256] {
+        // SAFETY: `TIFFGetBitRevTable` accepts a boolean `c_int` and returns a static 256-byte table.
         let ptr = unsafe { (self.get_bit_rev_table)(c_int::from(reversed)) };
         assert!(!ptr.is_null(), "TIFFGetBitRevTable returned NULL");
         let mut out = [0u8; 256];
+        // SAFETY: Non-null pointer returned by `TIFFGetBitRevTable` points to a 256-byte static array.
         let slice = unsafe { core::slice::from_raw_parts(ptr, 256) };
         out.copy_from_slice(slice);
         out
@@ -187,15 +196,31 @@ impl LibTiffOracle {
     /// Return all five 256-entry tables (`Cr_r`, `Cb_b`, `Cr_g`, `Cb_g`, `Y`) from C `TIFFYCbCrToRGBInit`.
     #[must_use]
     pub fn ycbcr_tables(&self, luma: &mut [f32; 3], ref_bw: &mut [f32; 6]) -> [[i32; 256]; 5] {
+        const {
+            assert!(
+                core::mem::size_of::<c_int>() == core::mem::size_of::<i32>()
+                    && core::mem::align_of::<c_int>() == core::mem::align_of::<i32>()
+            );
+        }
         let storage = self.init_ycbcr_state(luma, ref_bw);
+        // SAFETY: `storage` was initialized by `TIFFYCbCrToRGBInit` and begins with `CTiffYCbCrToRgb`.
         let st = unsafe { *storage.as_ptr().cast::<CTiffYCbCrToRgb>() };
+        let ptrs = [
+            st.cr_r_tab.cast::<i32>(),
+            st.cb_b_tab.cast::<i32>(),
+            st.cr_g_tab,
+            st.cb_g_tab,
+            st.y_tab,
+        ];
         let mut tables = [[0i32; 256]; 5];
-        unsafe {
-            tables[0].copy_from_slice(core::slice::from_raw_parts(st.cr_r_tab.cast::<i32>(), 256));
-            tables[1].copy_from_slice(core::slice::from_raw_parts(st.cb_b_tab.cast::<i32>(), 256));
-            tables[2].copy_from_slice(core::slice::from_raw_parts(st.cr_g_tab, 256));
-            tables[3].copy_from_slice(core::slice::from_raw_parts(st.cb_g_tab, 256));
-            tables[4].copy_from_slice(core::slice::from_raw_parts(st.y_tab, 256));
+        for (dst, ptr) in tables.iter_mut().zip(ptrs) {
+            assert!(
+                !ptr.is_null(),
+                "TIFFYCbCrToRGBInit left a NULL table pointer"
+            );
+            // SAFETY: Non-null pointer into `storage` initialized with 256 entries by `TIFFYCbCrToRGBInit`.
+            let src = unsafe { core::slice::from_raw_parts(ptr, 256) };
+            dst.copy_from_slice(src);
         }
         tables
     }
@@ -264,8 +289,10 @@ impl LibGeoTiffOracle {
     /// Call C `GTIFTagName(tag)`.
     #[must_use]
     pub fn tag_name(&self, tag: c_int) -> String {
+        // SAFETY: `GTIFTagName` accepts any `c_int` tag ID and returns a static NUL-terminated string.
         let ptr = unsafe { (self.tag_name)(tag) };
         assert!(!ptr.is_null(), "GTIFTagName returned NULL");
+        // SAFETY: Non-null pointer returned by `GTIFTagName` is a valid NUL-terminated C string.
         unsafe { CStr::from_ptr(ptr) }
             .to_string_lossy()
             .into_owned()
@@ -274,6 +301,7 @@ impl LibGeoTiffOracle {
     /// Call C `GTIFAngleToDD(angle, uom_angle)`.
     #[must_use]
     pub fn angle_to_dd(&self, angle: f64, uom_angle: c_int) -> f64 {
+        // SAFETY: `GTIFAngleToDD` is a pure scalar FFI function accepting `(f64, c_int)`.
         unsafe { (self.angle_to_dd)(angle, uom_angle) }
     }
 }

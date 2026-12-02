@@ -998,7 +998,7 @@ impl ZlibDecoder {
         let init_cap = if cap_limit == 0 {
             0
         } else {
-            (input.len().saturating_mul(3))
+            (input.len().saturating_mul(2))
                 .clamp(4096, 16 * 1024 * 1024)
                 .min(cap_limit)
         };

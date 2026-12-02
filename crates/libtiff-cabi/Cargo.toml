@@ -1,0 +1,25 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "libtiff-cabi"
+description = "Drop-in LibTIFF 4.7.2 C ABI library (rlib, cdylib, staticlib) over pure-Rust core"
+version = "4.7.2"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "tiff"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+c-variadic-abi = { path = "../c-variadic-abi" }
+tiff-simd = { path = "../tiff-simd" }
+libtiff-core = { path = "../libtiff-core" }
+
+[dev-dependencies]
+diff-harness = { path = "../diff-harness" }
+
+[lints]
+workspace = true

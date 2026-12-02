@@ -4,7 +4,7 @@
 //! ITU-T T.82 Table 24 & Annex D QM-coder adaptive binary arithmetic encoder/decoder.
 
 use crate::bih::marker;
-use crate::error::Result;
+use crate::error::{JbigError, Result};
 
 /// One entry in the ITU-T T.82 Table 24 probability estimation state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,6 +183,8 @@ pub struct QmEncoder {
     buffer: u8,
     has_buffer: bool,
     out: Vec<u8>,
+    max_bytes: Option<usize>,
+    limit_exceeded: bool,
 }
 
 impl Default for QmEncoder {
@@ -213,6 +215,8 @@ impl QmEncoder {
             buffer: 0,
             has_buffer: false,
             out: Vec::new(),
+            max_bytes: None,
+            limit_exceeded: false,
         }
     }
 
@@ -224,6 +228,28 @@ impl QmEncoder {
         self.sc = 0;
         self.buffer = 0;
         self.has_buffer = false;
+    }
+
+    /// Configure an optional byte limit on emitted output bytes.
+    pub fn set_max_bytes(&mut self, limit: Option<usize>) {
+        self.max_bytes = limit;
+    }
+
+    /// Return whether emitted bytes hit the configured [`Self::set_max_bytes`] cap.
+    #[must_use]
+    pub const fn exceeded_limit(&self) -> bool {
+        self.limit_exceeded
+    }
+
+    /// Borrow the mutable underlying output vector (e.g. for pre-pending headers).
+    pub fn out_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.out
+    }
+
+    /// Reserve exact output buffer capacity for bounded stripe encoding.
+    #[inline]
+    pub(crate) fn reserve_exact(&mut self, additional: usize) {
+        self.out.reserve_exact(additional);
     }
 
     /// Reserve output buffer capacity for stripe bytes.
@@ -306,7 +332,7 @@ impl QmEncoder {
                 self.emit_stuffed(self.buffer.wrapping_add(1));
             }
             while self.sc > 0 {
-                self.out.push(0x00);
+                self.push_byte(0x00);
                 self.sc -= 1;
             }
         } else {
@@ -331,7 +357,9 @@ impl QmEncoder {
 
     /// Append a raw (unstuffed) marker segment to the encoded stream.
     pub fn push_raw_bytes(&mut self, bytes: &[u8]) {
-        self.out.extend_from_slice(bytes);
+        if self.ensure_cap_for_append(bytes.len()) {
+            self.out.extend_from_slice(bytes);
+        }
     }
 
     /// Consume the encoder and return the emitted byte stream.
@@ -366,7 +394,7 @@ impl QmEncoder {
                     self.emit_stuffed(self.buffer.wrapping_add(1));
                 }
                 while self.sc > 0 {
-                    self.out.push(0x00);
+                    self.push_byte(0x00);
                     self.sc -= 1;
                 }
                 self.buffer = (temp & 0xFF) as u8;
@@ -395,10 +423,39 @@ impl QmEncoder {
     }
 
     #[inline]
+    fn ensure_cap_for_append(&mut self, add: usize) -> bool {
+        if let Some(limit) = self.max_bytes {
+            if add > limit || self.out.len() > limit - add {
+                self.limit_exceeded = true;
+                return false;
+            }
+            let new_len = self.out.len() + add;
+            if new_len > self.out.capacity() {
+                let target = self
+                    .out
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(64)
+                    .max(new_len)
+                    .min(limit);
+                self.out.reserve_exact(target - self.out.len());
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn push_byte(&mut self, byte: u8) {
+        if self.ensure_cap_for_append(1) {
+            self.out.push(byte);
+        }
+    }
+
+    #[inline]
     fn emit_stuffed(&mut self, byte: u8) {
-        self.out.push(byte);
+        self.push_byte(byte);
         if byte == marker::ESC {
-            self.out.push(marker::STUFF);
+            self.push_byte(marker::STUFF);
         }
     }
 }
@@ -447,6 +504,11 @@ impl<'a> FastScdReader<'a> {
     #[inline]
     pub(crate) const fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
+    }
+
+    #[inline]
+    pub(crate) fn remaining(&self) -> &'a [u8] {
+        &self.data[self.pos..]
     }
 
     #[inline]
@@ -523,6 +585,11 @@ impl QmDecoder {
         cx.mps &= 1;
         let entry = TABLE24[usize::from(cx.st.min(112))];
         let lsz = u32::from(entry.lsz);
+        if self.a < 0x8000 {
+            return Err(JbigError::InvalidInput(
+                "QM decoder interval below threshold after prior stream error",
+            ));
+        }
         self.a -= lsz;
         let chigh = self.c >> 16;
         let bit = if chigh < self.a {
@@ -658,9 +725,47 @@ impl QmDecoder {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn qm_state_helper_runtime_cover() {
         let st = super::s(0x5a1d, 1, 1, true);
         assert_eq!(st.lsz, 0x5a1d);
+    }
+
+    #[test]
+    fn qm_encoder_limit_bounds_capacity_and_flags_overflow() {
+        let mut enc = QmEncoder::new();
+        enc.out_mut().extend_from_slice(&[1, 2, 3]);
+        enc.set_max_bytes(Some(10));
+        assert!(!enc.exceeded_limit());
+        enc.push_raw_bytes(&[4, 5]);
+        assert!(!enc.exceeded_limit());
+        assert_eq!(enc.as_bytes().len(), 5);
+
+        // Grow within limit via push_byte and trigger exact boundary overflow.
+        let mut cx = Context::default();
+        for i in 0u8..80 {
+            enc.encode_bit(&mut cx, (i ^ (i >> 2)) & 1);
+        }
+        enc.flush();
+        assert!(enc.exceeded_limit());
+        assert!(enc.as_bytes().len() <= 10);
+
+        // Adding raw bytes larger than limit flags immediately without growing out.
+        let mut small = QmEncoder::new();
+        small.set_max_bytes(Some(2));
+        small.push_raw_bytes(&[1, 2, 3]);
+        assert!(small.exceeded_limit());
+        assert!(small.into_bytes().is_empty());
+
+        // Reaching exact limit then pushing more triggers self.out.len() > limit - add.
+        let mut exact = QmEncoder::new();
+        exact.set_max_bytes(Some(4));
+        exact.push_raw_bytes(&[1, 2, 3, 4]);
+        assert!(!exact.exceeded_limit());
+        exact.push_raw_bytes(&[5]);
+        assert!(exact.exceeded_limit());
+        assert_eq!(exact.as_bytes().len(), 4);
     }
 }

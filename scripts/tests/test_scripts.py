@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -172,17 +173,23 @@ class ScriptTests(unittest.TestCase):
             (root / "Cargo.toml").write_text("# SPDX-License-Identifier: Apache-2.0\n", encoding="utf-8")
             (root / "Makefile").write_text("# SPDX-License-Identifier: Apache-2.0\n", encoding="utf-8")
             (root / "foo.map").write_text("/* SPDX-License-Identifier: Apache-2.0 */\n", encoding="utf-8")
+            (root / "foo.exports").write_text("/* missing header */\n_TIFFOpen\n", encoding="utf-8")
             (root / "libtiff.pc.in").write_text("# SPDX-License-Identifier: Apache-2.0\n", encoding="utf-8")
             (root / "notes.txt").write_text("ignored extension\n", encoding="utf-8")
+            (root / "foo.hxx").write_text("// SPDX-License-Identifier: Apache-2.0\n", encoding="utf-8")
             (root / "README.md").write_text("No header\n", encoding="utf-8")
             (root / "TIFF-NOTES.md").write_text("Exempt\n", encoding="utf-8")
-            self.assertEqual(check_licenses.check_spdx_headers(root), ["README.md"])
+            self.assertEqual(check_licenses.check_spdx_headers(root), ["README.md", "foo.exports"])
 
             # Exercise run_checks failing on missing SPDX
             self.assertEqual(check_licenses.main([str(root)]), 1)
 
             # Fix header and mock cargo metadata failures + pass
             (root / "README.md").write_text("SPDX-License-Identifier: Apache-2.0\n", encoding="utf-8")
+            (root / "foo.exports").write_text(
+                "# Copyright 2026 Google LLC\n# SPDX-License-Identifier: Apache-2.0\n\n_TIFFOpen\n",
+                encoding="utf-8",
+            )
             good_meta = {
                 "workspace_members": ["crate-a 0.1.0"],
                 "packages": [
@@ -216,6 +223,61 @@ class ScriptTests(unittest.TestCase):
             ):
                 self.assertEqual(check_licenses.main([str(root)]), 0)
 
+            (root / "fuzz").mkdir()
+            (root / "fuzz" / "Cargo.toml").write_text(
+                "# SPDX-License-Identifier: Apache-2.0\n", encoding="utf-8"
+            )
+            fuzz_bad_meta = {
+                "workspace_members": ["fuzz 0.1.0"],
+                "packages": [
+                    {
+                        "id": "fuzz 0.1.0",
+                        "name": "fuzz",
+                        "license": "Apache-2.0",
+                        "links": None,
+                        "source": None,
+                    },
+                    {
+                        "id": "ext 1.0",
+                        "name": "ext",
+                        "license": "MIT",
+                        "links": None,
+                        "source": "registry+https://example.invalid",
+                    },
+                ],
+            }
+            with mock.patch.object(
+                subprocess, "run", return_value=subprocess.CompletedProcess([], 1, stdout="", stderr="err")
+            ):
+                self.assertEqual(check_licenses.run_checks(root), 1)
+            with mock.patch.object(
+                subprocess,
+                "run",
+                side_effect=[
+                    subprocess.CompletedProcess([], 0, stdout=json.dumps(good_meta), stderr=""),
+                    subprocess.CompletedProcess([], 1, stdout="", stderr="fuzz err"),
+                ],
+            ):
+                self.assertEqual(check_licenses.run_checks(root), 1)
+            with mock.patch.object(
+                subprocess,
+                "run",
+                side_effect=[
+                    subprocess.CompletedProcess([], 0, stdout=json.dumps(good_meta), stderr=""),
+                    subprocess.CompletedProcess([], 0, stdout=json.dumps(fuzz_bad_meta), stderr=""),
+                ],
+            ):
+                self.assertEqual(check_licenses.run_checks(root), 1)
+            with mock.patch.object(
+                subprocess,
+                "run",
+                side_effect=[
+                    subprocess.CompletedProcess([], 0, stdout=json.dumps(good_meta), stderr=""),
+                    subprocess.CompletedProcess([], 0, stdout=json.dumps(good_meta), stderr=""),
+                ],
+            ):
+                self.assertEqual(check_licenses.run_checks(root), 0)
+
     def test_check_abi_symbols(self) -> None:
         nm_out = (
             "ignored\n"
@@ -228,49 +290,250 @@ class ScriptTests(unittest.TestCase):
         self.assertEqual(parsed["TIFFOpen"], {"LIBTIFF_4.0"})
         self.assertEqual(parsed["TIFFOpenExt"], {"LIBTIFF_4.5"})
         self.assertEqual(parsed["PlainSym"], set())
+        self.assertEqual(check_abi_symbols.parse_nm_version_nodes(nm_out), {"LIBTIFF_4.0"})
 
-        vmap = "/* comment */\nLIBTIFF_4.0 {\n  global:\n    TIFFOpen;\n    TIFFClose;;\n  local: *;\n};\n"
+        vmap = (
+            "/* comment */\n"
+            "LIBTIFF_4.0 {\n  global:\n    TIFFOpen;\n    TIFFClose;;\n  local: *;\n};\n"
+            "LIBTIFF_4.3 {\n} LIBTIFF_4.0;\n"
+        )
         expected = check_abi_symbols.parse_version_script(vmap)
         self.assertEqual(expected, {"TIFFOpen": "LIBTIFF_4.0", "TIFFClose": "LIBTIFF_4.0"})
+        all_nodes, weak_nodes = check_abi_symbols.parse_version_nodes(vmap)
+        self.assertEqual(all_nodes, {"LIBTIFF_4.0", "LIBTIFF_4.3"})
+        self.assertEqual(weak_nodes, {"LIBTIFF_4.3"})
+
         comp_errs = check_abi_symbols.compare_exports(parsed, expected)
-        self.assertEqual(len(comp_errs), 1)
+        self.assertEqual(len(comp_errs), 3)
         self.assertIn("TIFFClose", comp_errs[0])
+        self.assertIn("Unexpected extra exported symbol `PlainSym`", comp_errs[1])
+        self.assertIn("Unexpected extra exported symbol `TIFFOpenExt`", comp_errs[2])
         ver_errs = check_abi_symbols.compare_exports({"TIFFOpen": {"LIBTIFF_4.1"}}, {"TIFFOpen": "LIBTIFF_4.0"})
         self.assertIn("Version mismatch", ver_errs[0])
         unver_errs = check_abi_symbols.compare_exports({"TIFFOpen": set()}, {"TIFFOpen": "LIBTIFF_4.0"})
         self.assertIn("<unversioned>", unver_errs[0])
 
-        self.assertEqual(check_abi_symbols.check_elf_security("BIND_NOW", "GNU_RELRO\nGNU_STACK RW 0x10"), [])
+        good_dyn = (
+            " 0x000000000000000e (SONAME) Library soname: [libtiff.so.6]\n"
+            " 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]\n"
+            " 0x0000000000000001 (NEEDED) Shared library: [libm.so.6]\n"
+            " 0x000000000000001e (FLAGS) BIND_NOW\n"
+        )
+        self.assertEqual(
+            check_abi_symbols.check_elf_security(
+                good_dyn, "GNU_RELRO\nGNU_STACK RW 0x10", expected_soname="libtiff.so.6"
+            ),
+            [],
+        )
         self.assertEqual(len(check_abi_symbols.check_elf_security("FLAGS TEXTREL", "GNU_STACK RWE 0x10")), 4)
         self.assertEqual(len(check_abi_symbols.check_elf_security("BIND_NOW", "GNU_RELRO\nGNU_STACK RE 0x10")), 1)
         self.assertEqual(len(check_abi_symbols.check_elf_security("BIND_NOW", "GNU_RELRO\nGNU_STACK WE 0x10")), 1)
         self.assertEqual(len(check_abi_symbols.check_elf_security("BIND_NOW", "GNU_RELRO\nGNU_STACK E 0x10")), 1)
         self.assertEqual(len(check_abi_symbols.check_elf_security("BIND_NOW", "GNU_RELRO")), 1)
 
+        missing_soname_errs = check_abi_symbols.check_elf_security(
+            "BIND_NOW", "GNU_RELRO\nGNU_STACK RW 0x10", expected_soname="libtiff.so.6"
+        )
+        self.assertEqual(len(missing_soname_errs), 1)
+        self.assertIn("missing DT_SONAME", missing_soname_errs[0])
+
+        wrong_soname_dyn = (
+            " 0x000000000000000e (SONAME) Library soname: [libwrong.so.1]\n"
+            " 0x0000000000000001 (NEEDED) Shared library: [libz.so.1]\n"
+            " 0x0000000000000001 (NEEDED) Shared library: [libLerc.so.4]\n"
+            " 0x0000000000000001 (NEEDED) Shared library: [libjpeg.so.62]\n"
+            " 0x000000000000001e (FLAGS) BIND_NOW\n"
+        )
+        codec_errs = check_abi_symbols.check_elf_security(
+            wrong_soname_dyn, "GNU_RELRO\nGNU_STACK RW 0x10", expected_soname="libtiff.so.6"
+        )
+        self.assertEqual(len(codec_errs), 4)
+        self.assertIn("DT_SONAME mismatch", codec_errs[0])
+        self.assertIn("libz.so.1", codec_errs[1])
+
+        ver_v = (
+            "  0x001c: Rev: 1  Flags: none  Index: 2  Cnt: 1  Name: LIBTIFF_4.0\n"
+            "  0x0080: Rev: 1  Flags: WEAK  Index: 5  Cnt: 2  Name: LIBTIFF_4.3\n"
+        )
+        parsed_defs = check_abi_symbols.parse_readelf_version_defs(ver_v)
+        self.assertEqual(parsed_defs["LIBTIFF_4.0"], set())
+        self.assertEqual(parsed_defs["LIBTIFF_4.3"], {"WEAK"})
+        self.assertEqual(
+            check_abi_symbols.check_version_nodes(
+                {"LIBTIFF_4.0", "LIBTIFF_4.3"}, {"LIBTIFF_4.0", "LIBTIFF_4.3"}, {"LIBTIFF_4.3"}, parsed_defs
+            ),
+            [],
+        )
+        node_errs = check_abi_symbols.check_version_nodes(
+            {"LIBTIFF_4.0"}, {"LIBTIFF_4.0", "LIBTIFF_4.3"}, {"LIBTIFF_4.3"}, {"LIBTIFF_4.3": set()}
+        )
+        self.assertEqual(len(node_errs), 2)
+        extra_node_errs = check_abi_symbols.check_version_nodes(
+            {"LIBTIFF_4.0", "LIBTIFF_4.9"}, {"LIBTIFF_4.0"}, set(), {"LIBTIFF_4.0": set()}
+        )
+        self.assertEqual(len(extra_node_errs), 1)
+        self.assertIn("LIBTIFF_4.9", extra_node_errs[0])
+
+        # Anonymous ELF version script (`{ global: ... local: *; };`) support
+        anon_map = (
+            "/* SPDX-License-Identifier: Apache-2.0 */\n"
+            "# line comment\n"
+            "{\n"
+            "global:\n"
+            "  GTIFNew;\n"
+            "  _gtiff_size;;\n"
+            "local:\n"
+            "  *;\n"
+            "};\n"
+        )
+        anon_expected = check_abi_symbols.parse_version_script(anon_map)
+        self.assertEqual(anon_expected, {"GTIFNew": "", "_gtiff_size": ""})
+        self.assertEqual(check_abi_symbols.parse_version_nodes(anon_map), (set(), set()))
+        self.assertEqual(
+            check_abi_symbols.parse_version_nodes("{ local: *; };"),
+            (set(), set()),
+        )
+
+        anon_actual = check_abi_symbols.parse_nm_dynamic("0001 T GTIFNew\n0002 R _gtiff_size\n")
+        self.assertEqual(check_abi_symbols.compare_exports(anon_actual, anon_expected), [])
+        self.assertEqual(
+            check_abi_symbols.compare_exports({}, {"GTIFNew": ""}),
+            ["Missing exported symbol `GTIFNew` (expected unversioned)"],
+        )
+        self.assertEqual(
+            check_abi_symbols.compare_exports({"GTIFNew": {"LIBGEOTIFF_1.7"}}, {"GTIFNew": ""}),
+            ["Version mismatch for `GTIFNew`: expected `<unversioned>`, found `LIBGEOTIFF_1.7`"],
+        )
+        self.assertEqual(
+            check_abi_symbols.compare_exports(
+                {"GTIFNew": set(), "ExtraSym": set()}, {"GTIFNew": ""}
+            ),
+            ["Unexpected extra exported symbol `ExtraSym` (<unversioned>)"],
+        )
+        self.assertEqual(check_abi_symbols.check_version_nodes(set(), set(), set(), {}), [])
+        anon_unexpected_node = check_abi_symbols.check_version_nodes(
+            {"LIBGEOTIFF_1.7"},
+            set(),
+            set(),
+            {"libgeotiff.so.5": {"BASE"}, "LIBGEOTIFF_1.7": set()},
+        )
+        self.assertEqual(len(anon_unexpected_node), 1)
+        self.assertIn("LIBGEOTIFF_1.7", anon_unexpected_node[0])
+
+        # Verify real named `libtiff.map` parses cleanly with expected `LIBTIFF_4.*` + weak `LIBTIFF_4.3`
+        real_tiff_map = SCRIPTS_DIR.parent / "crates" / "libtiff-cabi" / "libtiff.map"
+        if real_tiff_map.is_file():
+            tiff_text = real_tiff_map.read_text(encoding="utf-8")
+            tiff_syms = check_abi_symbols.parse_version_script(tiff_text)
+            tiff_nodes, tiff_weak = check_abi_symbols.parse_version_nodes(tiff_text)
+            self.assertEqual(tiff_syms.get("TIFFOpen"), "LIBTIFF_4.0")
+            self.assertIn("LIBTIFF_4.0", tiff_nodes)
+            self.assertIn("LIBTIFF_4.3", tiff_weak)
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            so_p = root / "lib.so"
+            so_p = root / "libtiff.so"
             so_p.write_bytes(b"\x7fELF")
-            map_p = root / "v.map"
-            map_p.write_text("LIBTIFF_4.0 { global: TIFFOpen; local: *; };\n", encoding="utf-8")
+            map_p = root / "libtiff.map"
+            map_p.write_text(
+                "LIBTIFF_4.0 { global: TIFFOpen; local: *; };\nLIBTIFF_4.3 { } LIBTIFF_4.0;\n",
+                encoding="utf-8",
+            )
+            geo_so_p = root / "libgeotiff.so"
+            geo_so_p.write_bytes(b"\x7fELF")
+            geo_map_p = root / "libgeotiff.map"
+            geo_map_p.write_text(anon_map, encoding="utf-8")
+            geo_dyn = (
+                " 0x000000000000000e (SONAME) Library soname: [libgeotiff.so.5]\n"
+                " 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]\n"
+                " 0x000000000000001e (FLAGS) BIND_NOW\n"
+            )
             j_out = root / "out.json"
-            self.assertEqual(check_abi_symbols.main(["only_one"]), 2)
+            j_out2 = root / "out2.json"
+            for bad_cli in (
+                ["only_one"],
+                ["a", "b", "c", "d"],
+                ["a", "b", "--unknown"],
+                ["a", "b", "--json-out"],
+                ["a", "b", "--json-out="],
+                ["a", "b", "--soname"],
+                ["a", "b", "pos.json", "--json-out", "flag.json"],
+            ):
+                self.assertEqual(check_abi_symbols.main(bad_cli), 2)
+
             with mock.patch.object(
                 subprocess,
                 "check_output",
                 side_effect=[
-                    "0001 T TIFFOpen@@LIBTIFF_4.0\n",
-                    "BIND_NOW\n",
+                    "0000 A LIBTIFF_4.0\n0000 A LIBTIFF_4.3\n0001 T TIFFOpen@@LIBTIFF_4.0\n",
+                    good_dyn,
                     "GNU_RELRO\nGNU_STACK RW 0x10\n",
+                    ver_v,
                 ],
             ):
-                self.assertEqual(check_abi_symbols.main([str(so_p), str(map_p), str(j_out)]), 0)
+                self.assertEqual(
+                    check_abi_symbols.main([str(so_p), str(map_p), "--json-out", str(j_out)]), 0
+                )
             self.assertTrue(json.loads(j_out.read_text(encoding="utf-8"))["ok"])
 
             with mock.patch.object(
                 subprocess,
                 "check_output",
-                side_effect=["", "TEXTREL\n", ""],
+                side_effect=[
+                    "0001 T GTIFNew\n0002 R _gtiff_size\n",
+                    geo_dyn,
+                    "GNU_RELRO\nGNU_STACK RW 0x10\n",
+                    "",
+                ],
+            ):
+                self.assertEqual(check_abi_symbols.main([str(geo_so_p), str(geo_map_p)]), 0)
+
+            with mock.patch.object(
+                subprocess,
+                "check_output",
+                side_effect=[
+                    "0000 A LIBGEOTIFF_1.7\n0001 T GTIFNew@@LIBGEOTIFF_1.7\n0002 R _gtiff_size@@LIBGEOTIFF_1.7\n",
+                    geo_dyn,
+                    "GNU_RELRO\nGNU_STACK RW 0x10\n",
+                    "  0x001c: Rev: 1  Flags: none  Index: 2  Cnt: 1  Name: LIBGEOTIFF_1.7\n",
+                ],
+            ):
+                self.assertEqual(check_abi_symbols.main([str(geo_so_p), str(geo_map_p)]), 1)
+
+            with mock.patch.object(
+                subprocess,
+                "check_output",
+                side_effect=[
+                    "0000 A LIBTIFF_4.0\n0000 A LIBTIFF_4.3\n0001 T TIFFOpen@@LIBTIFF_4.0\n",
+                    good_dyn,
+                    "GNU_RELRO\nGNU_STACK RW 0x10\n",
+                    ver_v,
+                ],
+            ):
+                self.assertEqual(
+                    check_abi_symbols.main(
+                        [str(so_p), str(map_p), f"--json-out={j_out2}", "--soname", "libtiff.so.6"]
+                    ),
+                    0,
+                )
+            self.assertTrue(json.loads(j_out2.read_text(encoding="utf-8"))["ok"])
+
+            with mock.patch.object(
+                subprocess,
+                "check_output",
+                side_effect=[
+                    "0000 A LIBTIFF_4.0\n0000 A LIBTIFF_4.3\n0001 T TIFFOpen@@LIBTIFF_4.0\n",
+                    good_dyn,
+                    "GNU_RELRO\nGNU_STACK RW 0x10\n",
+                    ver_v,
+                ],
+            ):
+                self.assertEqual(check_abi_symbols.main([str(so_p), str(map_p), str(j_out)]), 0)
+
+            with mock.patch.object(
+                subprocess,
+                "check_output",
+                side_effect=["", "TEXTREL\n", "", ""],
             ):
                 self.assertEqual(check_abi_symbols.main([str(so_p), str(map_p)]), 1)
 
@@ -303,6 +566,23 @@ class ScriptTests(unittest.TestCase):
 
         bad_pe = build_minimal_pe(b"api-ms-win-core-synch-l1-2-0.dll", [b"WaitOnAddress"])
         self.assertEqual(len(check_win2011_imports.check_nt61_imports(check_win2011_imports.parse_pe_imports(bad_pe))), 2)
+
+        win8_pe = build_minimal_pe(
+            b"api-ms-win-core-file-l1-2-1.dll",
+            [
+                b"GetCurrentThreadStackLimits",
+                b"CopyFile2",
+                b"GetOverlappedResultEx",
+                b"InitializeSynchronizationBarrier",
+            ],
+            delay_dll=b"api-ms-win-core-processthreads-l1-1-2.dll",
+            delay_syms=[b"GetCurrentThreadStackLimits"],
+        )
+        win8_errs = check_win2011_imports.check_nt61_imports(check_win2011_imports.parse_pe_imports(win8_pe))
+        self.assertEqual(len(win8_errs), 7)
+        self.assertTrue(any("GetCurrentThreadStackLimits" in e for e in win8_errs))
+        self.assertTrue(any("api-ms-win-core-file-l1-2-1.dll" in e for e in win8_errs))
+        self.assertTrue(any("api-ms-win-core-processthreads-l1-1-2.dll" in e for e in win8_errs))
 
         # Cover helper boundary paths and PE ValueErrors
         self.assertIsNone(check_win2011_imports._rva_to_offset(0x9999, [(0x1000, 0x10, 0x10, 0x200)]))
@@ -423,10 +703,13 @@ class ScriptTests(unittest.TestCase):
             self.assertEqual(check_coverage.resolve_llvm_tools(), ("p-custom", "c-custom"))
         with mock.patch.object(sys, "platform", "win32"):
             self.assertEqual(check_coverage.expected_cdylib_name(), "c_variadic_abi.dll")
+            self.assertEqual(check_coverage.extra_cdylib_names(), ["tiff.dll", "geotiff.dll"])
         with mock.patch.object(sys, "platform", "darwin"):
             self.assertEqual(check_coverage.expected_cdylib_name(), "libc_variadic_abi.dylib")
+            self.assertEqual(check_coverage.extra_cdylib_names(), ["libtiff.dylib", "libgeotiff.dylib"])
         with mock.patch.object(sys, "platform", "linux"):
             self.assertEqual(check_coverage.expected_cdylib_name(), "libc_variadic_abi.so")
+            self.assertEqual(check_coverage.extra_cdylib_names(), ["libtiff.so", "libgeotiff.so"])
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -499,10 +782,13 @@ class ScriptTests(unittest.TestCase):
             (root / "include" / "c_tests").mkdir(parents=True)
             (root / "include" / "c_tests" / "Makefile").write_text("all:\n", encoding="utf-8")
             (root / "include" / "c_tests" / "variadic_abi.map").write_text("", encoding="utf-8")
+            (root / "crates" / "libtiff-cabi").mkdir(parents=True)
+            (root / "crates" / "libtiff-cabi" / "Cargo.toml").write_text("", encoding="utf-8")
             (root / "scripts").mkdir()
             (root / "scripts" / "versioned_cc.sh").write_text("", encoding="utf-8")
             cdylib = cov_dir / "debug" / "libc_variadic_abi.so"
             cdylib.write_bytes(b"ELF")
+            (cov_dir / "debug" / "libtiff.so").write_bytes(b"ELF")
             c_bin = cov_dir / "c_tests" / "variadic_abi_test"
             c_bin.parent.mkdir(parents=True)
             c_bin.write_bytes(b"ELF")
@@ -616,11 +902,31 @@ class ScriptTests(unittest.TestCase):
                 with mock.patch.object(subprocess, "run", side_effect=fake_fail_cargo_test):
                     self.assertEqual(check_coverage.run_coverage(root), 1)
 
-                # Failing cargo build cdylib
+                # Failing cargo build cdylib (c-variadic-abi --features c-abi-probes)
+                def fake_fail_cdylib(cmd, **_kwargs):
+                    if cmd[:2] == ["cargo", "build"] and "--features" in cmd:
+                        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="err")
+                    return fake_run_ok(cmd)
+
+                with mock.patch.object(subprocess, "run", side_effect=fake_fail_cdylib):
+                    self.assertEqual(check_coverage.run_coverage(root), 1)
+
+                # Failing cargo build extra packages (libtiff-cabi)
                 with mock.patch.object(
                     subprocess, "run", return_value=subprocess.CompletedProcess([], 1, stdout="", stderr="err")
                 ):
                     self.assertEqual(check_coverage.run_coverage(root), 1)
+
+                # Missing profraw_dir initially & empty lcov output
+                shutil.rmtree(profraw_dir)
+                with mock.patch.object(
+                    subprocess,
+                    "run",
+                    side_effect=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                    if len(cmd) >= 2 and cmd[1] == "export" and "-format=lcov" in cmd
+                    else fake_run_ok(cmd),
+                ):
+                    self.assertEqual(check_coverage.run_coverage(root), 0)
 
                 # Missing c_makefile and missing c_test_bin branch + empty export
                 (root / "include" / "c_tests" / "Makefile").unlink()
@@ -659,6 +965,178 @@ class ScriptTests(unittest.TestCase):
             c_bin.unlink()
             with mock.patch.object(sys, "platform", "linux"):
                 with mock.patch.object(subprocess, "run", side_effect=fake_run_ok):
+                    self.assertEqual(check_coverage.run_coverage(root), 0)
+
+    def test_check_coverage_per_crate_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cov_dir = root / "target" / "coverage"
+            deps = cov_dir / "debug" / "deps"
+            deps.mkdir(parents=True)
+            (cov_dir / "profraw").mkdir(parents=True)
+            (cov_dir / "profraw" / "p.profraw").write_bytes(b"p")
+            (root / "crates" / "cli_pkg" / "src").mkdir(parents=True)
+            (root / "crates" / "libtiff-cabi" / "src").mkdir(parents=True)
+            (root / "tools" / "other").mkdir(parents=True)
+
+            cli_unit = deps / "cli_pkg-1"
+            cli_stub = deps / "mytool-1"
+            cli_bin = cov_dir / "debug" / "mytool"
+            cabi_unit = deps / "tiff-1"
+            cabi_integ = deps / "cabi_unit-1"
+            cabi_so = cov_dir / "debug" / "libtiff.so"
+            other_bin = deps / "other-1"
+            outside_bin = root / "outside_target" / "bin-1"
+            outside_bin.parent.mkdir(parents=True)
+            for p in (cli_unit, cli_stub, cli_bin, cabi_unit, cabi_integ, cabi_so, other_bin, outside_bin):
+                p.write_text("", encoding="utf-8")
+
+            msgs = "\n".join(
+                [
+                    "bad-json",
+                    json.dumps({"reason": "build-script-executed"}),
+                    json.dumps({"reason": "compiler-artifact", "profile": {"test": True}}),
+                    json.dumps(
+                        {
+                            "reason": "compiler-artifact",
+                            "manifest_path": str(root / "crates" / "cli_pkg" / "Cargo.toml"),
+                            "profile": {"test": False},
+                            "target": {"kind": ["lib"]},
+                            "executable": str(outside_bin),
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "reason": "compiler-artifact",
+                            "manifest_path": str(root / "crates" / "cli_pkg" / "Cargo.toml"),
+                            "profile": {"test": False},
+                            "target": {"kind": ["lib"]},
+                            "executable": str(cli_unit),
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "reason": "compiler-artifact",
+                            "manifest_path": "/unrelated_abs/Cargo.toml",
+                            "profile": {"test": True},
+                            "target": {"kind": ["lib"]},
+                            "executable": str(other_bin),
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "reason": "compiler-artifact",
+                            "manifest_path": str(root / "tools" / "other" / "Cargo.toml"),
+                            "profile": {"test": True},
+                            "target": {"kind": ["lib"]},
+                            "executable": str(other_bin),
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "reason": "compiler-artifact",
+                            "manifest_path": str(root / "crates" / "cli_pkg" / "Cargo.toml"),
+                            "profile": {"test": True},
+                            "target": {"kind": ["bin"]},
+                            "executable": str(cli_stub),
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "reason": "compiler-artifact",
+                            "manifest_path": str(root / "crates" / "cli_pkg" / "Cargo.toml"),
+                            "profile": {"test": False},
+                            "target": {"kind": ["bin"]},
+                            "executable": str(cli_bin),
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "reason": "compiler-artifact",
+                            "manifest_path": str(root / "crates" / "cli_pkg" / "Cargo.toml"),
+                            "profile": {"test": True},
+                            "target": {"kind": ["lib"]},
+                            "executable": str(cli_unit),
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "reason": "compiler-artifact",
+                            "manifest_path": str(root / "crates" / "libtiff-cabi" / "Cargo.toml"),
+                            "profile": {"test": True},
+                            "target": {"kind": ["lib", "cdylib"]},
+                            "executable": str(cabi_unit),
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "reason": "compiler-artifact",
+                            "manifest_path": str(root / "crates" / "libtiff-cabi" / "Cargo.toml"),
+                            "profile": {"test": True},
+                            "target": {"kind": ["test"]},
+                            "executable": str(cabi_integ),
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "reason": "compiler-artifact",
+                            "manifest_path": str(root / "crates" / "libtiff-cabi" / "Cargo.toml"),
+                            "profile": {"test": True},
+                            "target": {"kind": ["test"]},
+                            "executable": str(cabi_integ),
+                        }
+                    ),
+                ]
+            )
+            with mock.patch.object(sys, "platform", "linux"):
+                grouped = check_coverage.discover_crate_objects(root, cov_dir, msgs)
+                self.assertEqual(grouped["crates/cli_pkg"], [cli_unit, cli_bin])
+                self.assertEqual(grouped["crates/libtiff-cabi"], [cabi_integ, cabi_so, cabi_unit])
+
+                # Also exercise missing src_dir branch cleanly
+                (root / "crates" / "cli_pkg" / "src").rmdir()
+
+                def fake_run(cmd, **_kw):
+                    if cmd[0].startswith(str(cov_dir)):
+                        pdir = cov_dir / "profraw"
+                        pdir.mkdir(parents=True, exist_ok=True)
+                        (pdir / "p.profraw").write_bytes(b"p")
+                        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                    if cmd[:2] == ["cargo", "metadata"]:
+                        meta = {
+                            "packages": [
+                                {"manifest_path": str(root / "crates" / "cli_pkg" / "Cargo.toml")},
+                                {"manifest_path": str(root / "crates" / "libtiff-cabi" / "Cargo.toml")},
+                            ]
+                        }
+                        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(meta), stderr="")
+                    if cmd[:2] == ["cargo", "test"]:
+                        return subprocess.CompletedProcess(cmd, 0, stdout=msgs, stderr="")
+                    if len(cmd) >= 2 and cmd[1] == "export" and "-summary-only" in cmd:
+                        pkg = "cli_pkg" if str(cli_unit) in cmd else "libtiff-cabi"
+                        exp = {
+                            "data": [
+                                {
+                                    "files": [
+                                        {
+                                            "filename": str(root / "crates" / pkg / "src" / "lib.rs"),
+                                            "summary": {
+                                                "lines": {"count": 100, "covered": 100},
+                                                "regions": {"count": 100, "covered": 100},
+                                                "functions": {"count": 10, "covered": 10},
+                                                "branches": {"count": 0, "covered": 0},
+                                            },
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(exp), stderr="")
+                    if len(cmd) >= 2 and cmd[1] == "export":
+                        return subprocess.CompletedProcess(cmd, 0, stdout="TN:\n", stderr="")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+                with mock.patch.object(subprocess, "run", side_effect=fake_run):
                     self.assertEqual(check_coverage.run_coverage(root), 0)
 
     def test_review_gate(self) -> None:

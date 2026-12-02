@@ -39,25 +39,8 @@ struct ParsedAtMove {
 }
 
 #[derive(Debug, Clone)]
-enum ScdPayload {
-    /// Contiguous raw (still `0xFF 0x00` stuffed) PSCD span directly inside input `src`.
-    Range(Range<usize>),
-    /// Discontiguous raw PSCD chunks joined around mid-SDE floating markers.
-    Owned(Vec<u8>),
-}
-
-impl ScdPayload {
-    fn as_slice<'a>(&'a self, src: &'a [u8]) -> &'a [u8] {
-        match self {
-            Self::Range(r) => &src[r.clone()],
-            Self::Owned(v) => v.as_slice(),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
 struct ParsedSde {
-    scd: ScdPayload,
+    scd: Range<usize>,
     at_moves: Vec<ParsedAtMove>,
     reset: bool,
 }
@@ -79,6 +62,7 @@ fn try_account_alloc(alloc_used: &mut usize, bytes: usize, limit: usize) -> Resu
 /// Decode a T.85 single-layer JBIG1 stream (used by TIFF `Compression = 34661`).
 pub fn decode_t85_strip(src: &[u8], expected_width: u32, expected_height: u32) -> Result<Vec<u8>> {
     let defaults = DecodeLimits::default();
+    Bih::validate_dimensions(expected_width, expected_height, 1, &defaults)?;
     let peek_bih = Bih::from_bytes(src, &defaults)?;
     if peek_bih.dl != 0 || peek_bih.d != 0 {
         return Err(JbigError::InvalidLayerRange {
@@ -185,6 +169,7 @@ fn decode_single_layer_streaming(
     expected_height: Option<u32>,
 ) -> Result<DecodedImage> {
     let plane_h = expected_height.unwrap_or(bih.yd);
+    Bih::validate_dimensions(bih.xd, plane_h, 1, limits)?;
     let stride = (bih.xd as usize).div_ceil(8);
     let plane_bytes = stride.saturating_mul(plane_h as usize);
     let mut alloc_used: usize = 0;
@@ -197,12 +182,10 @@ fn decode_single_layer_streaming(
     let mut at = AtOffset::default_base(has_lrltwo);
     let mut prev_lntp = 1u8;
     let mut y_reset = 0usize;
-    let mut newlen_seen = false;
     let mut comments = Vec::new();
     let mut dec = QmDecoder::new();
     let stripe_lines = bih.stripe_lines(0);
     let mut at_moves = Vec::new();
-    let mut owned_scd = Vec::new();
 
     let mut s = 0u64;
     loop {
@@ -223,7 +206,6 @@ fn decode_single_layer_streaming(
             src,
             pos,
             &mut bih,
-            &mut newlen_seen,
             min_yd_now,
             limits,
             &mut alloc_used,
@@ -247,18 +229,16 @@ fn decode_single_layer_streaming(
         let y_start = usize::try_from(y_start_u64).unwrap_or(usize::MAX);
         let min_yd_in_sde = u32::try_from(y_start_u64.saturating_add(1)).unwrap_or(u32::MAX);
 
-        let (scd_range, has_owned, reset, next_pos, transient_bytes) = read_one_sde_into(
+        let (scd_range, reset, next_pos, transient_bytes) = read_one_sde_into(
             src,
             pos,
             0,
             &mut bih,
-            &mut newlen_seen,
             min_yd_in_sde,
             limits,
             &mut alloc_used,
             &mut comments,
             &mut at_moves,
-            &mut owned_scd,
         )?;
         pos = next_pos;
 
@@ -271,7 +251,6 @@ fn decode_single_layer_streaming(
                 src,
                 pos,
                 &mut bih,
-                &mut newlen_seen,
                 min_yd_in_sde,
                 limits,
                 &mut alloc_used,
@@ -291,11 +270,7 @@ fn decode_single_layer_streaming(
             });
         }
 
-        let scd_slice = if has_owned {
-            owned_scd.as_slice()
-        } else {
-            &src[scd_range]
-        };
+        let scd_slice = &src[scd_range];
         let mut reader = FastScdReader::new(scd_slice);
         dec.init_fast(&mut reader);
         decode_base_stripe(
@@ -312,6 +287,9 @@ fn decode_single_layer_streaming(
             &mut prev_lntp,
             &at_moves,
         );
+        if reader.remaining().iter().any(|&b| b != 0) {
+            return Err(JbigError::TrailingData(reader.remaining().len()));
+        }
 
         if reset {
             for c in &mut cx {
@@ -325,7 +303,6 @@ fn decode_single_layer_streaming(
         }
 
         at_moves.clear();
-        owned_scd.clear();
         alloc_used = alloc_used.saturating_sub(transient_bytes);
         s += 1;
     }
@@ -390,7 +367,6 @@ pub fn decode_bie_with_options(
     try_account_alloc(&mut alloc_used, skeleton_bytes, limits.max_alloc_bytes)?;
 
     let mut sdes: Vec<Vec<Vec<ParsedSde>>> = vec![vec![Vec::new(); max_d + 1]; num_planes];
-    let mut newlen_seen = false;
     let mut max_started_stripe: Option<u64> = None;
 
     let min_yd_between_sdes = |bih: &Bih, highest_stripe: Option<u64>| -> u32 {
@@ -436,7 +412,6 @@ pub fn decode_bie_with_options(
                     src,
                     pos,
                     &mut bih,
-                    &mut newlen_seen,
                     min_yd_now,
                     limits,
                     &mut alloc_used,
@@ -461,7 +436,6 @@ pub fn decode_bie_with_options(
                     pos,
                     d as u8,
                     &mut bih,
-                    &mut newlen_seen,
                     min_yd_in_sde,
                     limits,
                     &mut alloc_used,
@@ -545,7 +519,7 @@ pub fn decode_bie_with_options(
             for (s, sde) in layer_sdes.iter().take(final_stripes).enumerate() {
                 let y_start = s * stripe_lines;
                 let h = bih.stripe_height(d as u8, s as u64) as usize;
-                let mut reader = FastScdReader::new(sde.scd.as_slice(src));
+                let mut reader = FastScdReader::new(&src[sde.scd.clone()]);
                 dec.init_fast(&mut reader);
 
                 if d == 0 {
@@ -583,6 +557,9 @@ pub fn decode_bie_with_options(
                         &mut prev_lntp,
                         &sde.at_moves,
                     );
+                }
+                if reader.remaining().iter().any(|&b| b != 0) {
+                    return Err(JbigError::TrailingData(reader.remaining().len()));
                 }
 
                 if sde.reset {
@@ -726,15 +703,14 @@ fn decode_row_3line_default(
     src: &mut FastScdReader<'_>,
     cx: &mut [Context],
 ) {
-    let stride = out_row.len();
+    let full_bytes = width >> 3;
+    let tail_bits = width & 7;
     let mut r_m2 = (prev_row_byte(row_m2, 0) << 8) | prev_row_byte(row_m2, 1);
     let mut r_m1 = (prev_row_byte(row_m1, 0) << 8) | prev_row_byte(row_m1, 1);
     let mut r_cur = 0u32;
 
-    for (byte_idx, slot) in out_row.iter_mut().enumerate() {
-        let rem_w = width - byte_idx * 8;
-        if rem_w >= 8
-            && (r_m2 & 0x0001_FF80) == 0
+    for (byte_idx, slot) in out_row[..full_bytes].iter_mut().enumerate() {
+        if (r_m2 & 0x0001_FF80) == 0
             && (r_m1 & 0x0003_FFC0) == 0
             && r_cur.trailing_zeros() >= 2
             && dec.try_decode_8_mps_zero_fast(cx[0])
@@ -746,9 +722,8 @@ fn decode_row_3line_default(
             continue;
         }
 
-        let n_bits = rem_w.min(8);
         let mut out_byte = 0u8;
-        for _ in 0..n_bits {
+        for _ in 0..8 {
             let ctx_id =
                 (((r_m2 >> 7) & 0x0380) | ((r_m1 >> 11) & 0x007C) | (r_cur & 0x0003)) as usize;
             let bit = dec.decode_bit_fast(src, &mut cx[ctx_id & 0x3FF]);
@@ -757,11 +732,23 @@ fn decode_row_3line_default(
             r_m2 <<= 1;
             r_m1 <<= 1;
         }
-        *slot = out_byte << (8 - n_bits);
-        if byte_idx + 2 < stride {
-            r_m2 |= prev_row_byte(row_m2, byte_idx + 2);
-            r_m1 |= prev_row_byte(row_m1, byte_idx + 2);
+        *slot = out_byte;
+        r_m2 |= prev_row_byte(row_m2, byte_idx + 2);
+        r_m1 |= prev_row_byte(row_m1, byte_idx + 2);
+    }
+
+    if tail_bits > 0 {
+        let mut out_byte = 0u8;
+        for _ in 0..tail_bits {
+            let ctx_id =
+                (((r_m2 >> 7) & 0x0380) | ((r_m1 >> 11) & 0x007C) | (r_cur & 0x0003)) as usize;
+            let bit = dec.decode_bit_fast(src, &mut cx[ctx_id & 0x3FF]);
+            out_byte = (out_byte << 1) | bit;
+            r_cur = (r_cur << 1) | u32::from(bit);
+            r_m2 <<= 1;
+            r_m1 <<= 1;
         }
+        out_row[full_bytes] = out_byte << (8 - tail_bits);
     }
 }
 
@@ -1062,7 +1049,6 @@ fn skip_inter_sde_markers(
     src: &[u8],
     mut pos: usize,
     bih: &mut Bih,
-    newlen_seen: &mut bool,
     min_yd: u32,
     limits: &DecodeLimits,
     alloc_used: &mut usize,
@@ -1073,7 +1059,7 @@ fn skip_inter_sde_markers(
         match src[pos + 1] {
             marker::ABORT => return Err(JbigError::Aborted),
             marker::NEWLEN => {
-                pos = handle_newlen(src, pos + 2, bih, newlen_seen, min_yd)?;
+                pos = handle_newlen(src, pos + 2, bih, min_yd)?;
                 if stop_after_stripe.is_some_and(|st| st >= bih.num_stripes()) {
                     break;
                 }
@@ -1087,55 +1073,29 @@ fn skip_inter_sde_markers(
     Ok(pos)
 }
 
-fn push_scd_slice_vec(
-    owned: &mut Vec<u8>,
-    has_owned: &mut bool,
-    chunk: &[u8],
-    alloc_used: &mut usize,
-    limit: usize,
-    transient_bytes: &mut usize,
-) -> Result<()> {
-    if !chunk.is_empty() {
-        try_account_alloc(alloc_used, chunk.len(), limit)?;
-        *transient_bytes = transient_bytes.saturating_add(chunk.len());
-        owned.extend_from_slice(chunk);
-    }
-    *has_owned = true;
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn read_one_sde(
     src: &[u8],
     pos: usize,
     layer: u8,
     bih: &mut Bih,
-    newlen_seen: &mut bool,
     min_yd: u32,
     limits: &DecodeLimits,
     alloc_used: &mut usize,
     comments: &mut Vec<Vec<u8>>,
 ) -> Result<(ParsedSde, usize)> {
     let mut at_moves = Vec::new();
-    let mut owned = Vec::new();
-    let (scd_range, has_owned, reset, next_pos, _) = read_one_sde_into(
+    let (scd, reset, next_pos, _) = read_one_sde_into(
         src,
         pos,
         layer,
         bih,
-        newlen_seen,
         min_yd,
         limits,
         alloc_used,
         comments,
         &mut at_moves,
-        &mut owned,
     )?;
-    let scd = if has_owned {
-        ScdPayload::Owned(owned)
-    } else {
-        ScdPayload::Range(scd_range)
-    };
     Ok((
         ParsedSde {
             scd,
@@ -1147,30 +1107,42 @@ fn read_one_sde(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn read_one_sde_into(
+fn finish_sde(
+    scd_range: Range<usize>,
+    reset: bool,
+    end_pos: usize,
+    mut transient_bytes: usize,
+    at_moves: &mut [ParsedAtMove],
+    limits: &DecodeLimits,
+    alloc_used: &mut usize,
+) -> Result<(Range<usize>, bool, usize, usize)> {
+    if !at_moves.is_sorted_by_key(|m: &ParsedAtMove| m.y_at) {
+        let sort_scratch =
+            (at_moves.len() / 2).saturating_mul(core::mem::size_of::<ParsedAtMove>());
+        try_account_alloc(alloc_used, sort_scratch, limits.max_alloc_bytes)?;
+        transient_bytes = transient_bytes.saturating_add(sort_scratch);
+        at_moves.sort_by_key(|m: &ParsedAtMove| m.y_at);
+    }
+    Ok((scd_range, reset, end_pos, transient_bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_post_pscd_markers(
     src: &[u8],
     mut pos: usize,
-    layer: u8,
+    first_marker: u8,
     bih: &mut Bih,
-    newlen_seen: &mut bool,
     min_yd: u32,
     limits: &DecodeLimits,
     alloc_used: &mut usize,
     comments: &mut Vec<Vec<u8>>,
-    at_moves: &mut Vec<ParsedAtMove>,
-    owned_scd: &mut Vec<u8>,
-) -> Result<(Range<usize>, bool, bool, usize, usize)> {
-    let mut chunk_start = pos;
-    let mut has_owned = false;
-    let mut transient_bytes = 0usize;
-    let stripe_lines = bih.stripe_lines(layer);
-    let template = TemplateKind::for_layer(layer, bih.has_lrltwo());
-
+) -> Result<(bool, usize)> {
     while pos < src.len() {
-        let b = src[pos];
-        if b != marker::ESC {
-            pos += 1;
-            continue;
+        if src[pos] != marker::ESC {
+            return Err(JbigError::UnexpectedMarker {
+                marker: first_marker,
+                context: "PSCD resumed after floating marker",
+            });
         }
         if pos + 1 >= src.len() {
             return Err(JbigError::TruncatedInput {
@@ -1178,63 +1150,108 @@ fn read_one_sde_into(
                 actual: src.len(),
             });
         }
-        let marker_pos = pos;
         let code = src[pos + 1];
         pos += 2;
         match code {
+            marker::STUFF => {
+                return Err(JbigError::UnexpectedMarker {
+                    marker: first_marker,
+                    context: "PSCD resumed after floating marker",
+                });
+            }
+            marker::SDNORM | marker::SDRST => return Ok((code == marker::SDRST, pos)),
+            marker::ABORT => return Err(JbigError::Aborted),
+            marker::NEWLEN => pos = handle_newlen(src, pos, bih, min_yd)?,
+            marker::ATMOVE => {
+                return Err(JbigError::UnexpectedMarker {
+                    marker: marker::ATMOVE,
+                    context: "ATMOVE inside or after PSCD",
+                });
+            }
+            marker::COMMENT => pos = handle_comment(src, pos, limits, alloc_used, comments)?,
+            other => return Err(JbigError::InvalidMarker(other)),
+        }
+    }
+    Err(JbigError::MissingStripeTerminator)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_one_sde_into(
+    src: &[u8],
+    mut pos: usize,
+    layer: u8,
+    bih: &mut Bih,
+    min_yd: u32,
+    limits: &DecodeLimits,
+    alloc_used: &mut usize,
+    comments: &mut Vec<Vec<u8>>,
+    at_moves: &mut Vec<ParsedAtMove>,
+) -> Result<(Range<usize>, bool, usize, usize)> {
+    let mut chunk_start = pos;
+    let mut transient_bytes = 0usize;
+    let stripe_lines = bih.stripe_lines(layer);
+    let template = TemplateKind::for_layer(layer, bih.has_lrltwo());
+
+    while let Some(rel) = src[pos..].iter().position(|&b| b == marker::ESC) {
+        let marker_pos = pos + rel;
+        if marker_pos + 1 >= src.len() {
+            return Err(JbigError::TruncatedInput {
+                expected: marker_pos + 2,
+                actual: src.len(),
+            });
+        }
+        let code = src[marker_pos + 1];
+        pos = marker_pos + 2;
+        match code {
             marker::STUFF => {}
             marker::SDNORM | marker::SDRST => {
-                if !at_moves.is_sorted_by_key(|m: &ParsedAtMove| m.y_at) {
-                    let sort_scratch =
-                        (at_moves.len() / 2).saturating_mul(core::mem::size_of::<ParsedAtMove>());
-                    try_account_alloc(alloc_used, sort_scratch, limits.max_alloc_bytes)?;
-                    transient_bytes = transient_bytes.saturating_add(sort_scratch);
-                    at_moves.sort_by_key(|m: &ParsedAtMove| m.y_at);
-                }
-                if has_owned {
-                    let tail = &src[chunk_start..marker_pos];
-                    if !tail.is_empty() {
-                        try_account_alloc(alloc_used, tail.len(), limits.max_alloc_bytes)?;
-                        transient_bytes = transient_bytes.saturating_add(tail.len());
-                        owned_scd.extend_from_slice(tail);
-                    }
-                }
-                return Ok((
+                return finish_sde(
                     chunk_start..marker_pos,
-                    has_owned,
                     code == marker::SDRST,
                     pos,
                     transient_bytes,
-                ));
+                    at_moves,
+                    limits,
+                    alloc_used,
+                );
             }
             marker::ABORT => return Err(JbigError::Aborted),
-            marker::NEWLEN => {
-                push_scd_slice_vec(
-                    owned_scd,
-                    &mut has_owned,
-                    &src[chunk_start..marker_pos],
-                    alloc_used,
-                    limits.max_alloc_bytes,
-                    &mut transient_bytes,
-                )?;
-                pos = handle_newlen(src, pos, bih, newlen_seen, min_yd)?;
+            marker::NEWLEN | marker::COMMENT => {
+                let pscd_started = marker_pos > chunk_start;
+                if code == marker::NEWLEN {
+                    pos = handle_newlen(src, pos, bih, min_yd)?;
+                } else {
+                    pos = handle_comment(src, pos, limits, alloc_used, comments)?;
+                }
+                if pscd_started {
+                    let (reset, end_pos) = read_post_pscd_markers(
+                        src, pos, code, bih, min_yd, limits, alloc_used, comments,
+                    )?;
+                    return finish_sde(
+                        chunk_start..marker_pos,
+                        reset,
+                        end_pos,
+                        transient_bytes,
+                        at_moves,
+                        limits,
+                        alloc_used,
+                    );
+                }
                 chunk_start = pos;
             }
             marker::ATMOVE => {
+                if marker_pos > chunk_start {
+                    return Err(JbigError::UnexpectedMarker {
+                        marker: marker::ATMOVE,
+                        context: "ATMOVE inside or after PSCD",
+                    });
+                }
                 if pos + 6 > src.len() {
                     return Err(JbigError::TruncatedInput {
                         expected: pos + 6,
                         actual: src.len(),
                     });
                 }
-                push_scd_slice_vec(
-                    owned_scd,
-                    &mut has_owned,
-                    &src[chunk_start..marker_pos],
-                    alloc_used,
-                    limits.max_alloc_bytes,
-                    &mut transient_bytes,
-                )?;
                 let y_at = u32::from_be_bytes([src[pos], src[pos + 1], src[pos + 2], src[pos + 3]]);
                 let tx = src[pos + 4].cast_signed();
                 let ty = src[pos + 5];
@@ -1264,18 +1281,6 @@ fn read_one_sde_into(
                 at_moves.push(ParsedAtMove { y_at, offset });
                 chunk_start = pos;
             }
-            marker::COMMENT => {
-                push_scd_slice_vec(
-                    owned_scd,
-                    &mut has_owned,
-                    &src[chunk_start..marker_pos],
-                    alloc_used,
-                    limits.max_alloc_bytes,
-                    &mut transient_bytes,
-                )?;
-                pos = handle_comment(src, pos, limits, alloc_used, comments)?;
-                chunk_start = pos;
-            }
             other => return Err(JbigError::InvalidMarker(other)),
         }
     }
@@ -1283,13 +1288,7 @@ fn read_one_sde_into(
     Err(JbigError::MissingStripeTerminator)
 }
 
-fn handle_newlen(
-    src: &[u8],
-    pos: usize,
-    bih: &mut Bih,
-    newlen_seen: &mut bool,
-    min_yd: u32,
-) -> Result<usize> {
+fn handle_newlen(src: &[u8], pos: usize, bih: &mut Bih, min_yd: u32) -> Result<usize> {
     if pos + 4 > src.len() {
         return Err(JbigError::TruncatedInput {
             expected: pos + 4,
@@ -1297,14 +1296,13 @@ fn handle_newlen(
         });
     }
     let new_yd = u32::from_be_bytes([src[pos], src[pos + 1], src[pos + 2], src[pos + 3]]);
-    if !bih.has_vlength() || *newlen_seen || new_yd == 0 || new_yd > bih.yd || new_yd < min_yd {
+    if !bih.has_vlength() || new_yd == 0 || new_yd > bih.yd || new_yd < min_yd {
         return Err(JbigError::InvalidNewlen {
             new_yd,
             current_yd: bih.yd,
             min_yd,
         });
     }
-    *newlen_seen = true;
     bih.yd = new_yd;
     Ok(pos + 4)
 }
@@ -1336,4 +1334,22 @@ fn handle_comment(
     let end = body_start + len;
     comments.push(src[body_start..end].to_vec());
     Ok(end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bih::options;
+
+    #[test]
+    fn streaming_enforces_max_total_pixels_before_bitplane_alloc() {
+        let bih = Bih::t85(32768, 32768, 32768, options::VLENGTH);
+        let mut src = bih.to_bytes().to_vec();
+        src.extend_from_slice(&[marker::ESC, marker::SDNORM]);
+        let limits = DecodeLimits::default();
+        assert!(matches!(
+            decode_single_layer_streaming(&src, BIH_SIZE, bih, None, &limits, Some(32768)),
+            Err(JbigError::AllocationLimitExceeded { .. })
+        ));
+    }
 }

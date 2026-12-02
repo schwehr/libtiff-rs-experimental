@@ -1,0 +1,15 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+prefix=@prefix@
+exec_prefix=@exec_prefix@
+libdir=@libdir@
+includedir=@includedir@
+
+Name: libtiff
+Description: Tag Image File Format (TIFF) library (pure-Rust drop-in implementation).
+Version: 4.7.2
+Libs: -L${libdir} -ltiff
+Libs.private: -lm -lpthread -ldl
+Requires.private:
+Cflags: -I${includedir}

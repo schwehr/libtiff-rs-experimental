@@ -8,8 +8,8 @@ use crate::error::{DeflateError, Result};
 use crate::huffman::{
     CL_ORDER, DecodeTable, FAST_TAG_EOB, FAST_TAG_MATCH, FAST_TAG_SUBTABLE, FIXED_DIST_LENS,
     FIXED_DIST_TABLE, FIXED_LITLEN_LENS, FIXED_LITLEN_TABLE, KIND_EOB, KIND_INVALID, KIND_LITERAL,
-    KIND_SUBTABLE, NUM_ACTIVE_LITLEN_SYMS, NUM_CL_SYMS, NUM_DIST_SYMS, TableKind, build_fast_dist,
-    build_fast_litlen, entry_extra, entry_kind, entry_len, entry_value,
+    KIND_SUBTABLE, NUM_ACTIVE_LITLEN_SYMS, NUM_CL_SYMS, NUM_DIST_SYMS, TableKind, entry_extra,
+    entry_kind, entry_len, entry_value,
 };
 
 const SMALL_CHUNK_THRESHOLD: usize = 8192;
@@ -61,20 +61,29 @@ pub(crate) fn copy_match_fast(buf: &mut [u8], op: usize, dist: usize, mlen: usiz
         }
         return;
     }
-    for k in 0..8 {
-        buf[op + k] = buf[src + k];
+    let w0 = u64::from_le_bytes(buf[src..src + 8].try_into().unwrap());
+    let shift = ((dist & 7) as u32) << 3;
+    let mut p = w0 & ((1u64 << shift) - 1);
+    p |= p << shift;
+    if dist < 4 {
+        p |= p << (shift << 1);
     }
+    let p_bytes = p.to_le_bytes();
+    buf[op..op + 8].copy_from_slice(&p_bytes);
     if mlen > 8 {
-        for k in 8..16 {
-            buf[op + k] = buf[src + k];
-        }
-        let period = 8usize.div_ceil(dist) * dist;
-        let mut off = 16usize;
-        while off < mlen {
-            let src_off = op + (off - period);
-            let chunk: [u8; 8] = buf[src_off..src_off + 8].try_into().unwrap();
-            buf[op + off..op + off + 8].copy_from_slice(&chunk);
-            off += 8;
+        let step = match dist & 7 {
+            2 | 4 => 8usize,
+            3 | 6 => 6,
+            5 => 5,
+            _ => 7,
+        };
+        buf[op + step..op + step + 8].copy_from_slice(&p_bytes);
+        if mlen > step + 8 {
+            let mut off = step << 1;
+            while off < mlen {
+                buf[op + off..op + off + 8].copy_from_slice(&p_bytes);
+                off += step;
+            }
         }
     }
 }
@@ -173,19 +182,21 @@ impl InflateTables {
 
     pub(crate) const fn new_fixed() -> Self {
         let mut t = Self::new();
-        let _ = t.litlen.build_const(&FIXED_LITLEN_LENS, TableKind::LitLen);
-        let _ = t.dist.build_const(&FIXED_DIST_LENS, TableKind::Dist);
-        build_fast_litlen(&FIXED_LITLEN_LENS, &t.litlen.entries, &mut t.fast_litlen);
-        build_fast_dist(&t.dist.entries, &mut t.fast_dist);
+        let _ = t
+            .litlen
+            .build_with_fast(&FIXED_LITLEN_LENS, TableKind::LitLen, &mut t.fast_litlen);
+        let _ = t
+            .dist
+            .build_with_fast(&FIXED_DIST_LENS, TableKind::Dist, &mut t.fast_dist);
         t
     }
 
     /// Build both slow-path (`DecodeTable`) and fast-loop packed primary tables.
     pub fn build_dynamic(&mut self, litlen_lens: &[u8], dist_lens: &[u8]) -> Result<()> {
-        self.litlen.build(litlen_lens, TableKind::LitLen)?;
-        self.dist.build(dist_lens, TableKind::Dist)?;
-        build_fast_litlen(litlen_lens, &self.litlen.entries, &mut self.fast_litlen);
-        build_fast_dist(&self.dist.entries, &mut self.fast_dist);
+        self.litlen
+            .build_with_fast(litlen_lens, TableKind::LitLen, &mut self.fast_litlen)?;
+        self.dist
+            .build_with_fast(dist_lens, TableKind::Dist, &mut self.fast_dist)?;
         Ok(())
     }
 }
@@ -596,12 +607,97 @@ impl InflateEngine {
                         return Err(DeflateError::CorruptStream("HLIT exceeds 286 codes"));
                     }
                     self.dyn_cl_lens.fill(0);
-                    self.state = InflateState::DynCodeLens {
-                        hlit,
-                        hdist,
-                        hclen,
-                        idx: 0,
-                    };
+                    if *in_pos + 32 <= input.len() {
+                        let start_ip = *in_pos;
+                        let mut ip = start_ip;
+                        let mut bitbuf = self.bitbuf;
+                        let mut bits = self.bits;
+                        let mut cl_i = 0usize;
+                        while cl_i < hclen {
+                            if bits < 3 && ip + 8 <= input.len() {
+                                let w = u64::from_le_bytes(input[ip..ip + 8].try_into().unwrap());
+                                bitbuf |= w << bits;
+                                ip += usize::from((63 - bits) >> 3);
+                                bits |= 0x38;
+                            }
+                            self.dyn_cl_lens[CL_ORDER[cl_i]] = (bitbuf & 7) as u8;
+                            bitbuf >>= 3;
+                            bits -= 3;
+                            cl_i += 1;
+                        }
+                        self.tables
+                            .cl
+                            .build(&self.dyn_cl_lens, TableKind::CodeLen)?;
+                        let total = hlit + hdist;
+                        let mut idx = 0usize;
+                        let mut phase = DynTreePhase::Symbol;
+                        while idx < total && ip + 16 <= input.len() {
+                            if bits < 16 {
+                                let w = u64::from_le_bytes(input[ip..ip + 8].try_into().unwrap());
+                                bitbuf |= w << bits;
+                                ip += usize::from((63 - bits) >> 3);
+                                bits |= 0x38;
+                            }
+                            let entry = self.tables.cl.entries[(bitbuf & 0x7F) as usize];
+                            let clen = entry_len(entry);
+                            bitbuf >>= clen;
+                            bits -= clen;
+                            let sym = entry_value(entry) as u8;
+                            if sym < 16 {
+                                self.dyn_lens[idx] = sym;
+                                idx += 1;
+                            } else {
+                                if sym == 16 && idx == 0 {
+                                    return Err(DeflateError::CorruptStream(
+                                        "code length repeat at index 0",
+                                    ));
+                                }
+                                let (val, base, eb) = match sym {
+                                    16 => (self.dyn_lens[idx - 1], 3usize, 2u8),
+                                    17 => (0u8, 3usize, 3u8),
+                                    _ => (0u8, 11usize, 7u8),
+                                };
+                                let extra = (bitbuf & ((1u64 << eb) - 1)) as usize;
+                                bitbuf >>= eb;
+                                bits -= eb;
+                                let rep = base + extra;
+                                if idx + rep > total {
+                                    return Err(DeflateError::CorruptStream(
+                                        "code length repeat overflows table",
+                                    ));
+                                }
+                                self.dyn_lens[idx..idx + rep].fill(val);
+                                idx += rep;
+                                phase = DynTreePhase::Symbol;
+                            }
+                        }
+                        *in_pos = ip;
+                        self.bitbuf = bitbuf;
+                        self.bits = bits;
+                        self.reclaim_fast_bytes(in_pos, start_ip);
+                        if idx >= total {
+                            self.tables.build_dynamic(
+                                &self.dyn_lens[..hlit],
+                                &self.dyn_lens[hlit..total],
+                            )?;
+                            self.state = InflateState::DecodeSymbols(SymPhase::LitLen);
+                        } else {
+                            self.dyn_lens[idx..total].fill(0);
+                            self.state = InflateState::DynTreeLens {
+                                hlit,
+                                total,
+                                idx,
+                                phase,
+                            };
+                        }
+                    } else {
+                        self.state = InflateState::DynCodeLens {
+                            hlit,
+                            hdist,
+                            hclen,
+                            idx: 0,
+                        };
+                    }
                 }
                 InflateState::DynCodeLens {
                     hlit,
@@ -1168,7 +1264,7 @@ impl InflateEngine {
         };
 
         'fast: while let Some(in_q) = input.get(ip..ip + 8) {
-            if wp + 6 > win_limit {
+            if wp + 12 > win_limit {
                 break;
             }
             let win_slice = &mut self.window[..wp + FASTLOOP_OUT_MARGIN];
@@ -1179,21 +1275,44 @@ impl InflateEngine {
 
             let mut e = tables.fast_litlen[(bitbuf & 0x7FF) as usize];
             if (e & 0x80) != 0 {
-                let l = (e & 0x1F) as u8;
-                bitbuf >>= l;
-                bits -= l;
-                win_slice[wp..wp + 4].copy_from_slice(&(e >> 8).to_le_bytes());
-                wp += ((e >> 5) & 3) as usize;
+                let l1 = (e & 0x1F) as u8;
+                bitbuf >>= l1;
+                bits -= l1;
+                let lit_base = wp;
+                let lit_arr: &mut [u8; 16] = (&mut win_slice[lit_base..lit_base + 16])
+                    .try_into()
+                    .unwrap();
+                lit_arr[0..4].copy_from_slice(&(e >> 8).to_le_bytes());
+                let mut loff = ((e & 0x60) >> 5) as usize;
 
                 e = tables.fast_litlen[(bitbuf & 0x7FF) as usize];
                 if (e & 0x80) != 0 {
                     let l2 = (e & 0x1F) as u8;
                     bitbuf >>= l2;
                     bits -= l2;
-                    win_slice[wp..wp + 4].copy_from_slice(&(e >> 8).to_le_bytes());
-                    wp += ((e >> 5) & 3) as usize;
-                    continue 'fast;
+                    lit_arr[loff..loff + 4].copy_from_slice(&(e >> 8).to_le_bytes());
+                    loff += ((e & 0x60) >> 5) as usize;
+
+                    e = tables.fast_litlen[(bitbuf & 0x7FF) as usize];
+                    if (e & 0x80) != 0 {
+                        let l3 = (e & 0x1F) as u8;
+                        bitbuf >>= l3;
+                        bits -= l3;
+                        lit_arr[loff..loff + 4].copy_from_slice(&(e >> 8).to_le_bytes());
+                        loff += ((e & 0x60) >> 5) as usize;
+
+                        e = tables.fast_litlen[(bitbuf & 0x7FF) as usize];
+                        if (e & 0x80) != 0 {
+                            let l4 = (e & 0x1F) as u8;
+                            bitbuf >>= l4;
+                            bits -= l4;
+                            lit_arr[loff..loff + 4].copy_from_slice(&(e >> 8).to_le_bytes());
+                            wp = lit_base + loff + (((e & 0x60) >> 5) as usize);
+                            continue 'fast;
+                        }
+                    }
                 }
+                wp = lit_base + loff;
                 if bits < 48 {
                     let Some(in_q2) = input.get(ip..ip + 8) else {
                         break 'fast;

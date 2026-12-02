@@ -822,15 +822,24 @@ fn t85_convenience_newlen_abort_comments_and_error_paths() {
         Err(JbigError::TruncatedInput { .. })
     ));
 
-    // Duplicate NEWLEN inside active stream (before final stripe finishes) is rejected
+    // Repeated NEWLEN inside active stream (last wins, S1-T04-CONF-R3-002), while increasing NEWLEN is rejected
     let mut dup_nl = two_stripe_plain.clone();
     dup_nl[8..12].copy_from_slice(&20u32.to_be_bytes());
     dup_nl[19] |= options::VLENGTH;
     // Place first NEWLEN=15 between stripe 1 and stripe 2, then second NEWLEN=10 before stripe 2
     dup_nl.extend_from_slice(&[marker::ESC, marker::NEWLEN, 0, 0, 0, 15]);
     dup_nl.extend_from_slice(&[marker::ESC, marker::NEWLEN, 0, 0, 0, 10]);
+    let dec_dup_nl = decode_bie(&dup_nl).unwrap();
+    assert_eq!(dec_dup_nl.height, 10);
+    assert_eq!(dec_dup_nl.planes[0], p);
+
+    let mut inc_nl = two_stripe_plain.clone();
+    inc_nl[8..12].copy_from_slice(&20u32.to_be_bytes());
+    inc_nl[19] |= options::VLENGTH;
+    inc_nl.extend_from_slice(&[marker::ESC, marker::NEWLEN, 0, 0, 0, 15]);
+    inc_nl.extend_from_slice(&[marker::ESC, marker::NEWLEN, 0, 0, 0, 18]);
     assert!(matches!(
-        decode_bie(&dup_nl),
+        decode_bie(&inc_nl),
         Err(JbigError::InvalidNewlen { .. })
     ));
 
@@ -962,9 +971,28 @@ fn t85_convenience_newlen_abort_comments_and_error_paths() {
         Err(JbigError::TruncatedInput { .. })
     ));
 
-    // COMMENT inside SDE (`read_one_sde`) - starts with coded bytes so skip_inter_sde_markers doesn't eat it!
+    // COMMENT after PSCD (before SDNORM) in SDE is valid, whereas coded bytes resuming after COMMENT are rejected
     let mut cmt_in_sde = base_hdr.to_vec();
     cmt_in_sde.extend_from_slice(&[
+        0,
+        0,
+        marker::ESC,
+        marker::COMMENT,
+        0,
+        0,
+        0,
+        3,
+        b'a',
+        b'b',
+        b'c',
+        marker::ESC,
+        marker::SDNORM,
+    ]);
+    let dec_cmt = decode_bie(&cmt_in_sde).unwrap();
+    assert_eq!(dec_cmt.comments, vec![b"abc".to_vec()]);
+
+    let mut cmt_mid_pscd = base_hdr.to_vec();
+    cmt_mid_pscd.extend_from_slice(&[
         0,
         0,
         marker::ESC,
@@ -981,8 +1009,13 @@ fn t85_convenience_newlen_abort_comments_and_error_paths() {
         marker::ESC,
         marker::SDNORM,
     ]);
-    let dec_cmt = decode_bie(&cmt_in_sde).unwrap();
-    assert_eq!(dec_cmt.comments, vec![b"abc".to_vec()]);
+    assert!(matches!(
+        decode_bie(&cmt_mid_pscd),
+        Err(JbigError::UnexpectedMarker {
+            marker: marker::COMMENT,
+            ..
+        })
+    ));
 
     let mut bad_cmt_in_sde = base_hdr.to_vec();
     bad_cmt_in_sde.extend_from_slice(&[0, marker::ESC, marker::COMMENT, 0]);
@@ -1487,7 +1520,7 @@ fn safety_dos_limits_and_panic_free_public_types() {
         assert_eq!(decode_bie(&s).unwrap().planes, vec![pl_small.clone()]);
     }
 
-    // Two comments interleaved inside one SDE -> exercises owned_scd + tail extend
+    // Multiple comments in one SDE before/after contiguous PSCD (not mid-PSCD)
     let mut dbl_cmt = Bih::t85(8, 8, 8, 0).to_bytes().to_vec();
     dbl_cmt.extend_from_slice(&[
         0x00,
@@ -1498,7 +1531,6 @@ fn safety_dos_limits_and_panic_free_public_types() {
         0,
         1,
         b'x',
-        0x00,
         marker::ESC,
         marker::COMMENT,
         0,
@@ -1506,12 +1538,35 @@ fn safety_dos_limits_and_panic_free_public_types() {
         0,
         1,
         b'y',
-        0x00,
         marker::ESC,
         marker::SDNORM,
     ]);
     let dec_dbl = decode_bie(&dbl_cmt).unwrap();
     assert_eq!(dec_dbl.comments, vec![b"x".to_vec(), b"y".to_vec()]);
+
+    // Coded byte / STUFF after floating marker inside SDE is rejected
+    let mut stuff_after_cmt = Bih::t85(8, 8, 8, 0).to_bytes().to_vec();
+    stuff_after_cmt.extend_from_slice(&[
+        0x00,
+        marker::ESC,
+        marker::COMMENT,
+        0,
+        0,
+        0,
+        1,
+        b'x',
+        marker::ESC,
+        marker::STUFF,
+        marker::ESC,
+        marker::SDNORM,
+    ]);
+    assert!(matches!(
+        decode_bie(&stuff_after_cmt),
+        Err(JbigError::UnexpectedMarker {
+            marker: marker::COMMENT,
+            ..
+        })
+    ));
 
     // Exercise malformed BitPlane methods directly without panicking (SAFE-S1T04-005)
     let mut small_bp = jbig1_rs::BitPlane::new(16, 2);
@@ -2059,4 +2114,234 @@ fn round2_safety_atmove_flood_l0_1_vlength_and_midstripe_atmove() {
             two_row_empty.data
         );
     }
+}
+
+#[test]
+fn round3_safety_vlength_pixel_cap_template_extremes_and_qm_poison() {
+    // SAFE-S1T04-R3-001: crafted 22-byte 32768x32768 VLENGTH=1 BIE rejects immediately before BitPlane alloc
+    let mut bie_32k = Bih::t85(32768, 32768, 32768, options::VLENGTH)
+        .to_bytes()
+        .to_vec();
+    bie_32k.extend_from_slice(&[marker::ESC, marker::SDNORM]);
+    assert_eq!(bie_32k.len(), 22);
+    assert!(matches!(
+        decode_t85_strip(&bie_32k, 32768, 32768),
+        Err(JbigError::AllocationLimitExceeded { .. })
+    ));
+    assert!(matches!(
+        decode_bie(&bie_32k),
+        Err(JbigError::AllocationLimitExceeded { .. })
+    ));
+
+    let mut bie_wide = Bih::t85(16_777_216, 128, 128, options::VLENGTH)
+        .to_bytes()
+        .to_vec();
+    bie_wide.extend_from_slice(&[marker::ESC, marker::SDNORM]);
+    assert!(matches!(
+        decode_t85_strip(&bie_wide, 16_777_216, 128),
+        Err(JbigError::AllocationLimitExceeded { .. })
+    ));
+
+    // SAFE-S1T04-R3-002 (1): extreme coordinates on public template helpers never panic
+    let plane = lcg_plane(8, 8, 7, 128);
+    let low = reduce_resolution(&plane);
+    let dp = DpTable::default_table();
+    let at_def = AtOffset::default();
+    let at_2 = AtOffset::default_base(true);
+    for &(x, y) in &[
+        (usize::MAX, usize::MAX),
+        (usize::MAX, 0),
+        (0, usize::MAX),
+        (isize::MAX.cast_unsigned(), isize::MAX.cast_unsigned()),
+        (isize::MIN.cast_unsigned(), isize::MIN.cast_unsigned()),
+        (isize::MAX.cast_unsigned(), 0),
+        (0, isize::MIN.cast_unsigned()),
+    ] {
+        assert_eq!(context_3line(&plane, x, y, 0, at_def), 0);
+        assert_eq!(context_2line(&plane, x, y, 0, at_2), 0);
+        assert_eq!(
+            context_differential(&plane, &low, x, y, 0, at_def),
+            (((y & 1) << 1) | (x & 1)) << 10
+        );
+        let _ = dp.predict(&plane, &low, x, y);
+        let _ = dp.predict_in_stripe(&plane, &low, x, y, 0);
+    }
+    for &(lx, ly) in &[
+        (isize::MAX, 0isize),
+        (isize::MIN, 0),
+        (0, isize::MAX),
+        (0, isize::MIN),
+        (isize::MAX, isize::MAX),
+        (isize::MIN, isize::MIN),
+    ] {
+        assert_eq!(low_3x3_is_uniform(&low, lx, ly), Some(0));
+    }
+
+    // SAFE-S1T04-R3-002 (2): QmDecoder::decode_bit after ByteSource Err mid-renormd returns Err instead of panicking
+    let mut e = QmEncoder::new();
+    let mut ce = Context::default();
+    for _ in 0..8 {
+        e.encode_bit(&mut ce, 1);
+    }
+    e.flush();
+    let coded = e.into_bytes();
+    let mut fs = FailingSource {
+        data: coded,
+        pos: 0,
+        fail_at: 2,
+    };
+    let mut dec = QmDecoder::new();
+    dec.init(&mut fs).unwrap();
+    let mut dc = Context::default();
+    assert!(matches!(
+        dec.decode_bit(&mut fs, &mut dc),
+        Err(JbigError::Aborted)
+    ));
+    // Subsequent decode_bit must cleanly return Err rather than underflowing `self.a -= lsz`.
+    assert!(matches!(
+        dec.decode_bit(&mut fs, &mut dc),
+        Err(JbigError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn round3_spec_and_conformance_pscd_markers_trailing_and_repeated_newlen() {
+    let p = lcg_plane(32, 16, 42, 110);
+    let base_t85 = encode_t85_strip(&p.data, 32, 16, true, false).unwrap();
+
+    // SPEC-S1T04-R3-001: trailing 0x00 bytes before SDNORM are allowed; non-zero leftover bytes are rejected
+    let mut pad_00 = base_t85.clone();
+    pad_00.splice(pad_00.len() - 2..pad_00.len() - 2, [0x00, 0x00]);
+    assert_eq!(decode_t85_strip(&pad_00, 32, 16).unwrap(), p.data);
+    assert_eq!(decode_bie(&pad_00).unwrap().planes[0], p);
+
+    let mut pad_nz = base_t85.clone();
+    pad_nz.splice(pad_nz.len() - 2..pad_nz.len() - 2, [0x00, 0x5A]);
+    assert!(matches!(
+        decode_t85_strip(&pad_nz, 32, 16),
+        Err(JbigError::TrailingData(_))
+    ));
+    assert!(matches!(
+        decode_bie(&pad_nz),
+        Err(JbigError::TrailingData(_))
+    ));
+
+    // Also test non-zero trailing PSCD bytes in d=1 differential stripe (`decode_bie_with_options`)
+    let cfg_d1 = EncodeConfig::t82(32, 16, 1, 0, 1, 16, 0, options::TPBON | options::TPDON);
+    let mut d1_nz = encode_bie(std::slice::from_ref(&p), &cfg_d1).unwrap();
+    d1_nz.splice(d1_nz.len() - 2..d1_nz.len() - 2, [0x7F; 4]);
+    assert!(matches!(
+        decode_bie(&d1_nz),
+        Err(JbigError::TrailingData(_))
+    ));
+
+    // S1-T04-CONF-R3-001: mid-PSCD spliced ATMOVE / COMMENT / NEWLEN / ABORT / invalid marker rejected,
+    // and ATMOVE after PSCD rejected.
+    let mid = 20 + (base_t85.len() - 22) / 2;
+    for &(marker_code, seg) in &[
+        (
+            marker::ATMOVE,
+            &[marker::ESC, marker::ATMOVE, 0, 0, 0, 2, 3, 0][..],
+        ),
+        (
+            marker::COMMENT,
+            &[marker::ESC, marker::COMMENT, 0, 0, 0, 2, b'h', b'i'],
+        ),
+    ] {
+        let mut s = base_t85.clone();
+        s.splice(mid..mid, seg.iter().copied());
+        assert!(
+            matches!(
+                decode_t85_strip(&s, 32, 16),
+                Err(JbigError::UnexpectedMarker { marker: m, .. }) if m == marker_code
+            ),
+            "expected UnexpectedMarker for mid-PSCD marker 0x{marker_code:02x}"
+        );
+        assert!(decode_bie(&s).is_err());
+    }
+    // ATMOVE right after PSCD before SDNORM is also rejected
+    let mut atm_after = base_t85.clone();
+    atm_after.splice(
+        atm_after.len() - 2..atm_after.len() - 2,
+        [marker::ESC, marker::ATMOVE, 0, 0, 0, 2, 3, 0],
+    );
+    assert!(matches!(
+        decode_t85_strip(&atm_after, 32, 16),
+        Err(JbigError::UnexpectedMarker {
+            marker: marker::ATMOVE,
+            ..
+        })
+    ));
+    // Post-PSCD marker followed by ATMOVE / ABORT / InvalidMarker / lone ESC / EOF
+    for (suffix, check_err) in [
+        (
+            vec![marker::ESC, marker::ATMOVE, 0, 0, 0, 2, 3, 0],
+            "atmove",
+        ),
+        (vec![marker::ESC, marker::ABORT], "abort"),
+        (vec![marker::ESC, marker::RESERVE], "reserve"),
+        (vec![marker::ESC], "trunc"),
+        (vec![], "eof"),
+    ] {
+        let mut s = base_t85.clone();
+        s.truncate(s.len() - 2);
+        s.extend_from_slice(&[marker::ESC, marker::COMMENT, 0, 0, 0, 1, b'z']);
+        s.extend_from_slice(&suffix);
+        let err = decode_t85_strip(&s, 32, 16).unwrap_err();
+        match check_err {
+            "atmove" => assert!(matches!(
+                err,
+                JbigError::UnexpectedMarker {
+                    marker: marker::ATMOVE,
+                    ..
+                }
+            )),
+            "abort" => assert!(matches!(err, JbigError::Aborted)),
+            "reserve" => assert!(matches!(err, JbigError::InvalidMarker(marker::RESERVE))),
+            "trunc" => assert!(matches!(err, JbigError::TruncatedInput { .. })),
+            _ => assert!(matches!(err, JbigError::MissingStripeTerminator)),
+        }
+    }
+    // Mid-PSCD NEWLEN (with VLENGTH=1) rejected
+    let mut vlen_mid = base_t85.clone();
+    vlen_mid[8..12].copy_from_slice(&32u32.to_be_bytes());
+    vlen_mid[19] |= options::VLENGTH;
+    vlen_mid.splice(mid..mid, [marker::ESC, marker::NEWLEN, 0, 0, 0, 16]);
+    assert!(matches!(
+        decode_t85_strip(&vlen_mid, 32, 16),
+        Err(JbigError::UnexpectedMarker {
+            marker: marker::NEWLEN,
+            ..
+        })
+    ));
+
+    // S1-T04-CONF-R3-002: repeated NEWLEN (last wins) in single-layer streaming (`decode_t85_strip`) and `decode_bie`
+    let mut rep_nl = encode_bie(
+        std::slice::from_ref(&p),
+        &EncodeConfig::t85(32, 16, 8, true, false),
+    )
+    .unwrap();
+    rep_nl[8..12].copy_from_slice(&40u32.to_be_bytes());
+    rep_nl[19] |= options::VLENGTH;
+    rep_nl.splice(
+        rep_nl.len() - 2..rep_nl.len() - 2,
+        [
+            marker::ESC,
+            marker::NEWLEN,
+            0,
+            0,
+            0,
+            24,
+            marker::ESC,
+            marker::NEWLEN,
+            0,
+            0,
+            0,
+            16,
+        ],
+    );
+    assert_eq!(decode_t85_strip(&rep_nl, 32, 16).unwrap(), p.data);
+    let rep_dec = decode_bie(&rep_nl).unwrap();
+    assert_eq!(rep_dec.height, 16);
+    assert_eq!(rep_dec.planes[0], p);
 }

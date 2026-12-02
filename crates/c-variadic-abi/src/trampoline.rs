@@ -3,10 +3,15 @@
 
 //! Stable-Rust `#[unsafe(naked)]` C variadic ABI entry trampolines and C ABI test probes.
 
-use core::ffi::{CStr, c_char, c_int, c_void};
+#[cfg(feature = "c-abi-probes")]
+use core::ffi::c_int;
+use core::ffi::{CStr, c_char, c_void};
 
+#[cfg(feature = "c-abi-probes")]
 use crate::printf::{CStrReader, PrintfConfig, SliceByteSink, vformat_to_sink};
-use crate::va_list::{SysVVaList, VaArgSource};
+use crate::va_list::SysVVaList;
+#[cfg(feature = "c-abi-probes")]
+use crate::va_list::VaArgSource;
 
 #[cfg(all(target_arch = "x86_64", unix))]
 /// Platform native `va_list` representation exposed to trampoline targets.
@@ -41,8 +46,10 @@ pub unsafe fn read_cstr_lossy(ptr: *const c_void) -> Option<String> {
     Some(s.to_string_lossy().into_owned())
 }
 
+#[cfg(feature = "c-abi-probes")]
 struct BoundedRawCStrReader;
 
+#[cfg(feature = "c-abi-probes")]
 impl CStrReader for BoundedRawCStrReader {
     unsafe fn with_c_bytes(
         &mut self,
@@ -56,12 +63,17 @@ impl CStrReader for BoundedRawCStrReader {
         }
         let raw_bytes = match max_len {
             Some(limit) => {
-                // SAFETY: Caller guarantees up to `limit` bytes or NUL are readable (`%.Ns`).
                 let base = ptr.cast::<u8>();
                 let mut len = 0usize;
-                while len < limit && unsafe { *base.add(len) } != 0 {
+                while len < limit {
+                    // SAFETY: Caller guarantees up to `limit` bytes or NUL are readable (`%.Ns`).
+                    let byte = unsafe { *base.add(len) };
+                    if byte == 0 {
+                        break;
+                    }
                     len += 1;
                 }
+                // SAFETY: `len <= limit` bytes starting at `base` are valid and readable.
                 unsafe { core::slice::from_raw_parts(base, len) }
             }
             None => {
@@ -385,6 +397,7 @@ macro_rules! define_c_variadic_fn {
 }
 
 /// Dispatcher target for [`libtiff_rs_varargs_probe_2`].
+#[cfg(feature = "c-abi-probes")]
 unsafe extern "C" fn varargs_probe_2_dispatch(
     int_count: u32,
     f64_count: u32,
@@ -395,11 +408,16 @@ unsafe extern "C" fn varargs_probe_2_dispatch(
         let mut va = unsafe { *ap };
         let mut sum = 0.0_f64;
         for _ in 0..int_count {
-            sum += f64::from(unsafe { va.next_i32() });
+            // SAFETY: Caller passed `int_count` promoted 32-bit integer varargs.
+            let next = unsafe { va.next_i32() };
+            sum += f64::from(next);
         }
         for _ in 0..f64_count {
-            sum += unsafe { va.next_f64() };
+            // SAFETY: Caller passed `f64_count` double varargs following the integers.
+            let next = unsafe { va.next_f64() };
+            sum += next;
         }
+        // SAFETY: `ap` points to the trampoline's live stack-allocated `NativeVaList`.
         unsafe { *ap = va };
         sum
     }))
@@ -410,6 +428,7 @@ unsafe extern "C" fn varargs_probe_2_dispatch(
 ///
 /// Reads `pair_count` integers + doubles, plus `ptr_count` `*const i32` pointers and sums
 /// all dereferenced non-null `i32` values into the result.
+#[cfg(feature = "c-abi-probes")]
 unsafe extern "C" fn varargs_probe_mixed_dispatch(
     pair_count: u32,
     ptr_count: u32,
@@ -420,15 +439,19 @@ unsafe extern "C" fn varargs_probe_mixed_dispatch(
         let mut va = unsafe { *ap };
         let mut acc: i64 = 0;
         for _ in 0..pair_count {
-            acc += i64::from(unsafe { va.next_i32() });
+            // SAFETY: Caller passed `pair_count` integer varargs before pointer arguments.
+            let next = unsafe { va.next_i32() };
+            acc += i64::from(next);
         }
         for _ in 0..ptr_count {
+            // SAFETY: Caller passed `ptr_count` pointer varargs following the integer arguments.
             let ptr = unsafe { va.next_ptr() }.cast::<i32>();
             if !ptr.is_null() {
                 // SAFETY: Caller passes valid `*const i32` or NULL for pointer args.
                 acc += i64::from(unsafe { ptr.read_unaligned() });
             }
         }
+        // SAFETY: `ap` points to the trampoline's live stack-allocated `NativeVaList`.
         unsafe { *ap = va };
         acc
     }))
@@ -436,6 +459,7 @@ unsafe extern "C" fn varargs_probe_mixed_dispatch(
 }
 
 /// Dispatcher target for [`libtiff_rs_vsnprintf_probe`].
+#[cfg(feature = "c-abi-probes")]
 unsafe extern "C" fn vsnprintf_probe_dispatch(
     out_buf: *mut c_char,
     out_cap: usize,
@@ -446,8 +470,9 @@ unsafe extern "C" fn vsnprintf_probe_dispatch(
         if fmt.is_null() {
             return -1;
         }
-        // SAFETY: Caller passes valid C string `fmt` and initialized `NativeVaList`.
+        // SAFETY: Caller guarantees `fmt` points to a valid NUL-terminated format string.
         let fmt_bytes = unsafe { CStr::from_ptr(fmt) }.to_bytes();
+        // SAFETY: Trampoline initializes `ap` on stack before calling this dispatcher.
         let mut va = unsafe { *ap };
         let dst: &mut [u8] = if !out_buf.is_null() && out_cap > 0 {
             // SAFETY: Caller guarantees `out_buf` is valid for `out_cap` bytes.
@@ -457,6 +482,7 @@ unsafe extern "C" fn vsnprintf_probe_dispatch(
         };
         let mut sink = SliceByteSink::new(dst);
         let mut reader = BoundedRawCStrReader;
+        // SAFETY: `va` matches the C99 format specifiers in `fmt_bytes`, and `reader` bounds C strings.
         let res = unsafe {
             vformat_to_sink(
                 fmt_bytes,
@@ -466,6 +492,7 @@ unsafe extern "C" fn vsnprintf_probe_dispatch(
                 PrintfConfig::native(),
             )
         };
+        // SAFETY: `ap` points to the trampoline's live stack-allocated `NativeVaList`.
         unsafe { *ap = va };
         if res.is_err() {
             return -1;
@@ -475,6 +502,9 @@ unsafe extern "C" fn vsnprintf_probe_dispatch(
     .unwrap_or(-1)
 }
 
+#[cfg(feature = "c-abi-probes")]
 define_c_variadic_fn!(pub fn libtiff_rs_varargs_probe_2(fixed = 2) -> f64 => varargs_probe_2_dispatch;);
+#[cfg(feature = "c-abi-probes")]
 define_c_variadic_fn!(pub fn libtiff_rs_varargs_probe_mixed(fixed = 2) -> i64 => varargs_probe_mixed_dispatch;);
+#[cfg(feature = "c-abi-probes")]
 define_c_variadic_fn!(pub fn libtiff_rs_vsnprintf_probe(fixed = 3) -> c_int => vsnprintf_probe_dispatch;);

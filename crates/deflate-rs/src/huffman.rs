@@ -500,6 +500,117 @@ const fn encode_entry(sym: usize, len: u8, kind: TableKind) -> u32 {
     }
 }
 
+#[inline]
+const fn encode_fast_entry(sym: usize, len: u8, kind: TableKind) -> u32 {
+    let l = len as u32;
+    match kind {
+        TableKind::LitLen => {
+            if sym < 256 {
+                FAST_TAG_LIT1 | ((sym as u32) << 8) | l
+            } else if sym == 256 {
+                FAST_TAG_EOB | l
+            } else if sym <= 285 {
+                let idx = sym - 257;
+                let extra = LENGTH_EXTRA[idx] as u32;
+                FAST_TAG_MATCH
+                    | ((LENGTH_BASE[idx] as u32) << 16)
+                    | (extra << 12)
+                    | (l << 8)
+                    | (l + extra)
+            } else {
+                FAST_TAG_INVALID | l
+            }
+        }
+        TableKind::Dist | TableKind::CodeLen => {
+            if sym < 30 {
+                let extra = DIST_EXTRA[sym] as u32;
+                FAST_TAG_MATCH
+                    | ((DIST_BASE[sym] as u32) << 16)
+                    | (extra << 12)
+                    | (l << 8)
+                    | (l + extra)
+            } else {
+                FAST_TAG_INVALID | l
+            }
+        }
+    }
+}
+
+const fn fill_packed_lits_from_sorted(
+    start_offs: &[u16; MAX_BITS + 1],
+    end_offs: &[u16; MAX_BITS + 1],
+    next_code: &[u32; MAX_BITS + 1],
+    sorted_syms: &[u16; NUM_LITLEN_SYMS],
+    min_lit_len: usize,
+    out: &mut [u32],
+) {
+    let max_pair_len = 11 - min_lit_len;
+    let mut short_syms = [(0u8, 0u8, 0u16); 256];
+    let mut short_count = 0usize;
+    let mut end_by_len = [0usize; 12];
+    let mut b = min_lit_len;
+    while b <= max_pair_len {
+        let start = start_offs[b] as usize;
+        let end = end_offs[b] as usize;
+        let mut cur_code = next_code[b];
+        let slen = b as u8;
+        let mut idx = start;
+        while idx < end {
+            let cur_sym = sorted_syms[idx] as usize;
+            if cur_sym < 256 {
+                let rev = reverse_bits(cur_code, slen);
+                short_syms[short_count] = (cur_sym as u8, slen, rev);
+                short_count += 1;
+            }
+            cur_code += 1;
+            idx += 1;
+        }
+        end_by_len[b] = short_count;
+        b += 1;
+    }
+
+    let mut idx0 = 0usize;
+    while idx0 < short_count {
+        let (s0, l0, r0) = short_syms[idx0];
+        let l0_u = l0 as usize;
+        let end1 = end_by_len[11 - l0_u];
+        let mut idx1 = 0usize;
+        while idx1 < end1 {
+            let (s1, l1, r1) = short_syms[idx1];
+            let l01 = l0_u + (l1 as usize);
+            let r01 = (r0 as usize) | ((r1 as usize) << l0_u);
+            let step2 = 1usize << l01;
+            let entry2 = FAST_TAG_LIT2 | ((s0 as u32) << 8) | ((s1 as u32) << 16) | (l01 as u32);
+            let mut slot = r01;
+            while slot < 2048 {
+                out[slot] = entry2;
+                slot += step2;
+            }
+            let end2 = end_by_len[11 - l01];
+            let mut idx2 = 0usize;
+            while idx2 < end2 {
+                let (s2, l2, r2) = short_syms[idx2];
+                let l012 = l01 + (l2 as usize);
+                let r012 = r01 | ((r2 as usize) << l01);
+                let step3 = 1usize << l012;
+                let entry3 = FAST_TAG_LIT3
+                    | ((s0 as u32) << 8)
+                    | ((s1 as u32) << 16)
+                    | ((s2 as u32) << 24)
+                    | (l012 as u32);
+                let mut slot3 = r012;
+                while slot3 < 2048 {
+                    out[slot3] = entry3;
+                    slot3 += step3;
+                }
+                idx2 += 1;
+            }
+            idx1 += 1;
+        }
+        idx0 += 1;
+    }
+}
+
 /// Primary + secondary Huffman decode lookup table with compile-time root width.
 ///
 /// Primary table occupies `1 << PRIMARY_BITS` entries (`2048` entries = 11-bit root for
@@ -509,8 +620,9 @@ pub struct DecodeTable<const PRIMARY_BITS: usize, const CAP: usize> {
     pub entries: [u32; CAP],
 }
 
-const fn build_decode_table_const(
+const fn build_table_core(
     entries: &mut [u32],
+    fast_out: &mut [u32],
     primary_bits: usize,
     cap: usize,
     lengths: &[u8],
@@ -525,6 +637,7 @@ const fn build_decode_table_const(
     if cap < primary_size || entries.len() < cap {
         return Err(DeflateError::CorruptStream("huffman table overflow"));
     }
+    let has_fast = fast_out.len() >= primary_size;
     let max_syms = match kind {
         TableKind::CodeLen => NUM_CL_SYMS,
         TableKind::LitLen => NUM_LITLEN_SYMS,
@@ -567,6 +680,9 @@ const fn build_decode_table_const(
             let mut slot_idx = 0;
             while slot_idx < primary_size {
                 entries[slot_idx] = ENTRY_INVALID_LEN1;
+                if has_fast {
+                    fast_out[slot_idx] = FAST_TAG_INVALID | 1;
+                }
                 slot_idx += 1;
             }
             return Ok(());
@@ -603,9 +719,8 @@ const fn build_decode_table_const(
         bit_idx += 1;
     }
 
-    let num_syms = offset_acc as usize;
+    let start_offs = offs;
     let mut sorted_syms = [0u16; NUM_LITLEN_SYMS];
-    let mut sorted_lens = [0u8; NUM_LITLEN_SYMS];
     let mut sym = 0usize;
     while sym < lengths.len() {
         let slen = lengths[sym] as usize;
@@ -613,7 +728,6 @@ const fn build_decode_table_const(
             let pos = offs[slen] as usize;
             offs[slen] += 1;
             sorted_syms[pos] = sym as u16;
-            sorted_lens[pos] = slen as u8;
         }
         sym += 1;
     }
@@ -623,87 +737,143 @@ const fn build_decode_table_const(
         let mut slot_idx = 0;
         while slot_idx < primary_size {
             entries[slot_idx] = ENTRY_INVALID_LEN1;
+            if has_fast {
+                fast_out[slot_idx] = FAST_TAG_INVALID | 1;
+            }
             slot_idx += 1;
         }
-        let entry = encode_entry(sorted_syms[0] as usize, 1, kind);
+        let s0 = sorted_syms[0] as usize;
+        let entry = encode_entry(s0, 1, kind);
+        let fentry = if has_fast {
+            encode_fast_entry(s0, 1, kind)
+        } else {
+            0
+        };
         let mut even_slot = 0;
         while even_slot < primary_size {
             entries[even_slot] = entry;
+            if has_fast {
+                fast_out[even_slot] = fentry;
+            }
             even_slot += 2;
         }
         return Ok(());
     }
 
-    // Clear primary table so reused `DecodeTable` instances never read stale `KIND_SUBTABLE` tags.
-    let mut clear_idx = 0;
-    while clear_idx < primary_size {
-        entries[clear_idx] = 0;
-        clear_idx += 1;
-    }
-
-    // Fill primary entries for codes with `len <= primary_bits`, collecting longer codes.
-    let mut long_syms = [(0u16, 0u8, 0u32); NUM_LITLEN_SYMS];
-    let mut long_count = 0usize;
-    let mut sub_bits = [0u8; 2048];
-    let mut idx = 0usize;
-    while idx < num_syms {
-        let cur_sym = sorted_syms[idx] as usize;
-        let slen = sorted_lens[idx];
-        let cur_code = next_code[slen as usize];
-        next_code[slen as usize] = cur_code + 1;
-        if (slen as usize) <= primary_bits {
+    let want_pack = has_fast && matches!(kind, TableKind::LitLen);
+    let mut min_lit_len = 16usize;
+    let prim_max = if max_len < primary_bits {
+        max_len
+    } else {
+        primary_bits
+    };
+    let mut b = 1usize;
+    while b <= prim_max {
+        let start = start_offs[b] as usize;
+        let end = offs[b] as usize;
+        let mut cur_code = next_code[b];
+        let step = 1usize << b;
+        let slen = b as u8;
+        let mut idx = start;
+        while idx < end {
+            let cur_sym = sorted_syms[idx] as usize;
             let rev = reverse_bits(cur_code, slen) as usize;
-            let step = 1usize << slen;
+            cur_code += 1;
             let entry = encode_entry(cur_sym, slen, kind);
             let mut slot = rev;
-            while slot < primary_size {
-                entries[slot] = entry;
-                slot += step;
+            if has_fast {
+                let fentry = encode_fast_entry(cur_sym, slen, kind);
+                while slot < primary_size {
+                    entries[slot] = entry;
+                    fast_out[slot] = fentry;
+                    slot += step;
+                }
+                if want_pack && cur_sym < 256 && b < min_lit_len {
+                    min_lit_len = b;
+                }
+            } else {
+                while slot < primary_size {
+                    entries[slot] = entry;
+                    slot += step;
+                }
             }
-        } else {
-            let shift = (slen as usize) - primary_bits;
-            let rev_prefix = reverse_bits(cur_code >> shift, primary_bits as u8) as usize;
-            if (shift as u8) > sub_bits[rev_prefix] {
-                sub_bits[rev_prefix] = shift as u8;
-            }
-            long_syms[long_count] = (cur_sym as u16, slen, cur_code);
-            long_count += 1;
+            idx += 1;
         }
-        idx += 1;
+        b += 1;
     }
 
-    // Allocate and populate secondary subtables for codes with `len > primary_bits`.
+    if want_pack && min_lit_len <= 5 {
+        fill_packed_lits_from_sorted(
+            &start_offs,
+            &offs,
+            &next_code,
+            &sorted_syms,
+            min_lit_len,
+            fast_out,
+        );
+    }
+
+    if max_len <= primary_bits {
+        return Ok(());
+    }
+
+    // Populate secondary subtables in descending length order so the first visit
+    // to any primary prefix determines its maximum subtable bit width without `sub_bits`.
+    let mut seen_sub = [0u64; 32];
     let mut table_len = primary_size;
-    let mut li = 0usize;
-    while li < long_count {
-        let (cur_sym, slen, cur_code) = long_syms[li];
-        let shift = (slen as usize) - primary_bits;
-        let rev_prefix = reverse_bits(cur_code >> shift, primary_bits as u8) as usize;
-        let existing = entries[rev_prefix];
-        let (sub_off, sb) = if (existing & KIND_MASK) == KIND_SUBTABLE {
-            ((existing >> 16) as usize, ((existing >> 5) & 0xF) as usize)
-        } else {
-            let sb = sub_bits[rev_prefix] as usize;
-            let sub_size = 1usize << sb;
-            if table_len + sub_size > cap {
-                return Err(DeflateError::CorruptStream("huffman table overflow"));
+    let mut lb = max_len;
+    while lb > primary_bits {
+        let start = start_offs[lb] as usize;
+        let end = offs[lb] as usize;
+        if start < end {
+            let shift = lb - primary_bits;
+            let suffix_mask = (1u32 << shift) - 1;
+            let step = 1usize << shift;
+            let slen = lb as u8;
+            let mut cur_code = next_code[lb];
+            let mut idx = start;
+            while idx < end {
+                let cur_sym = sorted_syms[idx] as usize;
+                let rev_prefix = reverse_bits(cur_code >> shift, primary_bits as u8) as usize;
+                let word = rev_prefix >> 6;
+                let bit = 1u64 << (rev_prefix & 63);
+                let (sub_off, sb) = if (seen_sub[word] & bit) != 0 {
+                    let existing = entries[rev_prefix];
+                    ((existing >> 16) as usize, ((existing >> 5) & 0xF) as usize)
+                } else {
+                    let sb = shift;
+                    let sub_size = 1usize << sb;
+                    if table_len + sub_size > cap {
+                        return Err(DeflateError::CorruptStream("huffman table overflow"));
+                    }
+                    let off = table_len;
+                    table_len += sub_size;
+                    seen_sub[word] |= bit;
+                    entries[rev_prefix] = KIND_SUBTABLE
+                        | ((off as u32) << 16)
+                        | ((sb as u32) << 5)
+                        | (primary_bits as u32);
+                    if has_fast {
+                        fast_out[rev_prefix] = FAST_TAG_SUBTABLE
+                            | ((off as u32) << 16)
+                            | ((sb as u32) << 8)
+                            | (primary_bits as u32);
+                    }
+                    (off, sb)
+                };
+                let rev_suffix = reverse_bits(cur_code & suffix_mask, shift as u8) as usize;
+                let entry = encode_entry(cur_sym, slen, kind);
+                let sub_size = 1usize << sb;
+                let mut slot = rev_suffix;
+                while slot < sub_size {
+                    entries[sub_off + slot] = entry;
+                    slot += step;
+                }
+                cur_code += 1;
+                idx += 1;
             }
-            let off = table_len;
-            table_len += sub_size;
-            entries[rev_prefix] =
-                KIND_SUBTABLE | ((off as u32) << 16) | ((sb as u32) << 5) | (primary_bits as u32);
-            (off, sb)
-        };
-        let suffix = cur_code & ((1u32 << shift) - 1);
-        let rev_suffix = reverse_bits(suffix, shift as u8) as usize;
-        let step = 1usize << shift;
-        let entry = encode_entry(cur_sym as usize, slen, kind);
-        let mut slot = rev_suffix;
-        while slot < (1usize << sb) {
-            entries[sub_off + slot] = entry;
-            slot += step;
         }
-        li += 1;
+        lb -= 1;
     }
 
     Ok(())
@@ -718,7 +888,24 @@ impl<const PRIMARY_BITS: usize, const CAP: usize> DecodeTable<PRIMARY_BITS, CAP>
 
     /// Build the lookup table in place from symbol bit-lengths (const-compatible).
     pub const fn build_const(&mut self, lengths: &[u8], kind: TableKind) -> Result<()> {
-        build_decode_table_const(&mut self.entries, PRIMARY_BITS, CAP, lengths, kind)
+        build_table_core(&mut self.entries, &mut [], PRIMARY_BITS, CAP, lengths, kind)
+    }
+
+    /// Build both slow-path entries and packed fast primary entries in a single pass.
+    pub const fn build_with_fast(
+        &mut self,
+        lengths: &[u8],
+        kind: TableKind,
+        fast_out: &mut [u32],
+    ) -> Result<()> {
+        build_table_core(
+            &mut self.entries,
+            fast_out,
+            PRIMARY_BITS,
+            CAP,
+            lengths,
+            kind,
+        )
     }
 
     /// Build the lookup table in place from symbol bit-lengths.
@@ -809,14 +996,35 @@ pub const fn build_fast_litlen(lengths: &[u8], base_table: &[u32], out: &mut [u3
     let mut codes = [0u16; NUM_LITLEN_SYMS];
     build_canonical_codes_const(lengths, &mut codes);
     let max_pair_len = 11 - min_lit_len;
-    let mut short_syms = [(0u8, 0u8, 0u16); 256];
-    let mut short_count = 0usize;
+    let mut len_counts = [0u16; 12];
     sym_idx = 0;
     while sym_idx < lit_end {
         let l = lengths[sym_idx] as usize;
         if l != 0 && l <= max_pair_len {
-            short_syms[short_count] = (sym_idx as u8, l as u8, codes[sym_idx]);
-            short_count += 1;
+            len_counts[l] += 1;
+        }
+        sym_idx += 1;
+    }
+
+    let mut offsets = [0usize; 12];
+    let mut end_by_len = [0usize; 12];
+    let mut short_count = 0usize;
+    let mut len = 1usize;
+    while len <= 10 {
+        offsets[len] = short_count;
+        short_count += len_counts[len] as usize;
+        end_by_len[len] = short_count;
+        len += 1;
+    }
+
+    let mut short_syms = [(0u8, 0u8, 0u16); 256];
+    sym_idx = 0;
+    while sym_idx < lit_end {
+        let l = lengths[sym_idx] as usize;
+        if l != 0 && l <= max_pair_len {
+            let dst = offsets[l];
+            offsets[l] = dst + 1;
+            short_syms[dst] = (sym_idx as u8, l as u8, codes[sym_idx]);
         }
         sym_idx += 1;
     }
@@ -825,42 +1033,37 @@ pub const fn build_fast_litlen(lengths: &[u8], base_table: &[u32], out: &mut [u3
     while idx0 < short_count {
         let (s0, l0, r0) = short_syms[idx0];
         let l0_u = l0 as usize;
+        let end1 = end_by_len[11 - l0_u];
         let mut idx1 = 0usize;
-        while idx1 < short_count {
+        while idx1 < end1 {
             let (s1, l1, r1) = short_syms[idx1];
             let l01 = l0_u + (l1 as usize);
-            if l01 <= 11 {
-                let r01 = (r0 as usize) | ((r1 as usize) << l0_u);
-                let step2 = 1usize << l01;
-                let entry2 =
-                    FAST_TAG_LIT2 | ((s0 as u32) << 8) | ((s1 as u32) << 16) | (l01 as u32);
-                let mut slot = r01;
-                while slot < 2048 {
-                    out[slot] = entry2;
-                    slot += step2;
+            let r01 = (r0 as usize) | ((r1 as usize) << l0_u);
+            let step2 = 1usize << l01;
+            let entry2 = FAST_TAG_LIT2 | ((s0 as u32) << 8) | ((s1 as u32) << 16) | (l01 as u32);
+            let mut slot = r01;
+            while slot < 2048 {
+                out[slot] = entry2;
+                slot += step2;
+            }
+            let end2 = end_by_len[11 - l01];
+            let mut idx2 = 0usize;
+            while idx2 < end2 {
+                let (s2, l2, r2) = short_syms[idx2];
+                let l012 = l01 + (l2 as usize);
+                let r012 = r01 | ((r2 as usize) << l01);
+                let step3 = 1usize << l012;
+                let entry3 = FAST_TAG_LIT3
+                    | ((s0 as u32) << 8)
+                    | ((s1 as u32) << 16)
+                    | ((s2 as u32) << 24)
+                    | (l012 as u32);
+                let mut slot3 = r012;
+                while slot3 < 2048 {
+                    out[slot3] = entry3;
+                    slot3 += step3;
                 }
-                if l01 + min_lit_len <= 11 {
-                    let mut idx2 = 0usize;
-                    while idx2 < short_count {
-                        let (s2, l2, r2) = short_syms[idx2];
-                        let l012 = l01 + (l2 as usize);
-                        if l012 <= 11 {
-                            let r012 = r01 | ((r2 as usize) << l01);
-                            let step3 = 1usize << l012;
-                            let entry3 = FAST_TAG_LIT3
-                                | ((s0 as u32) << 8)
-                                | ((s1 as u32) << 16)
-                                | ((s2 as u32) << 24)
-                                | (l012 as u32);
-                            let mut slot3 = r012;
-                            while slot3 < 2048 {
-                                out[slot3] = entry3;
-                                slot3 += step3;
-                            }
-                        }
-                        idx2 += 1;
-                    }
-                }
+                idx2 += 1;
             }
             idx1 += 1;
         }

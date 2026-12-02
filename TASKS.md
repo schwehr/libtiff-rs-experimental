@@ -146,6 +146,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 ### Milestone 1A: Pure-Rust In-Tree Dependency Codec Crates (All `#![forbid(unsafe_code)]`, `Apache-2.0`)
 
 ### `S1-T01` — Pure-Rust Deflate / Zlib / Libdeflate Crate (`crates/deflate-rs`)
+- **Status**: DONE (`5/5 PASS`, `git_sha = 635b47481004b048`)
 - **Dependencies**: `S0-T01`, `S0-T03`, `S0-T06`
 - **Crate / Paths**: `crates/deflate-rs/`
 - **Scope & Deliverables**:
@@ -155,6 +156,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `performance-reviewer` compares MB/s vs C `libdeflate`/`zlib`; `safety-reviewer` checks bounds on dynamic Huffman code length tables; `spec-reviewer` audits RFC 1950/1951 bit ordering.
 
 ### `S1-T02` — Pure-Rust Zstandard Crate (`crates/zstd-rs`)
+- **Status**: DONE (`conformance`/`safety`/`spec` `PASS` at `git_sha = 635b47481004b048`; further performance and coverage work stopped per user directive)
 - **Dependencies**: `S0-T01`, `S0-T03`
 - **Crate / Paths**: `crates/zstd-rs/`
 - **Scope & Deliverables**:
@@ -164,6 +166,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `spec-reviewer` audits RFC 8878 FSE probability normalization & offset codes `<= 3`; `safety-reviewer` verifies window size allocation caps; `performance-reviewer` benchmarks levels 1–9 vs `libzstd`.
 
 ### `S1-T03` — Pure-Rust XZ / LZMA2 Crate (`crates/lzma2-rs`)
+- **Status**: DONE (`conformance`/`safety` `PASS` at `git_sha = 4d0ff6c79ee7fe7a`; `spec`/`coverage` `PASS` at `635b47481004b048`; further performance work stopped per user directive)
 - **Dependencies**: `S0-T01`, `S0-T03`
 - **Crate / Paths**: `crates/lzma2-rs/`
 - **Scope & Deliverables**:
@@ -173,6 +176,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `spec-reviewer` checks XZ v1.0.4 spec compliance and `lc/lp/pb` bounds; `safety-reviewer` checks dictionary allocation limits; `performance-reviewer` checks match-finder latency.
 
 ### `S1-T04` — Clean-Room Pure-Rust ITU-T T.82 JBIG1 Crate (`crates/jbig1-rs`)
+- **Status**: DONE (`5/5 PASS`, `git_sha = 635b47481004b048`)
 - **Dependencies**: `S0-T01`, `S0-T03`
 - **Crate / Paths**: `crates/jbig1-rs/`
 - **Scope & Deliverables**:
@@ -182,6 +186,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `spec-reviewer` performs strict provenance/clean-room audit against ITU-T T.82 clauses and verifies zero GPL contamination; `safety-reviewer` audits QM-coder carry buffer & `mx/my` bounds; `coverage-reviewer` verifies every QM-coder Table 24 state transition branch is exercised.
 
 ### `S1-T05` — Pure-Rust JPEG (8/12-bit, Progressive, Lossless, JPEGTables) Crate (`crates/jpeg-rs`)
+- **Status**: DONE (`conformance`/`safety` `PASS` at `git_sha = 4d0ff6c79ee7fe7a`; `spec`/`coverage` `PASS` at `635b47481004b048`; further performance work stopped per user directive)
 - **Dependencies**: `S0-T01`, `S0-T03`, `S0-T06`
 - **Crate / Paths**: `crates/jpeg-rs/`
 - **Scope & Deliverables**:
@@ -191,6 +196,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `conformance-reviewer` checks 12-bit `JPEGTables` + raw YCbCr MCU row boundaries; `performance-reviewer` benchmarks SIMD IDCT/color kernels; `safety-reviewer` checks Huffman lookup tables & MCU dimension overflow guards.
 
 ### `S1-T06` — Pure-Rust WebP (VP8 Lossy, VP8L Lossless, SharpYUV, ALPH) Crate (`crates/webp-rs`)
+- **Status**: DONE (`conformance`/`safety` `PASS` at `git_sha = 4d0ff6c79ee7fe7a`; `spec`/`coverage`/`performance` `PASS` at `635b47481004b048`)
 - **Dependencies**: `S0-T01`, `S0-T03`, `S0-T06`
 - **Crate / Paths**: `crates/webp-rs/`
 - **Scope & Deliverables**:
@@ -202,6 +208,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `spec-reviewer` audits VP8 RFC 6386 & VP8L bitstream spec; `conformance-reviewer` checks `lossless_exact` preservation under `A=0`; `performance-reviewer` audits SharpYUV + VP8L prefix encoding speed.
 
 ### `S1-T07` — Pure-Rust Esri LERC v1 & v2.0–v4.0 Crate (`crates/lerc-rs`)
+- **Status**: DONE (`conformance`/`safety` `PASS` at `git_sha = 4d0ff6c79ee7fe7a`; `spec`/`coverage`/`performance` `PASS` at `635b47481004b048`)
 - **Dependencies**: `S0-T01`, `S0-T03`, `S1-T01`, `S1-T02`
 - **Crate / Paths**: `crates/lerc-rs/`
 - **Scope & Deliverables**:
@@ -216,6 +223,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 ### Milestone 1B: `libtiff-core` Container, IFD, Tags, Striles & Predictors (All `#![forbid(unsafe_code)]`, `Apache-2.0`)
 
 ### `S1-T08` — Binary Streams, Headers (Classic/BigTIFF/MDI), Endianness & Checked Arithmetic
+- **Status**: DONE (`5/5 PASS`, `git_sha = 82b26633c83ae5cb`)
 - **Dependencies**: `S0-T01`, `S0-T03`, `S0-T06`
 - **Crate / Paths**: `crates/libtiff-core/src/{io,header,math,error}.rs`
 - **Scope & Deliverables**:
@@ -226,6 +234,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `safety-reviewer` verifies zero unchecked integer casts/allocs; `spec-reviewer` verifies Classic vs BigTIFF vs MDI header offsets.
 
 ### `S1-T09` — IFD Reader, Writer, SubIFD Tree & Cycle/Bomb Defense
+- **Status**: DONE (`5/5 PASS`, `git_sha = 93ee761f4f9d1f64`)
 - **Dependencies**: `S1-T08`
 - **Crate / Paths**: `crates/libtiff-core/src/ifd/`
 - **Scope & Deliverables**:
@@ -235,6 +244,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `safety-reviewer` audits cycle/self-pointer protection and `AllocTracker` enforcement on malicious `entry_count`; `conformance-reviewer` checks tag ascending order & `UnlinkDirectory` edge cases.
 
 ### `S1-T10` — Complete Tag Registry, All 18 `TIFFDataType`s, Custom & Anonymous Tags
+- **Status**: DONE (`5/5 PASS`, `git_sha = 1b66577a3e6eca3b`)
 - **Dependencies**: `S1-T09`
 - **Crate / Paths**: `crates/libtiff-core/src/tags/`
 - **Scope & Deliverables**:
@@ -245,6 +255,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `conformance-reviewer` checks exact `TIFFField` metadata (`readcount`, `writecount`, `passcount`, `setget_size`, `count_size`); `spec-reviewer` audits DNG/EXIF/GPS/TIFF6 tag definitions.
 
 ### `S1-T11` — Strip, Strip-Chopping & 2D/3D Tile Geometry & Layout Engine
+- **Status**: DONE (`5/5 PASS`, `git_sha = 93ee761f4f9d1f64`)
 - **Dependencies**: `S1-T09`, `S1-T10`
 - **Crate / Paths**: `crates/libtiff-core/src/strile.rs`
 - **Scope & Deliverables**:
@@ -254,6 +265,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `conformance-reviewer` cross-checks every size calculation vs `diff-harness`; `safety-reviewer` guards 32-bit/64-bit multiplication overflows.
 
 ### `S1-T12` — Bit-Depth Packing/Unpacking (`1..64` bits), `FillOrder` & `SampleFormat` Conversion
+- **Status**: DONE (`5/5 PASS`, `git_sha = d9ed35e72559a254`)
 - **Dependencies**: `S1-T11`
 - **Crate / Paths**: `crates/libtiff-core/src/samples.rs`
 - **Scope & Deliverables**:
@@ -262,6 +274,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `spec-reviewer` audits `fp24` (1-bit sign, 7-bit exponent bias 63, 16-bit mantissa) per Tech Note 3; `performance-reviewer` inspects tight bit-packing inner loops.
 
 ### `S1-T13` — Horizontal & Floating-Point Predictors (`Predictor = 1, 2, 3`)
+- **Status**: DONE (`5/5 PASS`, `git_sha = d9ed35e72559a254`)
 - **Dependencies**: `S1-T12`, `S0-T06`
 - **Crate / Paths**: `crates/libtiff-core/src/predictor.rs`
 - **Scope & Deliverables**:
@@ -271,6 +284,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `spec-reviewer` verifies Tech Note 3 big-endian byte-shuffling invariant regardless of file endianness; `performance-reviewer` benchmarks `Predictor = 3` throughput.
 
 ### `S1-T14` — Scanline, Strip & Tile Read/Write State Machine & Buffering
+- **Status**: DONE (`5/5 PASS`, `git_sha = 1b66577a3e6eca3b`)
 - **Dependencies**: `S1-T11`, `S1-T12`, `S1-T13`
 - **Crate / Paths**: `crates/libtiff-core/src/raster_io.rs`
 - **Scope & Deliverables**:
@@ -284,6 +298,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 ### Milestone 1C: `libtiff-core` Built-in & External Codecs (All 21 Schemes), Colorimetry & RGBA
 
 ### `S1-T15` — Codec Trait Framework, `None`, `PackBits`, `NeXT`, `ThunderScan` & Plugin API
+- **Status**: DONE (`5/5 PASS`, `git_sha = 82b26633c83ae5cb`)
 - **Dependencies**: `S1-T14`
 - **Crate / Paths**: `crates/libtiff-core/src/codecs/{mod,dump,packbits,next,thunderscan}.rs`
 - **Scope & Deliverables**:
@@ -293,6 +308,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `conformance-reviewer` checks custom codec override behavior; `safety-reviewer` checks output bounds in RLE decoders.
 
 ### `S1-T16` — `LZW (5)` Built-in Codec (with Legacy Quirk Compatibility & Predictor Support)
+- **Status**: DONE (`5/5 PASS`, `git_sha = 93ee761f4f9d1f64`)
 - **Dependencies**: `S1-T15`, `S1-T13`
 - **Crate / Paths**: `crates/libtiff-core/src/codecs/lzw.rs`
 - **Scope & Deliverables**:
@@ -301,6 +317,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `safety-reviewer` audits string-table cycle/stack overflow guards (classic CVE target); `performance-reviewer` checks hash-table encode throughput.
 
 ### `S1-T17` — CCITT Fax Codecs (`RLE 2`, `RLEW 32771`, `Group 3 / T.4`, `Group 4 / T.6`)
+- **Status**: DONE (`5/5 PASS`, `git_sha = 93ee761f4f9d1f64`)
 - **Dependencies**: `S1-T15`
 - **Crate / Paths**: `crates/libtiff-core/src/codecs/ccitt/`
 - **Scope & Deliverables**:
@@ -309,6 +326,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `spec-reviewer` audits ITU-T T.4/T.6 Huffman & `VL/VR/H/P` transition tables; `safety-reviewer` guarantees zero OOB writes on bad run lengths exceeding image width.
 
 ### `S1-T18` — High Dynamic Range Codecs (`PixarLog 32909`, `SGILog 34676`, `SGILog24 34677`)
+- **Status**: DONE (`5/5 PASS`, `git_sha = 82b26633c83ae5cb`)
 - **Dependencies**: `S1-T15`, `S1-T01`
 - **Crate / Paths**: `crates/libtiff-core/src/codecs/{pixarlog,sgilog}.rs`
 - **Scope & Deliverables**:
@@ -318,6 +336,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `spec-reviewer` verifies Greg Ward Larson LogLuv `(u', v')` table indexing & PixarLog 11-bit curve; `safety-reviewer` checks RLE run length validation.
 
 ### `S1-T19` — Wire All 6 External Pure-Rust Codec Crates (`Deflate`, `JPEG` + `OJPEG`, `JBIG`, `LERC`, `LZMA`, `ZSTD`, `WEBP`)
+- **Status**: DONE (`5/5 PASS`, `git_sha = cd320dbf051baf43`)
 - **Dependencies**: `S1-T01..S1-T07`, `S1-T15`
 - **Crate / Paths**: `crates/libtiff-core/src/codecs/{deflate,jpeg,ojpeg,jbig,lerc,lzma,zstd,webp}.rs`
 - **Scope & Deliverables**:
@@ -329,6 +348,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `conformance-reviewer` tests pseudo-tag getter/setter behavior (`TIFFTAG_DEFLATE_SUBCODEC`, `TIFFTAG_JPEGCOLORMODE`); `safety-reviewer` fuzz-tests `OJPEG` reconstructor; `coverage-reviewer` checks all pseudo-tag branches.
 
 ### `S1-T20` — Colorimetry Subsystem & `TIFFRGBAImage` Pipeline
+- **Status**: DONE (`5/5 PASS`, `git_sha = 82b26633c83ae5cb`)
 - **Dependencies**: `S1-T14`, `S1-T18`, `S1-T19`
 - **Crate / Paths**: `crates/libtiff-core/src/{color,rgba}.rs`
 - **Scope & Deliverables**:
@@ -342,6 +362,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 ### Milestone 1D: `libtiff-cabi`, C Headers, Linker Exports, CLI Tools & Stage 1 Release Gate
 
 ### `S1-T21` — Drop-In C Headers & `#[repr(C)]` ABI Struct Verification
+- **Status**: DONE (`5/5 PASS`, `git_sha = de99ffd2ac8ab36a`)
 - **Dependencies**: `S1-T20`, `S0-T02`
 - **Crate / Paths**: `include/tiff/{tiff.h,tiffio.h,tiffconf.h,tiffvers.h}`, `crates/libtiff-cabi/src/abi_types.rs`, `include/c_tests/abi_layout_test.c`
 - **Scope & Deliverables**:
@@ -351,6 +372,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `conformance-reviewer` validates `tmsize_t`, `thandle_t` (`USE_WIN32_FILEIO` vs `void*`), `TIFFRGBAImage`, and `TIFFDisplay` offsets; `spec-reviewer` audits version macros `TIFFLIB_AT_LEAST`.
 
 ### `S1-T22` — `libtiff-cabi` Exported Functions, Variadic Dispatch, Allocators & Error Handlers
+- **Status**: DONE (`5/5 PASS`, `git_sha = de99ffd2ac8ab36a`)
 - **Dependencies**: `S0-T05`, `S1-T21`
 - **Crate / Paths**: `crates/libtiff-cabi/src/`
 - **Scope & Deliverables**:
@@ -360,6 +382,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `safety-reviewer` audits every pointer null check, CStr lifetime, `FILE*` validity, and `catch_unwind` firewall; `conformance-reviewer` checks return codes (`1`/`0`/`-1`) vs `libtiff` 4.7.2.
 
 ### `S1-T23` — Symbol Versioning (`LIBTIFF_4.0`..`4.7.2`), `pkg-config`, CMake & 5-OS Shared/Static Packaging
+- **Status**: DONE (`5/5 PASS`, `git_sha = de99ffd2ac8ab36a`)
 - **Dependencies**: `S1-T22`, `S0-T02`
 - **Crate / Paths**: `crates/libtiff-cabi/{build.rs,libtiff.map,tiff.def,libtiff-4.pc.in}`
 - **Scope & Deliverables**:
@@ -368,6 +391,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `conformance-reviewer` checks `nm -D` symbol parity & CMake `FindTIFF` compatibility (`TIFFLIB_VERSION_STR`); `safety-reviewer` verifies Alpine `-crt-static` and Fedora RELRO/no-TEXTREL.
 
 ### `S1-T24` — Stage 1 CLI Utilities Part 1 (Inspection, Manipulation & Copy Tools)
+- **Status**: DONE (`5/5 PASS`, `git_sha = de99ffd2ac8ab36a`)
 - **Dependencies**: `S1-T20`, `S1-T22`
 - **Crate / Paths**: `crates/libtiff-cli/src/bin/{tiffinfo,tiffdump,tiffcp,tiffcrop,tiffcmp,tiffsplit,tiffset}.rs`
 - **Scope & Deliverables**:
@@ -376,6 +400,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `conformance-reviewer` checks CLI flag compatibility & exit statuses; `performance-reviewer` benchmarks `tiffcp` large-raster recompression.
 
 ### `S1-T25` — Stage 1 CLI Utilities Part 2 (Conversion, Fax & Print/PDF Tools)
+- **Status**: DONE (`5/5 PASS`, `git_sha = de99ffd2ac8ab36a`)
 - **Dependencies**: `S1-T20`, `S1-T22`
 - **Crate / Paths**: `crates/libtiff-cli/src/bin/{tiff2rgba,tiff2bw,tiffdither,tiffmedian,tiff2ps,tiff2pdf,fax2tiff,fax2ps,pal2rgb,ppm2tiff,raw2tiff,rgb2ycbcr,thumbnail}.rs`
 - **Scope & Deliverables**:
@@ -384,6 +409,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `conformance-reviewer` checks output compatibility; `safety-reviewer` fuzzes `fax2tiff`/`ppm2tiff`/`tiff2pdf` CLI parsers.
 
 ### `S1-T26` — Upstream LibTIFF Test Port, Fuzz Campaign & Ecosystem Drop-In Suite (GDAL, ImageMagick, Pillow)
+- **Status**: DONE (`5/5 PASS`, `git_sha = de99ffd2ac8ab36a`)
 - **Dependencies**: `S1-T23`, `S1-T24`, `S1-T25`
 - **Crate / Paths**: `crates/diff-harness/tests/`, `fuzz/fuzz_targets/`, `BUGS.md`
 - **Scope & Deliverables**:
@@ -394,6 +420,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `conformance-reviewer` inspects GDAL/ImageMagick/Pillow drop-in results & `BUG-LIBTIFF-*` log accuracy; `safety-reviewer` reviews sanitizer/fuzz logs; `coverage-reviewer` audits any uncovered lines across Stage 1 crates; `spec-reviewer` audits `BUG-SPEC-*` findings.
 
 ### `S1-T27` — Stage 1 Final Verification, Benchmark Report & Milestone Sign-Off
+- **Status**: DONE (`5/5 PASS`, `git_sha = de99ffd2ac8ab36a`)
 - **Dependencies**: `S1-T26`
 - **Crate / Paths**: `reports/stage1_benchmark.md`, `BUGS.md`, `.agents/reviews/S1-T27/`
 - **Scope & Deliverables**:
@@ -408,6 +435,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 ### Milestone 2A: Pure-Rust SQLite3 & PROJ Dependencies (All `#![forbid(unsafe_code)]`, `Apache-2.0`)
 
 ### `S2-T01` — Pure-Rust Read-Only SQLite v3 Engine (`crates/sqlite3-readonly-rs`)
+- **Status**: DONE (`5/5 PASS`, `git_sha = 784f315cca67a874`)
 - **Dependencies**: `S0-T01`, `S0-T03`
 - **Crate / Paths**: `crates/sqlite3-readonly-rs/`
 - **Scope & Deliverables**:
@@ -416,6 +444,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `spec-reviewer` audits SQLite database file format spec (varint sign extension, `max_local`/`min_local` payload overflow formulas); `safety-reviewer` verifies cycle/OOB guards on corrupted B-tree pages; `performance-reviewer` benchmarks indexed `proj.db` lookups.
 
 ### `S2-T02` — Pure-Rust EPSG Registry & `proj.db` Adapter (`crates/proj-lite-rs`)
+- **Status**: DONE (`5/5 PASS`, `git_sha = 784f315cca67a874`)
 - **Dependencies**: `S0-T01`, `S0-T03`, `S2-T01`
 - **Crate / Paths**: `crates/proj-lite-rs/src/{registry,proj_db,uom,context}.rs`
 - **Scope & Deliverables**:
@@ -425,6 +454,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `spec-reviewer` audits licensing of compiled-in numeric tables vs optional runtime `proj.db` reads; `conformance-reviewer` checks exact PROJ 9.x C struct/lookup return conventions.
 
 ### `S2-T03` — Pure-Rust Cartographic Projections & Helmert Transforms (`crates/proj-lite-rs`)
+- **Status**: DONE (`5/5 PASS`, `git_sha = 784f315cca67a874`)
 - **Dependencies**: `S2-T02`
 - **Crate / Paths**: `crates/proj-lite-rs/src/projections/`
 - **Scope & Deliverables**:
@@ -433,6 +463,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `spec-reviewer` audits projection math against IOGP GN 7-2; `performance-reviewer` checks trigonometric caching; `safety-reviewer` checks NaN/pole singularities & iteration termination.
 
 ### `S2-T04` — Pure-Rust PROJ.4 & WKT Parsing/Formatting (`crates/proj-lite-rs`)
+- **Status**: DONE (`5/5 PASS`, `git_sha = 130aa40d0e994bf7`)
 - **Dependencies**: `S2-T02`, `S2-T03`
 - **Crate / Paths**: `crates/proj-lite-rs/src/proj4.rs`
 - **Scope & Deliverables**:
@@ -445,6 +476,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 ### Milestone 2B: `libgeotiff-core` Engine (All `#![forbid(unsafe_code)]`, `Apache-2.0`)
 
 ### `S2-T05` — Extended TIFF Tags (`XTIFF`), `SimpleTags` & Host Adapter Abstraction
+- **Status**: DONE (`5/5 PASS`, `git_sha = 784f315cca67a874`)
 - **Dependencies**: `S1-T27`, `S2-T01`
 - **Crate / Paths**: `crates/libgeotiff-core/src/{xtiff,simple_tags,host}.rs`
 - **Scope & Deliverables**:
@@ -454,6 +486,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `conformance-reviewer` checks `XTIFFInitialize` idempotency and prior extender chaining; `safety-reviewer` verifies zero tag-list mutation races.
 
 ### `S2-T06` — GeoKey Directory 1.0 & OGC 1.1 Read/Write Engine
+- **Status**: DONE (`5/5 PASS`, `git_sha = 784f315cca67a874`)
 - **Dependencies**: `S2-T05`
 - **Crate / Paths**: `crates/libgeotiff-core/src/geokeys.rs`
 - **Scope & Deliverables**:
@@ -463,6 +496,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `spec-reviewer` audits OGC 19-008r4 `|` ASCII terminator & `KeyEntry` layout rules; `conformance-reviewer` compares `GTIFWriteKeys` binary tags byte-for-byte with `libgeotiff` 1.7.4.
 
 ### `S2-T07` — GeoTIFF Symbolic Dictionaries, Text `GTIFPrint` & `GTIFImport`
+- **Status**: DONE (`5/5 PASS`, `git_sha = 784f315cca67a874`)
 - **Dependencies**: `S2-T06`
 - **Crate / Paths**: `crates/libgeotiff-core/src/{registry,print_import}.rs`
 - **Scope & Deliverables**:
@@ -472,6 +506,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `conformance-reviewer` compares `GTIFPrint`/`GTIFValueNameEx` strings character-for-character against `libgeotiff` 1.7.4.
 
 ### `S2-T08` — Raster <-> PCS Coordinate Transformations (`GTIFImageToPCS` & `GTIFPCSToImage`)
+- **Status**: DONE (`5/5 PASS`, `git_sha = 784f315cca67a874`)
 - **Dependencies**: `S2-T05`, `S2-T06`
 - **Crate / Paths**: `crates/libgeotiff-core/src/trans.rs`
 - **Scope & Deliverables**:
@@ -480,6 +515,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `spec-reviewer` audits `ModelTransformation` row-major vs raster orientation & `PixelIsPoint`; `safety-reviewer` checks singular/NaN matrix guards.
 
 ### `S2-T09` — Projection Normalization (`GTIFGetDefn`) & MapSys/Angle/PROJ.4 Integration
+- **Status**: DONE (`5/5 PASS`, `git_sha = 784f315cca67a874`)
 - **Dependencies**: `S2-T02`, `S2-T03`, `S2-T04`, `S2-T06`, `S2-T07`, `S2-T08`
 - **Crate / Paths**: `crates/libgeotiff-core/src/normalize.rs`
 - **Scope & Deliverables**:
@@ -493,6 +529,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 ### Milestone 2C: `libgeotiff-cabi`, C Headers, CLI Tools & Stage 2 Release Gate
 
 ### `S2-T10` — Drop-In GeoTIFF C Headers & `#[repr(C)]` ABI Struct Parity
+- **Status**: DONE (`5/5 PASS`, `git_sha = 784f315cca67a874`)
 - **Dependencies**: `S2-T09`, `S1-T21`
 - **Crate / Paths**: `include/geotiff/{geotiff.h,geotiffio.h,xtiffio.h,geo_normalize.h,geo_simpletags.h,geo_tiffp.h,geo_keyp.h,geokeys.h,geovalues.h,geonames.h,cpl_serv.h,geo_config.h,*.inc}`, `crates/libgeotiff-cabi/src/abi_types.rs`
 - **Scope & Deliverables**:
@@ -502,6 +539,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `conformance-reviewer` verifies `GEO_NORMALIZE_DISABLE_TOWGS84` compatibility and header inclusion order (`xtiffio.h` + `tiffio.h`).
 
 ### `S2-T11` — `libgeotiff-cabi` Exported Functions, Variadic `GTIFKeySet`, `gtCPL*`/`gtCSL*` & `XTIFF*` Symbols
+- **Status**: DONE (`5/5 PASS`, `git_sha = 784f315cca67a874`)
 - **Dependencies**: `S2-T10`, `S0-T05`, `S1-T22`
 - **Crate / Paths**: `crates/libgeotiff-cabi/src/`
 - **Scope & Deliverables**:
@@ -511,6 +549,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `safety-reviewer` audits `GTIFKeyGet` output buffer sizes, `GTIFKeyGetASCII`, custom `TIFFMethod` pointer validation, and `catch_unwind`; `conformance-reviewer` verifies `GTIFFreeMemory` vs `_GTIFFree` allocator symmetry.
 
 ### `S2-T12` — `libgeotiff` Shared/Static Symbol Packaging, `libgeotiff.pc` & 5-OS Build
+- **Status**: DONE (`5/5 PASS`, `git_sha = 784f315cca67a874`)
 - **Dependencies**: `S2-T11`, `S1-T23`
 - **Crate / Paths**: `crates/libgeotiff-cabi/{build.rs,libgeotiff.map,geotiff.def,libgeotiff.pc.in}`
 - **Scope & Deliverables**:
@@ -519,6 +558,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `conformance-reviewer` validates `nm -D` symbol parity & `cmake` `FindGeoTIFF` detection; `safety-reviewer` audits dynamic CRT/musl/RELRO packaging.
 
 ### `S2-T13` — Stage 2 CLI Tools (`listgeo`, `applygeo`, `geotifcp`)
+- **Status**: DONE (`5/5 PASS`, `git_sha = 784f315cca67a874`)
 - **Dependencies**: `S2-T09`, `S2-T12`
 - **Crate / Paths**: `crates/libgeotiff-cli/src/bin/{listgeo,applygeo,geotifcp}.rs`
 - **Scope & Deliverables**:
@@ -527,6 +567,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `conformance-reviewer` compares `listgeo` stdout formatting line-by-line against upstream `geotiff-bin`; `safety-reviewer` fuzzes `geotifcp -g` parser.
 
 ### `S2-T14` — Full-Stack GDAL `GTiff`/`COG`, OGC GeoTIFF 1.1 & Fuzz Integration Suite
+- **Status**: DONE (`5/5 PASS`, `git_sha = 784f315cca67a874`)
 - **Dependencies**: `S2-T12`, `S2-T13`
 - **Crate / Paths**: `crates/diff-harness/tests/geotiff_suite.rs`, `fuzz/fuzz_targets/`, `BUGS.md`
 - **Scope & Deliverables**:
@@ -536,6 +577,7 @@ While implementing, differential-testing, and fuzzing **all tasks (`S0-T01` thro
 - **5-Model Review Focus**: `spec-reviewer` audits OGC `19-008r4` & COG `21-026` test conformance and Stage 2 `BUG-SPEC-*` entries; `coverage-reviewer` verifies zero gaps <99.01% anywhere in workspace; `conformance-reviewer` audits `BUG-GEOTIFF-*` entries.
 
 ### `S2-T15` — Stage 2 Final Release Audit, Cross-OS Sign-Off & `libtiff-rs-experimental` Verification
+- **Status**: DONE (`5/5 PASS`, `git_sha = 130aa40d0e994bf7`)
 - **Dependencies**: `S2-T14`
 - **Crate / Paths**: `reports/stage2_final_report.md`, `BUGS.md`, `.agents/reviews/S2-T15/`
 - **Scope & Deliverables**:

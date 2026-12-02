@@ -20,6 +20,8 @@ use std::ffi::c_void;
 use std::time::Instant;
 
 use diff_harness::DynLibrary;
+use lerc_rs::header::{fletcher32, get_data_ranges_with_limit};
+use lerc_rs::lerc1::encode_lerc1;
 use lerc_rs::{
     AddCompression, CodecVersion, DataType, LercError, LercParameters, LercSample,
     compress_tiff_lerc, decode, decode_4d, decode_to_f64, decode_to_f64_4d, decompress_tiff_lerc,
@@ -1593,6 +1595,7 @@ fn verify_bug_codec_004_liblerc_numbits_zero_sigsegv() {
         let orig_len = crafted.len() as u32;
         crafted.extend_from_slice(&[0u8; 64]);
         let mut out = [0.0f32; 64];
+        // SAFETY: Invokes libLerc.so.4 lerc_decode inside an isolated forked child process with a valid input buffer (padded by 64 guard bytes) and 64-element f32 output buffer to reproduce upstream SIGSEGV.
         let _ = unsafe {
             (oracle.decode)(
                 crafted.as_ptr(),
@@ -1646,6 +1649,76 @@ fn verify_bug_codec_004_liblerc_numbits_zero_sigsegv() {
         Some(11),
         "expected libLerc.so.4 SIGSEGV (11) for BUG-CODEC-004 0x80 block, got {:?}",
         output.status
+    );
+}
+
+fn build_bug_codec_005_fpl_sigabrt_blob() -> Vec<u8> {
+    const HEX: &str = concat!(
+        "4c6572633220060000007fcd13ff080000000800000001000000400000000800000032010000",
+        "060000000000000000000000000000000000000000000000000059400000004008ac59400000",
+        "0000000000000000000000000000000000000000c8424260cd42000300000041000000030083",
+        "06890c8f1296199c1fa225a82bae31b437ba3dc144c74acd50d356d95cdf62e568ec6ff275f8",
+        "7bfe8104870a8d1093179a1da023a629ac2fb235b83bbe4201004100000002004081c1024283",
+        "c384c4054586c60747084889c90a4a8bcb8ccc0d4d8ece0f4f105091d1125293d394d4155696",
+        "d71758185999da1a5b9bdc9cdd1d5e9edf1f60020029000000038248824980488249804a8249",
+        "824a8049824a804b824a824b804a824b804c824b824c804b824c804d03000600000001854000",
+        "0000"
+    );
+    (0..HEX.len() / 2)
+        .map(|i| u8::from_str_radix(&HEX[2 * i..2 * i + 2], 16).expect("valid hex"))
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_bug_codec_005_liblerc_fpl_sigabrt() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let crafted = build_bug_codec_005_fpl_sigabrt_blob();
+    assert_eq!(crafted.len(), 306);
+    if std::env::var_os("LERC_BUG005_CHILD").is_some() {
+        let Some(oracle) = LibLercOracle::open() else {
+            return;
+        };
+        let mut out = [0.0f32; 64];
+        // SAFETY: Invokes libLerc.so.4 lerc_decode inside an isolated forked child process with a valid 306-byte input buffer and 64-element f32 output buffer to reproduce upstream SIGABRT.
+        let _ = unsafe {
+            (oracle.decode)(
+                crafted.as_ptr(),
+                crafted.len() as u32,
+                0,
+                std::ptr::null_mut(),
+                1,
+                8,
+                8,
+                1,
+                DataType::Float as u32,
+                out.as_mut_ptr().cast::<c_void>(),
+            )
+        };
+        return;
+    }
+
+    let Some(_) = LibLercOracle::open() else {
+        return;
+    };
+
+    // Safe Rust rejects the malformed v6 float BitPlane blob cleanly with Err(...).
+    let mut out = [0.0f32; 64];
+    assert!(decode(&crafted, 1, 8, 8, 1, 0, None, &mut out).is_err());
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let output = std::process::Command::new(&exe)
+        .args(["--exact", "verify_bug_codec_005_liblerc_fpl_sigabrt"])
+        .env("LERC_BUG005_CHILD", "1")
+        .output()
+        .expect("spawn child");
+    assert_eq!(
+        output.status.signal(),
+        Some(6),
+        "expected libLerc.so.4 SIGABRT (6) for BUG-CODEC-005 FPL assert, got {:?} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
@@ -2460,5 +2533,583 @@ fn differential_r2_randomized_bidirectional() {
                 check_bound
             ),
         }
+    }
+}
+
+fn build_lerc2v4_blob_raw(
+    n_rows: i32,
+    n_cols: i32,
+    n_depth: i32,
+    n_valid: i32,
+    data_type: u32,
+    z_min: f64,
+    z_max: f64,
+    mask_bytes: &[u8],
+    payload: &[u8],
+) -> Vec<u8> {
+    let total_len = 70 + mask_bytes.len() + payload.len();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(b"Lerc2 ");
+    out.extend_from_slice(&4i32.to_le_bytes()); // version = Lerc2V4
+    out.extend_from_slice(&0u32.to_le_bytes()); // checksum placeholder
+    out.extend_from_slice(&n_rows.to_le_bytes());
+    out.extend_from_slice(&n_cols.to_le_bytes());
+    out.extend_from_slice(&n_depth.to_le_bytes());
+    out.extend_from_slice(&n_valid.to_le_bytes());
+    out.extend_from_slice(&8i32.to_le_bytes()); // micro_block_size
+    out.extend_from_slice(&(total_len as i32).to_le_bytes());
+    out.extend_from_slice(&(data_type as i32).to_le_bytes());
+    out.extend_from_slice(&0.0f64.to_le_bytes());
+    out.extend_from_slice(&z_min.to_le_bytes());
+    out.extend_from_slice(&z_max.to_le_bytes());
+    out.extend_from_slice(&(mask_bytes.len() as i32).to_le_bytes());
+    out.extend_from_slice(mask_bytes);
+    out.extend_from_slice(payload);
+    let csum = fletcher32(&out[14..]);
+    out[10..14].copy_from_slice(&csum.to_le_bytes());
+    out
+}
+
+#[test]
+fn w3b2_get_data_ranges_bounds_rle_and_budget() {
+    // 1. 70-byte n_depth=32_000_000 bomb (SAFE-S1T26-W3R2-003):
+    //    (a) z_min != z_max with n_valid=1 fails Truncated BEFORE reserving 512 MiB;
+    let t0 = Instant::now();
+    let bomb_per_depth = build_lerc2v4_blob_raw(1, 1, 32_000_000, 1, 1, 1.0, 2.0, &[], &[]);
+    assert_eq!(bomb_per_depth.len(), 70);
+    assert!(matches!(
+        get_data_ranges(&bomb_per_depth, 32_000_000, 1),
+        Err(LercError::Truncated(_))
+    ));
+    assert!(t0.elapsed().as_millis() < 20);
+
+    //    (b) num_valid_pixel=0 with n_depth=32_000_000 fails AllocationLimit cleanly under bounded limit.
+    let bomb_empty = build_lerc2v4_blob_raw(1, 1, 32_000_000, 0, 1, 0.0, 0.0, &[], &[]);
+    assert_eq!(bomb_empty.len(), 70);
+    assert!(matches!(
+        get_data_ranges_with_limit(&bomb_empty, 32_000_000, 1, 1024 * 1024),
+        Err(LercError::AllocationLimit { .. })
+    ));
+
+    // 2. Parameter and overflow validation in get_data_ranges_with_limit.
+    let tiny = encode(&[5u8, 9u8], 1, 2, 1, 1, 0, None, 0.0, CodecVersion::Lerc2V4).unwrap();
+    assert!(matches!(
+        get_data_ranges_with_limit(&tiny, 0, 1, 1024),
+        Err(LercError::WrongParam(_))
+    ));
+    assert!(matches!(
+        get_data_ranges_with_limit(&tiny, 1, 0, 1024),
+        Err(LercError::WrongParam(_))
+    ));
+    assert!(matches!(
+        get_data_ranges_with_limit(&tiny, usize::MAX, 2, 1024),
+        Err(LercError::Overflow(_))
+    ));
+    assert!(matches!(
+        get_data_ranges_with_limit(&tiny, 2, 1, 1024),
+        Err(LercError::WrongParam(_))
+    ));
+
+    // HasNoData rejection (mixed valid + noData across n_depth > 1 triggers 4D NoData in Lerc2V6).
+    let nd_blob = encode_4d(
+        &[1.0f64, 99.0, 2.0, 3.0],
+        2,
+        2,
+        1,
+        1,
+        0,
+        None,
+        0.0,
+        CodecVersion::Lerc2V6,
+        &[true],
+        &[99.0],
+    )
+    .unwrap();
+    assert!(matches!(
+        get_data_ranges(&nd_blob, 2, 1),
+        Err(LercError::HasNoData)
+    ));
+
+    // 3. LERC1 legacy blob under tight budget (15B/31B fail, 32B = 16B ranges + 16B scratch succeeds).
+    let lerc1_blob = encode_lerc1(&[1.5f32, 3.5, 2.5, 4.5], 2, 2, None, 0.0).unwrap();
+    assert!(matches!(
+        get_data_ranges_with_limit(&lerc1_blob, 1, 1, 15),
+        Err(LercError::AllocationLimit { .. })
+    ));
+    assert!(matches!(
+        get_data_ranges_with_limit(&lerc1_blob, 1, 1, 31),
+        Err(LercError::AllocationLimit { .. })
+    ));
+    let l1_ranges = get_data_ranges_with_limit(&lerc1_blob, 1, 1, 32).unwrap();
+    assert_eq!(l1_ranges.mins, vec![1.5]);
+    assert_eq!(l1_ranges.maxs, vec![4.5]);
+
+    // 4. RLE mask validation without n_px expansion:
+    //    4096x4096 RLE-masked constant band -> packed_len = 2 MiB (no 16 MiB expanded buffer).
+    let n_side = 4096usize;
+    let n_px = n_side * n_side;
+    let mut big_mask = vec![1u8; n_px];
+    big_mask[0] = 0;
+    let big_vals = vec![7u8; n_px];
+    let big_rle_blob = encode(
+        &big_vals,
+        1,
+        n_side,
+        n_side,
+        1,
+        1,
+        Some(&big_mask),
+        0.0,
+        CodecVersion::Lerc2V4,
+    )
+    .unwrap();
+    assert!(matches!(
+        get_data_ranges_with_limit(&big_rle_blob, 1, 1, 64 * 1024),
+        Err(LercError::AllocationLimit { .. })
+    ));
+    let big_ok = get_data_ranges_with_limit(&big_rle_blob, 1, 1, 4 * 1024 * 1024).unwrap();
+    assert_eq!(big_ok.mins, vec![7.0]);
+    assert_eq!(big_ok.maxs, vec![7.0]);
+
+    // Corrupt RLE mask bytes rejected cleanly via rle_decode_bytes.
+    let bad_rle = build_lerc2v4_blob_raw(4, 4, 1, 8, 1, 0.0, 0.0, &[0x80, 0x00], &[]);
+    assert!(get_data_ranges(&bad_rle, 1, 1).is_err());
+
+    // 5. Shared-mask multi-band consistency + per-depth zMin/zMax + truncated band 2 + inverted range + oracle parity.
+    let d3_data = vec![
+        10i16, -20, 30, // band0 px0 (valid)
+        -5, 25, 10, // band0 px1 (valid)
+        999, 999, 999, // band0 px2 (masked out)
+        100, 200, 300, // band1 px0 (valid)
+        150, 180, 350, // band1 px1 (valid)
+        999, 999, 999, // band1 px2 (masked out)
+    ];
+    let m1 = [1u8, 1u8, 0u8];
+    let mb_blob = encode(
+        &d3_data,
+        3,
+        3,
+        1,
+        2,
+        1,
+        Some(&m1),
+        0.0,
+        CodecVersion::Lerc2V5,
+    )
+    .unwrap();
+    let dr_ok = get_data_ranges(&mb_blob, 3, 2).unwrap();
+    assert_eq!(dr_ok.mins, vec![-5.0, -20.0, 10.0, 100.0, 180.0, 300.0]);
+    assert_eq!(dr_ok.maxs, vec![10.0, 25.0, 30.0, 150.0, 200.0, 350.0]);
+    if let Some(oracle) = LibLercOracle::open() {
+        let (c_mins, c_maxs) = oracle.c_get_data_ranges(&mb_blob, 3, 2).unwrap();
+        assert_eq!(dr_ok.mins, c_mins);
+        assert_eq!(dr_ok.maxs, c_maxs);
+    }
+
+    // Shared mask mismatch between band 0 (n_valid=1) and band 1 (num_bytes_mask=0, n_valid=2 < n_px=4).
+    let b0 = build_lerc2v4_blob_raw(2, 2, 1, 1, 1, 5.0, 5.0, &[], &[]);
+    let b1 = build_lerc2v4_blob_raw(2, 2, 1, 2, 1, 5.0, 5.0, &[], &[]);
+    let mut bad_shared = b0.clone();
+    bad_shared.extend_from_slice(&b1);
+    assert!(matches!(
+        get_data_ranges(&bad_shared, 1, 2),
+        Err(LercError::InvalidHeader(_))
+    ));
+
+    // Truncated band 2 in 2-band blob hits Lerc2Header::parse error in validate_data_range_band.
+    let mut trunc_b2 = b0;
+    trunc_b2.extend_from_slice(&b1[..10]);
+    assert!(get_data_ranges(&trunc_b2, 1, 2).is_err());
+
+    // Empty-valid-pixel band emits [0.0, 0.0] ranges cleanly.
+    let zero_valid = build_lerc2v4_blob_raw(2, 2, 2, 0, 1, 0.0, 0.0, &[], &[]);
+    let zv = get_data_ranges(&zero_valid, 2, 1).unwrap();
+    assert_eq!(zv.mins, vec![0.0, 0.0]);
+    assert_eq!(zv.maxs, vec![0.0, 0.0]);
+
+    // Inverted per-depth zMin > zMax rejected in validate_data_range_band.
+    let mut inv_payload = Vec::new();
+    inv_payload.extend_from_slice(&10.0f64.to_le_bytes()); // d0 min
+    inv_payload.extend_from_slice(&1.0f64.to_le_bytes()); // d1 min
+    inv_payload.extend_from_slice(&2.0f64.to_le_bytes()); // d0 max (< min!)
+    inv_payload.extend_from_slice(&5.0f64.to_le_bytes()); // d1 max
+    let inv_blob = build_lerc2v4_blob_raw(1, 1, 2, 1, 7, 1.0, 10.0, &[], &inv_payload);
+    assert!(matches!(
+        get_data_ranges(&inv_blob, 2, 1),
+        Err(LercError::InvalidHeader(_))
+    ));
+}
+
+fn build_lerc2v5_blob_raw(
+    n_rows: i32,
+    n_cols: i32,
+    n_depth: i32,
+    data_type: u32,
+    max_z_error: f64,
+    z_min: f64,
+    z_max: f64,
+    depth_mins: &[u8],
+    depth_maxs: &[u8],
+    body: &[u8],
+) -> Vec<u8> {
+    let total_len = 70 + depth_mins.len() + depth_maxs.len() + body.len();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(b"Lerc2 ");
+    out.extend_from_slice(&5i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&n_rows.to_le_bytes());
+    out.extend_from_slice(&n_cols.to_le_bytes());
+    out.extend_from_slice(&n_depth.to_le_bytes());
+    out.extend_from_slice(&(n_rows * n_cols).to_le_bytes());
+    out.extend_from_slice(&8i32.to_le_bytes());
+    out.extend_from_slice(&(total_len as i32).to_le_bytes());
+    out.extend_from_slice(&(data_type as i32).to_le_bytes());
+    out.extend_from_slice(&max_z_error.to_le_bytes());
+    out.extend_from_slice(&z_min.to_le_bytes());
+    out.extend_from_slice(&z_max.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(depth_mins);
+    out.extend_from_slice(depth_maxs);
+    out.extend_from_slice(body);
+    let csum = fletcher32(&out[14..]);
+    out[10..14].copy_from_slice(&csum.to_le_bytes());
+    out
+}
+
+#[test]
+fn differential_r4_mode3_depth_diff_clamp_and_8bit_submode() {
+    let Some(oracle) = LibLercOracle::open() else {
+        return;
+    };
+
+    // 1. S1-T07-CONF-R4-001: mode == 3 && is_depth_diff clamps `prev + offset` to `depth_maxs[d]`
+    //    in both `decode_tiles_typed` (2x1) and `decode_interior_nd` (8x8), matching libLerc.so.4.
+    for &(n_cols, n_rows) in &[(2usize, 1usize), (8usize, 8usize)] {
+        let n_px = n_cols * n_rows;
+
+        // 1a. u8 offset=+50 with depth_maxs[1]=120
+        let mut d0_u8 = Vec::with_capacity(n_px);
+        for i in 0..n_px {
+            d0_u8.push(if i % 2 == 0 { 10u8 } else { 100u8 });
+        }
+        let mut body_u8 = vec![0x00, 0x00, 0x00]; // payload=0, 8-bit sub_mode=0, d0 block raw
+        body_u8.extend_from_slice(&d0_u8);
+        body_u8.push(0x07); // otype=0 (Int i32), is_depth_diff=1, mode=3
+        body_u8.extend_from_slice(&50i32.to_le_bytes());
+        let blob_u8 = build_lerc2v5_blob_raw(
+            n_rows as i32,
+            n_cols as i32,
+            2,
+            DataType::Byte as u32,
+            0.5,
+            10.0,
+            120.0,
+            &[10u8, 0u8],
+            &[100u8, 120u8],
+            &body_u8,
+        );
+        let (c_u8, _) = oracle
+            .c_decode::<u8>(&blob_u8, 2, n_cols, n_rows, 1, 0)
+            .unwrap();
+        let mut r_u8 = vec![0u8; n_px * 2];
+        decode(&blob_u8, 2, n_cols, n_rows, 1, 0, None, &mut r_u8).unwrap();
+        assert_eq!(r_u8, c_u8, "u8 mode3 depth-diff {n_cols}x{n_rows}");
+        assert_eq!(r_u8[1], 60);
+        assert_eq!(r_u8[3], 120);
+
+        // 1b. i32 offset=+50 (depth_maxs[1]=120) and overflow case 1_900_000_000 + 500_000_000 -> 2_000_000_000
+        //     across both int-fast (`max_z_error=0.5`) and float (`max_z_error=10_000_000.0`) paths.
+        for &mz in &[0.5f64, 10_000_000.0f64] {
+            let mut body_i32_a = vec![0x00, 0x00];
+            for i in 0..n_px {
+                let v = if i % 2 == 0 { 10i32 } else { 100i32 };
+                body_i32_a.extend_from_slice(&v.to_le_bytes());
+            }
+            body_i32_a.push(0x07);
+            body_i32_a.extend_from_slice(&50i32.to_le_bytes());
+            let mut dmins_a = Vec::new();
+            dmins_a.extend_from_slice(&10i32.to_le_bytes());
+            dmins_a.extend_from_slice(&0i32.to_le_bytes());
+            let mut dmaxs_a = Vec::new();
+            dmaxs_a.extend_from_slice(&100i32.to_le_bytes());
+            dmaxs_a.extend_from_slice(&120i32.to_le_bytes());
+            let blob_i32_a = build_lerc2v5_blob_raw(
+                n_rows as i32,
+                n_cols as i32,
+                2,
+                DataType::Int as u32,
+                mz,
+                10.0,
+                120.0,
+                &dmins_a,
+                &dmaxs_a,
+                &body_i32_a,
+            );
+            let (c_i32_a, _) = oracle
+                .c_decode::<i32>(&blob_i32_a, 2, n_cols, n_rows, 1, 0)
+                .unwrap();
+            let mut r_i32_a = vec![0i32; n_px * 2];
+            decode(&blob_i32_a, 2, n_cols, n_rows, 1, 0, None, &mut r_i32_a).unwrap();
+            assert_eq!(
+                r_i32_a, c_i32_a,
+                "i32 +50 mode3 depth-diff mz={mz} {n_cols}x{n_rows}"
+            );
+            assert_eq!(r_i32_a[3], 120);
+
+            let mut body_i32_ov = vec![0x00, 0x00];
+            for i in 0..n_px {
+                let v = if i % 2 == 0 { 10i32 } else { 1_900_000_000i32 };
+                body_i32_ov.extend_from_slice(&v.to_le_bytes());
+            }
+            body_i32_ov.push(0x07);
+            body_i32_ov.extend_from_slice(&500_000_000i32.to_le_bytes());
+            let mut dmaxs_ov = Vec::new();
+            dmaxs_ov.extend_from_slice(&1_900_000_000i32.to_le_bytes());
+            dmaxs_ov.extend_from_slice(&2_000_000_000i32.to_le_bytes());
+            let blob_i32_ov = build_lerc2v5_blob_raw(
+                n_rows as i32,
+                n_cols as i32,
+                2,
+                DataType::Int as u32,
+                mz,
+                10.0,
+                2_000_000_000.0,
+                &dmins_a,
+                &dmaxs_ov,
+                &body_i32_ov,
+            );
+            let (c_i32_ov, _) = oracle
+                .c_decode::<i32>(&blob_i32_ov, 2, n_cols, n_rows, 1, 0)
+                .unwrap();
+            let mut r_i32_ov = vec![0i32; n_px * 2];
+            decode(&blob_i32_ov, 2, n_cols, n_rows, 1, 0, None, &mut r_i32_ov).unwrap();
+            assert_eq!(
+                r_i32_ov, c_i32_ov,
+                "i32 overflow mode3 depth-diff mz={mz} {n_cols}x{n_rows}"
+            );
+            assert_eq!(r_i32_ov[1], 500_000_010);
+            assert_eq!(r_i32_ov[3], 2_000_000_000);
+        }
+
+        // 1c. f32 offset=+50.0 with depth_maxs[1]=120.0
+        let mut body_f32 = vec![0x00, 0x00];
+        for i in 0..n_px {
+            let v = if i % 2 == 0 { 10.0f32 } else { 100.0f32 };
+            body_f32.extend_from_slice(&v.to_le_bytes());
+        }
+        body_f32.push(0x07);
+        body_f32.extend_from_slice(&50.0f32.to_le_bytes());
+        let mut dmins_f = Vec::new();
+        dmins_f.extend_from_slice(&10.0f32.to_le_bytes());
+        dmins_f.extend_from_slice(&0.0f32.to_le_bytes());
+        let mut dmaxs_f = Vec::new();
+        dmaxs_f.extend_from_slice(&100.0f32.to_le_bytes());
+        dmaxs_f.extend_from_slice(&120.0f32.to_le_bytes());
+        let blob_f32 = build_lerc2v5_blob_raw(
+            n_rows as i32,
+            n_cols as i32,
+            2,
+            DataType::Float as u32,
+            0.0,
+            10.0,
+            120.0,
+            &dmins_f,
+            &dmaxs_f,
+            &body_f32,
+        );
+        let (c_f32, _) = oracle
+            .c_decode::<f32>(&blob_f32, 2, n_cols, n_rows, 1, 0)
+            .unwrap();
+        let mut r_f32 = vec![0.0f32; n_px * 2];
+        decode(&blob_f32, 2, n_cols, n_rows, 1, 0, None, &mut r_f32).unwrap();
+        assert_eq!(r_f32, c_f32, "f32 mode3 depth-diff {n_cols}x{n_rows}");
+        assert_eq!(r_f32[1], 60.0);
+        assert_eq!(r_f32[3], 120.0);
+
+        // 1d. Controls: `mode == 3 && !is_depth_diff` and `mode == 2 && is_depth_diff` stay unclamped.
+        let mut body_m3_nodiff = vec![0x00, 0x00, 0x00];
+        body_m3_nodiff.extend_from_slice(&d0_u8);
+        body_m3_nodiff.extend_from_slice(&[0x03, 150u8]);
+        let blob_m3_nodiff = build_lerc2v5_blob_raw(
+            n_rows as i32,
+            n_cols as i32,
+            2,
+            DataType::Byte as u32,
+            0.5,
+            10.0,
+            120.0,
+            &[10u8, 0u8],
+            &[100u8, 120u8],
+            &body_m3_nodiff,
+        );
+        let (c_m3_nodiff, _) = oracle
+            .c_decode::<u8>(&blob_m3_nodiff, 2, n_cols, n_rows, 1, 0)
+            .unwrap();
+        let mut r_m3_nodiff = vec![0u8; n_px * 2];
+        decode(
+            &blob_m3_nodiff,
+            2,
+            n_cols,
+            n_rows,
+            1,
+            0,
+            None,
+            &mut r_m3_nodiff,
+        )
+        .unwrap();
+        assert_eq!(r_m3_nodiff, c_m3_nodiff);
+        assert_eq!(r_m3_nodiff[1], 150);
+
+        let mut d0_hi = Vec::with_capacity(n_px);
+        for i in 0..n_px {
+            d0_hi.push(if i % 2 == 0 { 10u8 } else { 150u8 });
+        }
+        let mut body_m2_diff = vec![0x00, 0x00, 0x00];
+        body_m2_diff.extend_from_slice(&d0_hi);
+        body_m2_diff.push(0x06); // mode=2, is_depth_diff=1
+        let blob_m2_diff = build_lerc2v5_blob_raw(
+            n_rows as i32,
+            n_cols as i32,
+            2,
+            DataType::Byte as u32,
+            0.5,
+            10.0,
+            150.0,
+            &[10u8, 0u8],
+            &[150u8, 120u8],
+            &body_m2_diff,
+        );
+        let (c_m2_diff, _) = oracle
+            .c_decode::<u8>(&blob_m2_diff, 2, n_cols, n_rows, 1, 0)
+            .unwrap();
+        let mut r_m2_diff = vec![0u8; n_px * 2];
+        decode(&blob_m2_diff, 2, n_cols, n_rows, 1, 0, None, &mut r_m2_diff).unwrap();
+        assert_eq!(r_m2_diff, c_m2_diff);
+        assert_eq!(r_m2_diff[3], 150);
+    }
+
+    // 2. S1-T07-CONF-R4-002: 8-bit `sub_mode` byte only read when `hdr.max_z_error == 0.5`
+    //    across `maxZError` in `{0.0, 0.25, 0.3, 0.5}` for Byte (`u8`) and Char (`i8`).
+    for &mz in &[0.0f64, 0.25, 0.3, 0.5] {
+        // u8 crafted blobs with & without sub_mode=0
+        let u8_vals = [10u8, 20, 30, 40];
+        let body_no_sub = [0x00, 0x00, 10, 20, 30, 40];
+        let body_with_sub = [0x00, 0x00, 0x00, 10, 20, 30, 40];
+        let b_u8_no = build_lerc2v5_blob_raw(
+            2,
+            2,
+            1,
+            DataType::Byte as u32,
+            mz,
+            10.0,
+            40.0,
+            &[10],
+            &[40],
+            &body_no_sub,
+        );
+        let b_u8_with = build_lerc2v5_blob_raw(
+            2,
+            2,
+            1,
+            DataType::Byte as u32,
+            mz,
+            10.0,
+            40.0,
+            &[10],
+            &[40],
+            &body_with_sub,
+        );
+        let c_u8_no = oracle.c_decode::<u8>(&b_u8_no, 1, 2, 2, 1, 0);
+        let mut r_u8_no = [0u8; 4];
+        let r_res_no = decode(&b_u8_no, 1, 2, 2, 1, 0, None, &mut r_u8_no);
+        assert_eq!(r_res_no.is_ok(), c_u8_no.is_ok(), "u8 no_sub mz={mz}");
+        if let Ok((cv, _)) = c_u8_no {
+            assert_eq!(r_u8_no.as_slice(), cv.as_slice());
+            assert_eq!(r_u8_no, u8_vals);
+        }
+
+        let c_u8_with = oracle.c_decode::<u8>(&b_u8_with, 1, 2, 2, 1, 0);
+        let mut r_u8_with = [0u8; 4];
+        let r_res_with = decode(&b_u8_with, 1, 2, 2, 1, 0, None, &mut r_u8_with);
+        assert_eq!(r_res_with.is_ok(), c_u8_with.is_ok(), "u8 with_sub mz={mz}");
+        if let Ok((cv, _)) = c_u8_with {
+            assert_eq!(r_u8_with.as_slice(), cv.as_slice());
+        }
+
+        // i8 crafted blobs with & without sub_mode=0
+        let i8_vals = [-10i8, 5, 20, 40];
+        let mut body_i8_no = vec![0x00, 0x00];
+        let mut body_i8_with = vec![0x00, 0x00, 0x00];
+        for &v in &i8_vals {
+            body_i8_no.push(v as u8);
+            body_i8_with.push(v as u8);
+        }
+        let b_i8_no = build_lerc2v5_blob_raw(
+            2,
+            2,
+            1,
+            DataType::Char as u32,
+            mz,
+            -10.0,
+            40.0,
+            &[(-10i8) as u8],
+            &[40u8],
+            &body_i8_no,
+        );
+        let b_i8_with = build_lerc2v5_blob_raw(
+            2,
+            2,
+            1,
+            DataType::Char as u32,
+            mz,
+            -10.0,
+            40.0,
+            &[(-10i8) as u8],
+            &[40u8],
+            &body_i8_with,
+        );
+        let c_i8_no = oracle.c_decode::<i8>(&b_i8_no, 1, 2, 2, 1, 0);
+        let mut r_i8_no = [0i8; 4];
+        let r_i8_res_no = decode(&b_i8_no, 1, 2, 2, 1, 0, None, &mut r_i8_no);
+        assert_eq!(r_i8_res_no.is_ok(), c_i8_no.is_ok(), "i8 no_sub mz={mz}");
+        if let Ok((cv, _)) = c_i8_no {
+            assert_eq!(r_i8_no.as_slice(), cv.as_slice());
+            assert_eq!(r_i8_no, i8_vals);
+        }
+
+        let c_i8_with = oracle.c_decode::<i8>(&b_i8_with, 1, 2, 2, 1, 0);
+        let mut r_i8_with = [0i8; 4];
+        let r_i8_res_with = decode(&b_i8_with, 1, 2, 2, 1, 0, None, &mut r_i8_with);
+        assert_eq!(
+            r_i8_res_with.is_ok(),
+            c_i8_with.is_ok(),
+            "i8 with_sub mz={mz}"
+        );
+        if let Ok((cv, _)) = c_i8_with {
+            assert_eq!(r_i8_with.as_slice(), cv.as_slice());
+        }
+
+        // Bidirectional encoder round-trip parity across 0.0, 0.25, 0.3, 0.5 (Huffman & tiles)
+        let u8_grid: Vec<u8> = (0..32 * 32).map(|i| ((i * 17) % 13) as u8).collect();
+        let r_enc_u8 = encode(&u8_grid, 1, 32, 32, 1, 0, None, mz, CodecVersion::Lerc2V5).unwrap();
+        let c_enc_u8 = oracle
+            .c_encode_for_version(&u8_grid, 5, 1, 32, 32, 1, 0, None, mz)
+            .unwrap();
+        let (c_from_r, _) = oracle.c_decode::<u8>(&r_enc_u8, 1, 32, 32, 1, 0).unwrap();
+        assert_eq!(c_from_r, u8_grid);
+        let mut r_from_c = vec![0u8; 32 * 32];
+        decode(&c_enc_u8, 1, 32, 32, 1, 0, None, &mut r_from_c).unwrap();
+        assert_eq!(r_from_c, u8_grid);
+
+        let i8_grid: Vec<i8> = (0..32 * 32).map(|i| (((i * 19) % 15) as i8) - 7).collect();
+        let r_enc_i8 = encode(&i8_grid, 1, 32, 32, 1, 0, None, mz, CodecVersion::Lerc2V5).unwrap();
+        let c_enc_i8 = oracle
+            .c_encode_for_version(&i8_grid, 5, 1, 32, 32, 1, 0, None, mz)
+            .unwrap();
+        let (c_from_r_i8, _) = oracle.c_decode::<i8>(&r_enc_i8, 1, 32, 32, 1, 0).unwrap();
+        assert_eq!(c_from_r_i8, i8_grid);
+        let mut r_from_c_i8 = vec![0i8; 32 * 32];
+        decode(&c_enc_i8, 1, 32, 32, 1, 0, None, &mut r_from_c_i8).unwrap();
+        assert_eq!(r_from_c_i8, i8_grid);
     }
 }

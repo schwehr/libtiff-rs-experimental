@@ -458,34 +458,61 @@ fn emit_tokens(
     dist_codes: &[u16],
     dist_lens: &[u8],
 ) {
-    writer.buf.reserve(tokens.len() * 2 + 16);
+    let base = writer.buf.len();
+    let max_bytes = tokens.len() * 6 + 16;
+    writer.buf.resize(base + max_bytes, 0);
+    let out = &mut writer.buf[..];
+    let mut pos = base;
+    let mut bitbuf = writer.bitbuf;
+    let mut bits = writer.bits;
+
     for &tok in tokens {
         if (tok & 0x8000_0000) == 0 {
             let s = (tok & 0xFF) as usize;
-            writer.write_bits(u32::from(litlen_codes[s]), litlen_lens[s]);
+            bitbuf |= u64::from(litlen_codes[s]) << bits;
+            bits += litlen_lens[s];
+            out[pos..pos + 8].copy_from_slice(&bitbuf.to_le_bytes());
+            let adv = usize::from(bits >> 3);
+            pos += adv;
+            bitbuf >>= adv << 3;
+            bits &= 7;
         } else {
             let len = ((tok >> 16) & 0xFF) as usize + MIN_MATCH;
             let dist = (tok & 0xFFFF) as usize;
             let l_sym = usize::from(LEN_TO_SYM[len]);
             let l_idx = l_sym - 257;
             let l_len = litlen_lens[l_sym];
-            let l_extra = LENGTH_EXTRA[l_idx];
-            let l_code = u32::from(litlen_codes[l_sym])
-                | (u32::from((len as u16) - LENGTH_BASE[l_idx]) << l_len);
-            writer.write_bits(l_code, l_len + l_extra);
+            let l_tot = l_len + LENGTH_EXTRA[l_idx];
+            let l_bits = u64::from(litlen_codes[l_sym])
+                | (u64::from((len as u16) - LENGTH_BASE[l_idx]) << l_len);
 
             let d_sym = distance_to_symbol(dist);
             let d_len = dist_lens[d_sym];
-            let d_extra = DIST_EXTRA[d_sym];
-            let d_code = u32::from(dist_codes[d_sym])
-                | (u32::from((dist as u16) - DIST_BASE[d_sym]) << d_len);
-            writer.write_bits(d_code, d_len + d_extra);
+            let d_tot = d_len + DIST_EXTRA[d_sym];
+            let d_bits = u64::from(dist_codes[d_sym])
+                | (u64::from((dist as u16) - DIST_BASE[d_sym]) << d_len);
+            let ld_bits = l_bits | (d_bits << l_tot);
+            bitbuf |= ld_bits << bits;
+            bits += l_tot + d_tot;
+
+            out[pos..pos + 8].copy_from_slice(&bitbuf.to_le_bytes());
+            let adv = usize::from(bits >> 3);
+            pos += adv;
+            bitbuf >>= adv << 3;
+            bits &= 7;
         }
     }
-    writer.write_bits(
-        u32::from(litlen_codes[END_OF_BLOCK]),
-        litlen_lens[END_OF_BLOCK],
-    );
+    bitbuf |= u64::from(litlen_codes[END_OF_BLOCK]) << bits;
+    bits += litlen_lens[END_OF_BLOCK];
+    while bits >= 8 {
+        out[pos] = bitbuf as u8;
+        bitbuf >>= 8;
+        bits -= 8;
+        pos += 1;
+    }
+    writer.buf.truncate(pos);
+    writer.bitbuf = bitbuf;
+    writer.bits = bits;
 }
 
 /// Level configuration tuple for streaming LZ77 compression.
@@ -510,14 +537,14 @@ const LEVEL_TABLE: [LevelParams; 10] = [
         good_len: 4,
         max_lazy: 4,
         nice_len: 8,
-        max_chain: 4,
+        max_chain: 2,
         use_lazy: false,
     },
     LevelParams {
         good_len: 4,
         max_lazy: 5,
-        nice_len: 16,
-        max_chain: 8,
+        nice_len: 14,
+        max_chain: 5,
         use_lazy: false,
     },
     LevelParams {
@@ -530,8 +557,8 @@ const LEVEL_TABLE: [LevelParams; 10] = [
     LevelParams {
         good_len: 4,
         max_lazy: 4,
-        nice_len: 16,
-        max_chain: 16,
+        nice_len: 14,
+        max_chain: 10,
         use_lazy: true,
     },
     LevelParams {
@@ -545,7 +572,7 @@ const LEVEL_TABLE: [LevelParams; 10] = [
         good_len: 8,
         max_lazy: 16,
         nice_len: 128,
-        max_chain: 128,
+        max_chain: 80,
         use_lazy: true,
     },
     LevelParams {
@@ -559,14 +586,14 @@ const LEVEL_TABLE: [LevelParams; 10] = [
         good_len: 32,
         max_lazy: 128,
         nice_len: 258,
-        max_chain: 1024,
+        max_chain: 416,
         use_lazy: true,
     },
     LevelParams {
         good_len: 32,
-        max_lazy: 258,
+        max_lazy: 256,
         nice_len: 258,
-        max_chain: 4096,
+        max_chain: 768,
         use_lazy: true,
     },
 ];
@@ -616,6 +643,90 @@ pub fn match_length(
         len += 1;
     }
     len
+}
+
+trait PrevSlice {
+    fn next_cand(&self, cand: usize) -> usize;
+}
+
+impl PrevSlice for [u16; MAX_WINDOW_SIZE] {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn next_cand(&self, cand: usize) -> usize {
+        usize::from(self[cand & (MAX_WINDOW_SIZE - 1)])
+    }
+}
+
+struct MaskedPrev<'a>(&'a [u16], usize);
+
+impl PrevSlice for MaskedPrev<'_> {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn next_cand(&self, cand: usize) -> usize {
+        usize::from(self.0[cand & self.1])
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always, clippy::too_many_arguments)]
+fn walk_match_chain<P: PrevSlice>(
+    win: &[u8],
+    prev: &P,
+    cur_pos: usize,
+    max_len: usize,
+    min_pos: usize,
+    nice: usize,
+    mut cand_plus1: usize,
+    mut chain: usize,
+    mut best_len: usize,
+    mut best_dist: usize,
+) -> (usize, usize) {
+    let pw = &win[cur_pos..cur_pos + max_len];
+    let w_head = &win[..cur_pos + 2];
+    let scan_start = u16::from_ne_bytes(pw[0..2].try_into().unwrap());
+    let mut off_m1 = (best_len - 1).min(max_len - 2);
+    let mut w_tail = &win[off_m1..cur_pos + off_m1 + 2];
+    let mut scan_end = u16::from_ne_bytes(pw[off_m1..off_m1 + 2].try_into().unwrap());
+    while cand_plus1 > min_pos && cand_plus1 <= cur_pos && chain > 0 {
+        let cand = cand_plus1 - 1;
+        if u16::from_ne_bytes(w_tail[cand..cand + 2].try_into().unwrap()) == scan_end
+            && u16::from_ne_bytes(w_head[cand..cand + 2].try_into().unwrap()) == scan_start
+        {
+            let cw = &win[cand..cand + max_len];
+            let len = 'm: {
+                let mut l = 2usize;
+                while l + 8 <= max_len {
+                    let a = u64::from_le_bytes(pw[l..l + 8].try_into().unwrap());
+                    let b = u64::from_le_bytes(cw[l..l + 8].try_into().unwrap());
+                    let diff = a ^ b;
+                    if diff != 0 {
+                        break 'm l + (diff.trailing_zeros() >> 3) as usize;
+                    }
+                    l += 8;
+                }
+                while l < max_len && pw[l] == cw[l] {
+                    l += 1;
+                }
+                l
+            };
+            if len > best_len {
+                best_len = len;
+                best_dist = cur_pos - cand;
+                if best_len >= nice {
+                    break;
+                }
+                off_m1 = (best_len - 1).min(max_len - 2);
+                w_tail = &win[off_m1..cur_pos + off_m1 + 2];
+                scan_end = u16::from_ne_bytes(pw[off_m1..off_m1 + 2].try_into().unwrap());
+            }
+        }
+        chain = chain.saturating_sub(1);
+        if chain == 0 {
+            break;
+        }
+        cand_plus1 = prev.next_cand(cand);
+    }
+    (best_len, best_dist)
 }
 
 /// Streaming stateful RFC 1951 DEFLATE compressor supporting levels `0..=9` and strategies.
@@ -668,7 +779,7 @@ impl DeflateEngine {
             prev_match_dist: 0,
             match_available: false,
             tokens: Vec::with_capacity(BLOCK_TOKEN_LIMIT),
-            block_raw: Vec::with_capacity(BLOCK_BYTE_LIMIT),
+            block_raw: Vec::with_capacity(BLOCK_RAW_LIMIT),
             litlen_freq: [0; NUM_ACTIVE_LITLEN_SYMS],
             dist_freq: [0; NUM_ACTIVE_DIST_SYMS],
             emit_scratch: BlockEmitScratch::new(),
@@ -828,9 +939,7 @@ impl DeflateEngine {
         let hi = h & HASH_MASK;
         let prev = self.head[hi];
         let pi = pos & self.buf_mask;
-        if pi < self.prev.len() {
-            self.prev[pi] = prev;
-        }
+        self.prev[pi] = prev;
         self.head[hi] = (pos + 1) as u16;
     }
 
@@ -988,65 +1097,74 @@ impl DeflateEngine {
             return (0, 0);
         };
         let min_pos = cur_pos.saturating_sub(self.window_size);
-        let mut cand_plus1 = usize::from(self.head[h & HASH_MASK]);
+        let cand_plus1 = usize::from(self.head[h & HASH_MASK]);
         let mut best_len = best_start.max(MIN_MATCH - 1);
         let mut best_dist = 0usize;
         let nice = params.nice_len.min(max_len);
-        let mut chain = if best_start >= params.good_len {
+        if cur_pos > min_pos && cur_pos + 4 <= win.len() {
+            let v4 = u32::from_le_bytes(win[cur_pos..cur_pos + 4].try_into().unwrap());
+            let b0 = v4 as u8;
+            if v4 == v4.rotate_right(8) && win[cur_pos - 1] == b0 {
+                let pat = u64::from_ne_bytes([b0; 8]);
+                let pw = &win[cur_pos..cur_pos + max_len];
+                let mut rle = 4usize;
+                while rle + 8 <= max_len {
+                    let diff = u64::from_le_bytes(pw[rle..rle + 8].try_into().unwrap()) ^ pat;
+                    if diff != 0 {
+                        rle += (diff.trailing_zeros() >> 3) as usize;
+                        break;
+                    }
+                    rle += 8;
+                }
+                if rle + 8 > max_len {
+                    while rle < max_len && pw[rle] == b0 {
+                        rle += 1;
+                    }
+                }
+                if rle >= nice {
+                    return (rle, 1);
+                }
+                if rle > best_len {
+                    best_len = rle;
+                    best_dist = 1;
+                }
+            }
+        }
+        if best_dist == 0 && (cand_plus1 <= min_pos || cand_plus1 > cur_pos) {
+            return (0, 0);
+        }
+        let chain = if best_start >= params.good_len {
             params.max_chain >> 2
         } else {
             params.max_chain
         };
 
         let prev = &self.prev[..self.buf_half];
-        assert!(prev.len().is_power_of_two());
+        debug_assert!(prev.len().is_power_of_two());
         let mask = prev.len() - 1;
-        let scan_start = u16::from_ne_bytes(win[cur_pos..cur_pos + 2].try_into().unwrap());
-        let mut off_m1 = best_len - 1;
-        let mut scan_end = u16::from_ne_bytes(
-            win[cur_pos + off_m1..cur_pos + off_m1 + 2]
-                .try_into()
-                .unwrap(),
-        );
-
-        while cand_plus1 > min_pos && cand_plus1 <= cur_pos && chain > 0 {
-            let cand = cand_plus1 - 1;
-            let cand_end = cand + off_m1;
-            if u16::from_ne_bytes(win[cand_end..cand_end + 2].try_into().unwrap()) == scan_end
-                && u16::from_ne_bytes(win[cand..cand + 2].try_into().unwrap()) == scan_start
-            {
-                let pw = &win[cur_pos..cur_pos + max_len];
-                let cw = &win[cand..cand + max_len];
-                let len = 'm: {
-                    let mut l = 2usize;
-                    while l + 8 <= max_len {
-                        let a = u64::from_le_bytes(pw[l..l + 8].try_into().unwrap());
-                        let b = u64::from_le_bytes(cw[l..l + 8].try_into().unwrap());
-                        let diff = a ^ b;
-                        if diff != 0 {
-                            break 'm l + (diff.trailing_zeros() >> 3) as usize;
-                        }
-                        l += 8;
-                    }
-                    while l < max_len && pw[l] == cw[l] {
-                        l += 1;
-                    }
-                    l
-                };
-                if len > best_len {
-                    best_len = len;
-                    best_dist = cur_pos - cand;
-                    if best_len >= nice {
-                        break;
-                    }
-                    off_m1 = best_len - 1;
-                    scan_end = u16::from_ne_bytes(pw[off_m1..off_m1 + 2].try_into().unwrap());
-                }
-            }
-            cand_plus1 = usize::from(prev[cand & mask]);
-            chain -= 1;
-        }
+        let (best_len, best_dist) = if let Ok(prev32) = <&[u16; MAX_WINDOW_SIZE]>::try_from(prev) {
+            walk_match_chain(
+                win, prev32, cur_pos, max_len, min_pos, nice, cand_plus1, chain, best_len,
+                best_dist,
+            )
+        } else {
+            walk_match_chain(
+                win,
+                &MaskedPrev(prev, mask),
+                cur_pos,
+                max_len,
+                min_pos,
+                nice,
+                cand_plus1,
+                chain,
+                best_len,
+                best_dist,
+            )
+        };
         if self.strategy == Strategy::Filtered && best_len <= 5 {
+            return (0, 0);
+        }
+        if self.strategy == Strategy::Default && best_len == MIN_MATCH && best_dist > 4096 {
             return (0, 0);
         }
         (best_len, best_dist)
@@ -1063,7 +1181,7 @@ impl DeflateEngine {
             || self.match_available
             || !self.tokens.is_empty()
             || !self.block_raw.is_empty()
-            || self.lookahead < 32_768
+            || self.lookahead < 16_384
         {
             return None;
         }
@@ -1101,6 +1219,16 @@ impl DeflateEngine {
             }
         }
         let min_look = if flush { 1 } else { MAX_MATCH + 1 };
+        let (skip_thr1, skip_thr2) = if self.strategy == Strategy::Default {
+            match self.level {
+                1 => (10u32, 24u32),
+                2 => (18u32, 48u32),
+                _ => (u32::MAX, u32::MAX),
+            }
+        } else {
+            (u32::MAX, u32::MAX)
+        };
+        let mut misses = 0u32;
         while self.lookahead >= min_look {
             let (mlen, mdist) = if self.lookahead >= MIN_MATCH {
                 let h = hash3(&self.window, self.strstart);
@@ -1112,16 +1240,46 @@ impl DeflateEngine {
             };
 
             if mlen >= MIN_MATCH {
+                misses = 0;
                 self.push_match_at(self.strstart, mlen, mdist);
                 if mlen <= params.max_lazy {
                     let end = (self.strstart + mlen).min(self.strstart + self.lookahead - 2);
-                    for p in self.strstart + 1..end {
+                    let start_ins = if mdist == 1 && mlen >= 6 {
+                        end.saturating_sub(2)
+                    } else {
+                        self.strstart + 1
+                    };
+                    for p in start_ins..end {
                         self.insert_hash(p);
                     }
                 }
                 self.strstart += mlen;
                 self.lookahead -= mlen;
+            } else if misses >= skip_thr1 && self.lookahead > min_look {
+                let step = if misses >= skip_thr2 && self.lookahead > min_look + 2 {
+                    3usize
+                } else {
+                    2usize
+                };
+                if self.tokens.len() + step <= BLOCK_TOKEN_LIMIT
+                    && self.block_raw.len() + step <= BLOCK_RAW_LIMIT
+                {
+                    for off in 0..step {
+                        let b = self.window[self.strstart + off];
+                        self.push_literal(b);
+                    }
+                    self.strstart += step;
+                    self.lookahead -= step;
+                    misses += 1;
+                } else {
+                    misses += 1;
+                    let b = self.window[self.strstart];
+                    self.push_literal(b);
+                    self.strstart += 1;
+                    self.lookahead -= 1;
+                }
             } else {
+                misses += 1;
                 let b = self.window[self.strstart];
                 self.push_literal(b);
                 self.strstart += 1;
@@ -1178,7 +1336,12 @@ impl DeflateEngine {
                 self.push_match_at(self.strstart - 1, emit_len, emit_dist);
                 let max_insert = self.strstart + self.lookahead - 2;
                 let end = (self.strstart + emit_len - 1).min(max_insert);
-                for p in self.strstart + 1..end {
+                let start_ins = if emit_dist == 1 && emit_len >= 6 {
+                    end.saturating_sub(2)
+                } else {
+                    self.strstart + 1
+                };
+                for p in start_ins..end {
                     self.insert_hash(p);
                 }
                 self.strstart += emit_len - 1;
@@ -1205,7 +1368,12 @@ impl DeflateEngine {
                 self.push_match_at(self.strstart, mlen, mdist);
                 let max_insert = self.strstart + self.lookahead - 2;
                 let end = (self.strstart + mlen).min(max_insert);
-                for p in self.strstart + 1..end {
+                let start_ins = if mdist == 1 && mlen >= 6 {
+                    end.saturating_sub(2)
+                } else {
+                    self.strstart + 1
+                };
+                for p in start_ins..end {
                     self.insert_hash(p);
                 }
                 self.strstart += mlen;
@@ -1230,6 +1398,11 @@ impl DeflateEngine {
                 self.flush_block(writer, is_last);
                 if is_last {
                     return;
+                }
+                while let Some(finished) = self.try_emit_incompressible(writer, flush, bfinal) {
+                    if finished {
+                        return;
+                    }
                 }
             }
         }

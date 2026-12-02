@@ -10,13 +10,15 @@ use crate::markers::{HuffTableSpec, MARKER_RST0, MARKER_RST7, ZIGZAG_TO_NATURAL}
 
 const LUT_BITS: u8 = 11;
 const LUT_SIZE: usize = 1 << LUT_BITS;
+const FAST_AC_BITS: u8 = 10;
 
 /// Compute a 64-bit mask where bit `k` is `1` iff `block[k] != 0`.
 #[inline(always)]
 pub(crate) fn nz_mask_64(block: &[i16; 64]) -> u64 {
     let mut mask = 0u64;
-    for g in 0..8 {
-        let c = &block[g * 8..g * 8 + 8];
+    for g in 0..4 {
+        let base = g * 16;
+        let c = &block[base..base + 16];
         let m = u64::from(c[0] != 0)
             | (u64::from(c[1] != 0) << 1)
             | (u64::from(c[2] != 0) << 2)
@@ -24,15 +26,49 @@ pub(crate) fn nz_mask_64(block: &[i16; 64]) -> u64 {
             | (u64::from(c[4] != 0) << 4)
             | (u64::from(c[5] != 0) << 5)
             | (u64::from(c[6] != 0) << 6)
-            | (u64::from(c[7] != 0) << 7);
-        mask |= m << (g * 8);
+            | (u64::from(c[7] != 0) << 7)
+            | (u64::from(c[8] != 0) << 8)
+            | (u64::from(c[9] != 0) << 9)
+            | (u64::from(c[10] != 0) << 10)
+            | (u64::from(c[11] != 0) << 11)
+            | (u64::from(c[12] != 0) << 12)
+            | (u64::from(c[13] != 0) << 13)
+            | (u64::from(c[14] != 0) << 14)
+            | (u64::from(c[15] != 0) << 15);
+        mask |= m << base;
     }
     mask
 }
 
 /// Compute a 64-bit mask where bit `k` is `1` iff `(block[k].unsigned_abs() >> al) != 0`.
-#[inline]
+#[inline(always)]
 pub(crate) fn nz_mask_thresh_64(block: &[i16; 64], al: u8) -> u64 {
+    if al <= 14 {
+        let thresh_m1 = ((1u16 << al) - 1) as i16;
+        let mut mask = 0u64;
+        for g in 0..4 {
+            let base = g * 16;
+            let c = &block[base..base + 16];
+            let m = u64::from(c[0].saturating_abs() > thresh_m1)
+                | (u64::from(c[1].saturating_abs() > thresh_m1) << 1)
+                | (u64::from(c[2].saturating_abs() > thresh_m1) << 2)
+                | (u64::from(c[3].saturating_abs() > thresh_m1) << 3)
+                | (u64::from(c[4].saturating_abs() > thresh_m1) << 4)
+                | (u64::from(c[5].saturating_abs() > thresh_m1) << 5)
+                | (u64::from(c[6].saturating_abs() > thresh_m1) << 6)
+                | (u64::from(c[7].saturating_abs() > thresh_m1) << 7)
+                | (u64::from(c[8].saturating_abs() > thresh_m1) << 8)
+                | (u64::from(c[9].saturating_abs() > thresh_m1) << 9)
+                | (u64::from(c[10].saturating_abs() > thresh_m1) << 10)
+                | (u64::from(c[11].saturating_abs() > thresh_m1) << 11)
+                | (u64::from(c[12].saturating_abs() > thresh_m1) << 12)
+                | (u64::from(c[13].saturating_abs() > thresh_m1) << 13)
+                | (u64::from(c[14].saturating_abs() > thresh_m1) << 14)
+                | (u64::from(c[15].saturating_abs() > thresh_m1) << 15);
+            mask |= m << base;
+        }
+        return mask;
+    }
     let thresh = 1u16 << al;
     let mut mask = 0u64;
     for g in 0..8 {
@@ -51,8 +87,53 @@ pub(crate) fn nz_mask_thresh_64(block: &[i16; 64], al: u8) -> u64 {
 }
 
 /// Compute `(new_mask, refine_mask)` for progressive AC refinement at bit position `al`.
-#[inline]
+#[inline(always)]
 pub(crate) fn refine_masks_64(block: &[i16; 64], al: u8) -> (u64, u64) {
+    if al <= 13 {
+        let t1_m1 = ((1u16 << al) - 1) as i16;
+        let t2_m1 = ((1u16 << (al + 1)) - 1) as i16;
+        let mut any_m = 0u64;
+        let mut ref_m = 0u64;
+        for g in 0..4 {
+            let base = g * 16;
+            let c = &block[base..base + 16];
+            let am = u64::from(c[0].saturating_abs() > t1_m1)
+                | (u64::from(c[1].saturating_abs() > t1_m1) << 1)
+                | (u64::from(c[2].saturating_abs() > t1_m1) << 2)
+                | (u64::from(c[3].saturating_abs() > t1_m1) << 3)
+                | (u64::from(c[4].saturating_abs() > t1_m1) << 4)
+                | (u64::from(c[5].saturating_abs() > t1_m1) << 5)
+                | (u64::from(c[6].saturating_abs() > t1_m1) << 6)
+                | (u64::from(c[7].saturating_abs() > t1_m1) << 7)
+                | (u64::from(c[8].saturating_abs() > t1_m1) << 8)
+                | (u64::from(c[9].saturating_abs() > t1_m1) << 9)
+                | (u64::from(c[10].saturating_abs() > t1_m1) << 10)
+                | (u64::from(c[11].saturating_abs() > t1_m1) << 11)
+                | (u64::from(c[12].saturating_abs() > t1_m1) << 12)
+                | (u64::from(c[13].saturating_abs() > t1_m1) << 13)
+                | (u64::from(c[14].saturating_abs() > t1_m1) << 14)
+                | (u64::from(c[15].saturating_abs() > t1_m1) << 15);
+            let rm = u64::from(c[0].saturating_abs() > t2_m1)
+                | (u64::from(c[1].saturating_abs() > t2_m1) << 1)
+                | (u64::from(c[2].saturating_abs() > t2_m1) << 2)
+                | (u64::from(c[3].saturating_abs() > t2_m1) << 3)
+                | (u64::from(c[4].saturating_abs() > t2_m1) << 4)
+                | (u64::from(c[5].saturating_abs() > t2_m1) << 5)
+                | (u64::from(c[6].saturating_abs() > t2_m1) << 6)
+                | (u64::from(c[7].saturating_abs() > t2_m1) << 7)
+                | (u64::from(c[8].saturating_abs() > t2_m1) << 8)
+                | (u64::from(c[9].saturating_abs() > t2_m1) << 9)
+                | (u64::from(c[10].saturating_abs() > t2_m1) << 10)
+                | (u64::from(c[11].saturating_abs() > t2_m1) << 11)
+                | (u64::from(c[12].saturating_abs() > t2_m1) << 12)
+                | (u64::from(c[13].saturating_abs() > t2_m1) << 13)
+                | (u64::from(c[14].saturating_abs() > t2_m1) << 14)
+                | (u64::from(c[15].saturating_abs() > t2_m1) << 15);
+            any_m |= am << base;
+            ref_m |= rm << base;
+        }
+        return (any_m & !ref_m, ref_m);
+    }
     let t1 = 1u32 << al;
     let t2 = t1 << 1;
     let mut new_m = 0u64;
@@ -164,9 +245,19 @@ pub(crate) struct HuffDecodeTable {
 }
 
 impl HuffDecodeTable {
-    /// Construct a decoding table from a validated [`HuffTableSpec`] using full `LUT_BITS`.
+    /// Construct a decoding table from a validated [`HuffTableSpec`] using `FAST_AC_BITS`.
     pub(crate) fn from_spec(spec: &HuffTableSpec) -> Result<Self> {
-        Self::from_spec_with_fast_bits(spec, LUT_BITS, false)
+        Self::from_spec_with_fast_bits(spec, FAST_AC_BITS, false)
+    }
+
+    /// Construct a compact chroma AC decoding table (`9`-bit `fast_lut`, `2 KB`) to keep LUTs in L1D.
+    pub(crate) fn from_spec_chroma(spec: &HuffTableSpec) -> Result<Self> {
+        Self::from_spec_with_fast_bits(spec, 9, false)
+    }
+
+    /// Construct a progressive AC decoding table (`12`-bit `fast_lut`) where only one table is hot per scan.
+    pub(crate) fn from_spec_prog(spec: &HuffTableSpec) -> Result<Self> {
+        Self::from_spec_with_fast_bits(spec, 12, false)
     }
 
     /// Construct a compact DC decoding table (`9`-bit `fast_lut`, `2 KB`) to save L1D cache.
@@ -231,27 +322,32 @@ impl HuffDecodeTable {
                 let shift = fast_bits - len;
                 let base = (c as usize) << shift;
                 let span = 1usize << shift;
-                let normal_entry = (i32::from(sym) << 8) | i32::from(len);
-                fast_lut[base..base + span].fill(normal_entry);
-
                 let run = sym >> 4;
                 let size = sym & 0x0F;
                 if sym == 0x00 {
                     let eob_entry = 0x40 | i32::from(len);
                     fast_lut[base..base + span].fill(eob_entry);
-                } else if (!is_dc || run == 0) && (1..=9).contains(&size) && len + size <= fast_bits
-                {
-                    let total_len = len + size;
-                    let rem_shift = fast_bits - total_len;
-                    let sub_span = 1usize << rem_shift;
-                    let count_extra = 1usize << size;
-                    for extra in 0..count_extra {
-                        let ext_val = huff_extend(extra as i32, size);
-                        let prefix = ((c as usize) << size) | extra;
-                        let sub_base = prefix << rem_shift;
-                        let fast_entry =
-                            (ext_val << 12) | (i32::from(run) << 8) | 0x20 | i32::from(total_len);
-                        fast_lut[sub_base..sub_base + sub_span].fill(fast_entry);
+                } else if !is_dc && sym == 0xF0 {
+                    let zrl_entry = (0xF0 << 8) | 0x80 | i32::from(len);
+                    fast_lut[base..base + span].fill(zrl_entry);
+                } else if is_dc || size != 0 {
+                    let normal_entry = (i32::from(sym) << 8) | i32::from(len);
+                    fast_lut[base..base + span].fill(normal_entry);
+                    if (!is_dc || run == 0) && (1..=10).contains(&size) && len + size <= fast_bits {
+                        let total_len = len + size;
+                        let rem_shift = fast_bits - total_len;
+                        let sub_span = 1usize << rem_shift;
+                        let count_extra = 1usize << size;
+                        for extra in 0..count_extra {
+                            let ext_val = huff_extend(extra as i32, size);
+                            let prefix = ((c as usize) << size) | extra;
+                            let sub_base = prefix << rem_shift;
+                            let fast_entry = (ext_val << 12)
+                                | (i32::from(run) << 8)
+                                | 0x20
+                                | i32::from(total_len);
+                            fast_lut[sub_base..sub_base + sub_span].fill(fast_entry);
+                        }
                     }
                 }
             }
@@ -268,11 +364,12 @@ impl HuffDecodeTable {
     }
 }
 
-/// Register-cacheable snapshot of [`BitReader`]'s 64-bit MSB shift buffer.
+/// Register-cacheable snapshot of [`BitReader`]'s 64-bit MSB shift buffer and cursor.
 #[derive(Clone, Copy)]
 pub(crate) struct BitCache {
     pub(crate) buf: u64,
     pub(crate) bits: u8,
+    pub(crate) pos: usize,
 }
 
 /// Bitstream reader for JPEG entropy-coded segments handling `0xFF 0x00` byte stuffing.
@@ -294,7 +391,7 @@ pub(crate) struct BitReader<'a> {
 }
 
 impl<'a> BitReader<'a> {
-    pub(crate) const FAST_LUT_BITS: u8 = LUT_BITS;
+    pub(crate) const LUT_BITS: u8 = LUT_BITS;
 
     pub(crate) const fn new(data: &'a [u8], start_pos: usize) -> Self {
         Self {
@@ -314,8 +411,16 @@ impl<'a> BitReader<'a> {
         self
     }
 
+    pub(crate) const fn conceal(&self) -> bool {
+        self.conceal
+    }
+
     pub(crate) const fn hit_eof(&self) -> bool {
         self.hit_eof
+    }
+
+    pub(crate) const fn mark_hit_eof(&mut self) {
+        self.hit_eof = true;
     }
 
     pub(crate) const fn take_bad_huff_warnings(&mut self) -> usize {
@@ -337,6 +442,16 @@ impl<'a> BitReader<'a> {
         BitCache {
             buf: self.buf,
             bits: self.bits,
+            pos: self.pos,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn cache_with(&self, buf: u64, bits: u8) -> BitCache {
+        BitCache {
+            buf,
+            bits,
+            pos: self.pos,
         }
     }
 
@@ -344,6 +459,13 @@ impl<'a> BitReader<'a> {
     pub(crate) const fn commit(&mut self, c: BitCache) {
         self.buf = c.buf;
         self.bits = c.bits;
+        self.pos = c.pos;
+    }
+
+    #[inline(always)]
+    pub(crate) const fn commit_bits(&mut self, buf: u64, bits: u8) {
+        self.buf = buf;
+        self.bits = bits;
     }
 
     #[inline(never)]
@@ -354,11 +476,13 @@ impl<'a> BitReader<'a> {
         (self.buf, self.bits, self.bits >= min_bits)
     }
 
-    /// Fast SWAR refill into local [`BitCache`], returning `true` iff `c.bits >= min_bits`.
     #[inline(always)]
-    pub(crate) fn refill_cache(&mut self, c: &mut BitCache, min_bits: u8) -> bool {
-        if c.bits <= 56 && self.seen_marker.is_none() && self.pos + 8 <= self.data.len() {
-            let add_bytes = (64 - c.bits) >> 3;
+    pub(crate) fn refill_regs(&mut self, buf: &mut u64, bits: &mut u8, min_bits: u8) -> bool {
+        if *bits >= min_bits {
+            return true;
+        }
+        if *bits <= 56 && self.seen_marker.is_none() && self.pos + 8 <= self.data.len() {
+            let add_bytes = (64 - *bits) >> 3;
             let added_bits = add_bytes << 3;
             let mask = !0u64 << (64 - added_bits);
             let word = u64::from_be_bytes(
@@ -369,16 +493,57 @@ impl<'a> BitReader<'a> {
             let ff_mask =
                 ((!word).wrapping_sub(0x0101_0101_0101_0101)) & word & 0x8080_8080_8080_8080;
             if (ff_mask & mask) == 0 {
-                c.buf |= (word & mask) >> c.bits;
-                c.bits += added_bits;
+                *buf |= (word & mask) >> *bits;
+                *bits += added_bits;
                 self.pos += usize::from(add_bytes);
-                return c.bits >= min_bits;
+                return *bits >= min_bits;
             }
         }
-        let (nb, nbits, ok) = self.refill_regs_slow(c.buf, c.bits, min_bits);
-        c.buf = nb;
-        c.bits = nbits;
+        let (nb, nbits, ok) = self.refill_regs_slow(*buf, *bits, min_bits);
+        *buf = nb;
+        *bits = nbits;
         ok
+    }
+
+    #[inline(always)]
+    fn refill_regs_cached(
+        &mut self,
+        buf: &mut u64,
+        bits: &mut u8,
+        pos: &mut usize,
+        min_bits: u8,
+    ) -> bool {
+        if *bits >= min_bits {
+            return true;
+        }
+        let p = *pos;
+        if *bits <= 56 && self.seen_marker.is_none() && p + 8 <= self.data.len() {
+            let add_bytes = (64 - *bits) >> 3;
+            let added_bits = add_bytes << 3;
+            let mask = !0u64 << (64 - added_bits);
+            let d = &self.data[p..p + 8];
+            let word = u64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]);
+            let ff_mask =
+                ((!word).wrapping_sub(0x0101_0101_0101_0101)) & word & 0x8080_8080_8080_8080;
+            if (ff_mask & mask) == 0 {
+                *buf |= (word & mask) >> *bits;
+                *bits += added_bits;
+                *pos = p + usize::from(add_bytes);
+                return min_bits <= 57 || *bits >= min_bits;
+            }
+        }
+        self.pos = p;
+        let (nb, nbits, ok) = self.refill_regs_slow(*buf, *bits, min_bits);
+        *pos = self.pos;
+        *buf = nb;
+        *bits = nbits;
+        ok
+    }
+
+    /// Fast SWAR refill into local [`BitCache`], returning `true` iff `c.bits >= min_bits`.
+    #[inline(always)]
+    pub(crate) fn refill_cache(&mut self, c: &mut BitCache, min_bits: u8) -> bool {
+        self.refill_regs_cached(&mut c.buf, &mut c.bits, &mut c.pos, min_bits)
     }
 
     /// Fast SWAR refill: checks 8 bytes in O(1) for `0xFF`; falls back to byte loop when `0xFF`
@@ -630,27 +795,22 @@ impl<'a> BitReader<'a> {
         self.receive_extend(cat)
     }
 
-    /// Register-cached version of [`Self::read_bit`].
-    #[inline(always)]
-    pub(crate) fn read_bit_cached(&mut self, c: &mut BitCache) -> Result<u8> {
-        if c.bits == 0 && !self.refill_cache(c, 1) {
-            if self.conceal {
-                self.hit_eof = true;
-                c.buf = 0;
-                return Ok(0);
-            }
-            return Err(JpegError::UnexpectedEof);
-        }
-        let bit = (c.buf >> 63) as u8;
-        c.buf <<= 1;
-        c.bits -= 1;
-        Ok(bit)
-    }
-
     /// Expose `fast_lut` slice for hot progressive AC-first scans.
     #[inline(always)]
     pub(crate) const fn fast_lut_entries(tbl: &HuffDecodeTable) -> &[i32] {
         &tbl.fast_lut
+    }
+
+    /// Expose `fast_shift` (`64 - fast_bits`) for [`Self::fast_lut_entries`].
+    #[inline(always)]
+    pub(crate) const fn fast_shift(tbl: &HuffDecodeTable) -> u8 {
+        tbl.fast_shift
+    }
+
+    /// Expose primary `lut` slice for progressive refinement scans.
+    #[inline(always)]
+    pub(crate) const fn lut_entries(tbl: &HuffDecodeTable) -> &[u16] {
+        &tbl.lut
     }
 
     /// Register-cached version of [`Self::read_bits`] (`n` in `0..=16`).
@@ -787,7 +947,10 @@ impl<'a> BitReader<'a> {
     }
 
     /// Decode one sequential DCT block using a caller-owned [`BitCache`] across blocks/rows,
-    /// returning `(dc_diff, last_k, oob_warn)` where `last_k == 0` means DC-only.
+    /// returning `(dc_diff, last_k)` where `last_k == 0` means DC-only.
+    ///
+    /// Non-strict out-of-bounds spectral warnings increment `self.bad_huff` so the caller
+    /// collects them via [`Self::take_bad_huff_warnings`].
     #[inline(always)]
     pub(crate) fn decode_seq_block_natural_cached(
         &mut self,
@@ -796,46 +959,13 @@ impl<'a> BitReader<'a> {
         ac_tbl: &HuffDecodeTable,
         coeffs_nat: &mut [i32; 64],
         strict: bool,
-    ) -> Result<(i32, u8, bool)> {
+    ) -> Result<(i32, u8)> {
         let mut buf = c.buf;
         let mut bits = c.bits;
-
-        macro_rules! ensure27 {
-            () => {{
-                if bits < 27 {
-                    if bits <= 56 && self.seen_marker.is_none() && self.pos + 8 <= self.data.len() {
-                        let add_bytes = (64 - bits) >> 3;
-                        let added_bits = add_bytes << 3;
-                        let mask = !0u64 << (64 - added_bits);
-                        let word = u64::from_be_bytes(
-                            self.data[self.pos..self.pos + 8]
-                                .try_into()
-                                .unwrap_or([0; 8]),
-                        );
-                        let ff_mask = ((!word).wrapping_sub(0x0101_0101_0101_0101))
-                            & word
-                            & 0x8080_8080_8080_8080;
-                        if (ff_mask & mask) == 0 {
-                            buf |= (word & mask) >> bits;
-                            bits += added_bits;
-                            self.pos += usize::from(add_bytes);
-                        } else {
-                            let (nb, nbits, _) = self.refill_regs_slow(buf, bits, 27);
-                            buf = nb;
-                            bits = nbits;
-                        }
-                    } else {
-                        let (nb, nbits, _) = self.refill_regs_slow(buf, bits, 27);
-                        buf = nb;
-                        bits = nbits;
-                    }
-                }
-                bits >= 27
-            }};
-        }
+        let mut pos = c.pos;
 
         // Step 1: decode DC differential (category 0..=15 in sequential DCT).
-        let dc_diff = if ensure27!() {
+        let dc_diff = if self.refill_regs_cached(&mut buf, &mut bits, &mut pos, 27) {
             let peek = (buf >> dc_tbl.fast_shift) as usize;
             let entry = dc_tbl.fast_lut[peek];
             if (entry & 0x60) != 0 {
@@ -849,13 +979,7 @@ impl<'a> BitReader<'a> {
                 buf <<= len;
                 bits -= len;
                 if cat > 15 {
-                    if self.conceal {
-                        self.bad_huff += 1;
-                        0
-                    } else {
-                        self.commit(BitCache { buf, bits });
-                        return Err(err_invalid_huff());
-                    }
+                    self.decode_dc_cat_oob(buf, bits, pos)?
                 } else {
                     let raw = (buf >> (64 - cat)) as i32;
                     buf <<= cat;
@@ -863,170 +987,195 @@ impl<'a> BitReader<'a> {
                     huff_extend(raw, cat)
                 }
             } else {
-                let (val, nb, nbits) = self.decode_dc_diff_cold(dc_tbl, buf, bits, false)?;
+                let (val, nb, nbits, npos) =
+                    self.decode_dc_diff_cold(dc_tbl, buf, bits, pos, false)?;
                 buf = nb;
                 bits = nbits;
+                pos = npos;
                 val
             }
         } else {
-            let (val, nb, nbits) = self.decode_dc_diff_cold(dc_tbl, buf, bits, true)?;
+            let (val, nb, nbits, npos) = self.decode_dc_diff_cold(dc_tbl, buf, bits, pos, true)?;
             buf = nb;
             bits = nbits;
+            pos = npos;
             val
         };
 
-        // Step 2: fast check for DC-only block (first AC symbol is EOB).
-        // `ensure27!` in Step 1 leaves >= 37 buffered bits on normal scans.
-        if bits >= 27 {
-            let peek = (buf >> (64 - LUT_BITS)) as usize;
-            let entry = ac_tbl.fast_lut[peek];
-            if (entry & 0x40) != 0 {
-                let cbits = (entry & 0x1F) as u8;
-                buf <<= cbits;
-                bits -= cbits;
-                *c = BitCache { buf, bits };
-                return Ok((dc_diff, 0, false));
-            }
-        }
-
-        coeffs_nat[1..64].fill(0);
+        let ac_shift = ac_tbl.fast_shift;
         let mut k = 1usize;
         let mut nat_or = 0u8;
-        let mut oob_warn = false;
-        while k < 64 {
-            if ensure27!() {
-                let peek = (buf >> (64 - LUT_BITS)) as usize;
-                let entry = ac_tbl.fast_lut[peek];
-                if (entry & 0x20) != 0 {
-                    let cbits = (entry & 0x1F) as u8;
-                    buf <<= cbits;
-                    bits -= cbits;
-                    k += ((entry >> 8) & 0x0F) as usize;
-                    if k >= 64 {
-                        if strict {
-                            self.commit(BitCache { buf, bits });
-                            return Err(err_corrupt_ac_oob());
-                        }
-                        oob_warn = true;
-                        break;
-                    }
-                    let nat = ZIGZAG_NAT_U8[k];
-                    nat_or |= nat;
-                    coeffs_nat[usize::from(nat)] = entry >> 12;
-                    k += 1;
-                    continue;
-                }
-                if (entry & 0x40) != 0 {
-                    let cbits = (entry & 0x1F) as u8;
-                    buf <<= cbits;
-                    bits -= cbits;
-                    break;
-                }
-                let (sym, len) = if entry != 0 {
-                    ((entry >> 8) as u8, (entry & 0x1F) as u8)
-                } else if let Some(pair) = Self::decode_huff_long_regs(ac_tbl, buf) {
-                    pair
-                } else if self.conceal {
-                    buf <<= 16;
-                    bits -= 16;
-                    self.bad_huff += 1;
-                    break;
-                } else {
-                    self.commit(BitCache { buf, bits });
-                    return Err(err_invalid_huff());
-                };
-                buf <<= len;
-                bits -= len;
-                let size = sym & 0x0F;
-                if size == 0 {
-                    if sym == 0xF0 {
-                        k += 16;
-                        continue;
-                    }
-                    if sym == 0x00 {
-                        break;
-                    }
-                    if self.conceal {
-                        self.bad_huff += 1;
-                        break;
-                    }
-                    self.commit(BitCache { buf, bits });
-                    return Err(err_invalid_huff());
-                }
-                k += usize::from(sym >> 4);
-                if k >= 64 {
-                    if strict {
-                        self.commit(BitCache { buf, bits });
-                        return Err(err_corrupt_ac_oob());
-                    }
-                    oob_warn = true;
-                    if bits < size {
-                        let (nb, nbits, ok) = self.refill_regs_slow(buf, bits, size);
-                        buf = nb;
-                        bits = nbits;
-                        if !ok {
-                            if self.conceal {
-                                self.hit_eof = true;
-                                buf = 0;
-                                bits = 0;
-                                break;
-                            }
-                            self.commit(BitCache { buf, bits });
-                            return Err(JpegError::UnexpectedEof);
-                        }
-                    }
-                    buf <<= size;
-                    bits -= size;
-                    break;
-                }
-                if bits < size {
-                    let (nb, nbits, ok) = self.refill_regs_slow(buf, bits, size);
-                    buf = nb;
-                    bits = nbits;
-                    if !ok {
-                        if self.conceal {
-                            self.hit_eof = true;
-                            let raw = (buf >> (64 - size)) as i32;
-                            buf = 0;
-                            bits = 0;
-                            let nat = ZIGZAG_NAT_U8[k];
-                            nat_or |= nat;
-                            coeffs_nat[usize::from(nat)] = huff_extend(raw, size);
-                            k += 1;
-                            continue;
-                        }
-                        self.commit(BitCache { buf, bits });
-                        return Err(JpegError::UnexpectedEof);
-                    }
-                }
-                let raw = (buf >> (64 - size)) as i32;
-                buf <<= size;
-                bits -= size;
+
+        // Step 2: fast check for DC-only block, and peel first AC if fast/normal!
+        if self.refill_regs_cached(&mut buf, &mut bits, &mut pos, 27) {
+            let first_entry = ac_tbl.fast_lut[(buf >> ac_shift) as usize];
+            if (first_entry & 0x40) != 0 {
+                let cbits = (first_entry & 0x1F) as u8;
+                buf <<= cbits;
+                bits -= cbits;
+                *c = BitCache { buf, bits, pos };
+                return Ok((dc_diff, 0));
+            }
+            coeffs_nat.fill(0);
+            if (first_entry & 0x20) != 0 {
+                let cbits = (first_entry & 0x1F) as u8;
+                buf <<= cbits;
+                bits -= cbits;
+                k += ((first_entry >> 8) & 0x0F) as usize;
                 let nat = ZIGZAG_NAT_U8[k];
-                nat_or |= nat;
-                coeffs_nat[usize::from(nat)] = huff_extend(raw, size);
+                nat_or = nat;
+                coeffs_nat[usize::from(nat)] = first_entry >> 12;
                 k += 1;
-                continue;
+                // `bits >= 27 - 11 = 16 >= FAST_AC_BITS (11)`, and `k <= 17` + `run2 <= 15` = `32 < 64`.
+                let entry2 = ac_tbl.fast_lut[(buf >> ac_shift) as usize];
+                if (entry2 & 0x40) != 0 {
+                    let cbits2 = (entry2 & 0x1F) as u8;
+                    buf <<= cbits2;
+                    bits -= cbits2;
+                    *c = BitCache { buf, bits, pos };
+                    return Ok((dc_diff, nat_or));
+                }
+                if (entry2 & 0x20) != 0 {
+                    let cbits2 = (entry2 & 0x1F) as u8;
+                    buf <<= cbits2;
+                    bits -= cbits2;
+                    k += ((entry2 >> 8) & 0x0F) as usize;
+                    let nat2 = ZIGZAG_NAT_U8[k];
+                    nat_or |= nat2;
+                    coeffs_nat[usize::from(nat2)] = entry2 >> 12;
+                    k += 1;
+                }
+            }
+        } else {
+            coeffs_nat.fill(0);
+        }
+
+        'ac: while k < 64 {
+            if self.refill_regs_cached(&mut buf, &mut bits, &mut pos, 27) {
+                loop {
+                    let entry = ac_tbl.fast_lut[(buf >> ac_shift) as usize];
+                    if entry == 0 {
+                        break;
+                    }
+                    if (entry & 0x20) != 0 {
+                        let cbits = (entry & 0x1F) as u8;
+                        buf <<= cbits;
+                        bits -= cbits;
+                        k += ((entry >> 8) & 0x0F) as usize;
+                        if k >= 64 {
+                            if strict {
+                                return Err(self.fail_corrupt_ac_oob(buf, bits, pos));
+                            }
+                            self.bad_huff += 1;
+                            break 'ac;
+                        }
+                        let nat = ZIGZAG_NAT_U8[k];
+                        nat_or |= nat;
+                        coeffs_nat[usize::from(nat)] = entry >> 12;
+                        k += 1;
+                        // `bits >= 27 - 11 = 16 >= FAST_AC_BITS (11)`: safe speculative 2nd lookup.
+                        if k < 64 {
+                            let entry2 = ac_tbl.fast_lut[(buf >> ac_shift) as usize];
+                            if (entry2 & 0x20) != 0 {
+                                let cbits2 = (entry2 & 0x1F) as u8;
+                                buf <<= cbits2;
+                                bits -= cbits2;
+                                k += ((entry2 >> 8) & 0x0F) as usize;
+                                if k >= 64 {
+                                    if strict {
+                                        return Err(self.fail_corrupt_ac_oob(buf, bits, pos));
+                                    }
+                                    self.bad_huff += 1;
+                                    break 'ac;
+                                }
+                                let nat2 = ZIGZAG_NAT_U8[k];
+                                nat_or |= nat2;
+                                coeffs_nat[usize::from(nat2)] = entry2 >> 12;
+                                k += 1;
+                            } else if (entry2 & 0x40) != 0 {
+                                let cbits2 = (entry2 & 0x1F) as u8;
+                                buf <<= cbits2;
+                                bits -= cbits2;
+                                break 'ac;
+                            }
+                        }
+                    } else if (entry & 0xC0) == 0 {
+                        let sym = (entry >> 8) as u8;
+                        let len = (entry & 0x1F) as u8;
+                        buf <<= len;
+                        bits -= len;
+                        let size = sym & 0x0F;
+                        k += usize::from(sym >> 4);
+                        // `refill_regs_cached(27)` guaranteed `bits >= 27` and `len <= 11`, so `bits >= 16 >= size`.
+                        if k >= 64 {
+                            if strict {
+                                return Err(self.fail_corrupt_ac_oob(buf, bits, pos));
+                            }
+                            self.bad_huff += 1;
+                            buf <<= size;
+                            bits -= size;
+                            break 'ac;
+                        }
+                        let raw = (buf >> (64 - size)) as i32;
+                        buf <<= size;
+                        bits -= size;
+                        let nat = ZIGZAG_NAT_U8[k];
+                        nat_or |= nat;
+                        coeffs_nat[usize::from(nat)] = huff_extend(raw, size);
+                        k += 1;
+                    } else if (entry & 0x40) != 0 {
+                        let cbits = (entry & 0x1F) as u8;
+                        buf <<= cbits;
+                        bits -= cbits;
+                        break 'ac;
+                    } else {
+                        let len = (entry & 0x1F) as u8;
+                        buf <<= len;
+                        bits -= len;
+                        k += 16;
+                    }
+                    if k >= 64 {
+                        break 'ac;
+                    }
+                    if bits < 27 {
+                        continue 'ac;
+                    }
+                }
             }
 
-            // Cold EOF tail (< 27 buffered bits remain near end-of-scan).
-            self.commit(BitCache { buf, bits });
-            let done = self.decode_seq_ac_tail(
-                ac_tbl,
-                coeffs_nat,
-                &mut k,
-                &mut nat_or,
-                &mut oob_warn,
-                strict,
-            )?;
+            // Cold long-code (`entry == 0`) or EOF-tail (`bits < 27`) slow path.
+            self.commit(BitCache { buf, bits, pos });
+            let (nk, nn, done) = self.decode_seq_ac_tail(ac_tbl, coeffs_nat, k, nat_or, strict)?;
+            k = usize::from(nk);
+            nat_or = nn;
             buf = self.buf;
             bits = self.bits;
+            pos = self.pos;
             if done {
                 break;
             }
         }
-        *c = BitCache { buf, bits };
-        Ok((dc_diff, nat_or, oob_warn))
+        *c = BitCache { buf, bits, pos };
+        Ok((dc_diff, nat_or))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_dc_cat_oob(&mut self, buf: u64, bits: u8, pos: usize) -> Result<i32> {
+        if self.conceal {
+            self.bad_huff += 1;
+            Ok(0)
+        } else {
+            self.commit(BitCache { buf, bits, pos });
+            Err(err_invalid_huff())
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_corrupt_ac_oob(&mut self, buf: u64, bits: u8, pos: usize) -> JpegError {
+        self.commit(BitCache { buf, bits, pos });
+        err_corrupt_ac_oob()
     }
 
     #[cold]
@@ -1036,9 +1185,10 @@ impl<'a> BitReader<'a> {
         dc_tbl: &HuffDecodeTable,
         buf: u64,
         bits: u8,
+        pos: usize,
         use_lut: bool,
-    ) -> Result<(i32, u64, u8)> {
-        self.commit(BitCache { buf, bits });
+    ) -> Result<(i32, u64, u8, usize)> {
+        self.commit(BitCache { buf, bits, pos });
         let cat = if use_lut {
             self.decode_huff(dc_tbl)?
         } else {
@@ -1047,16 +1197,16 @@ impl<'a> BitReader<'a> {
         if cat > 15 {
             if self.conceal {
                 self.bad_huff += 1;
-                return Ok((0, self.buf, self.bits));
+                return Ok((0, self.buf, self.bits, self.pos));
             }
             return Err(err_invalid_huff());
         }
         let val = self.receive_extend(cat)?;
-        Ok((val, self.buf, self.bits))
+        Ok((val, self.buf, self.bits, self.pos))
     }
 
     #[inline(never)]
-    fn decode_huff_long_regs(tbl: &HuffDecodeTable, buf: u64) -> Option<(u8, u8)> {
+    pub(crate) fn decode_huff_long_regs(tbl: &HuffDecodeTable, buf: u64) -> Option<(u8, u8)> {
         let mut l = 1usize;
         while l <= 16 {
             let maxc = tbl.maxcode[l];
@@ -1079,42 +1229,56 @@ impl<'a> BitReader<'a> {
         &mut self,
         ac_tbl: &HuffDecodeTable,
         coeffs_nat: &mut [i32; 64],
-        k: &mut usize,
-        nat_or: &mut u8,
-        oob_warn: &mut bool,
+        mut k: usize,
+        mut nat_or: u8,
         strict: bool,
-    ) -> Result<bool> {
-        let sym = self.decode_huff(ac_tbl)?;
+    ) -> Result<(u8, u8, bool)> {
+        let sym = if self.bits >= 27 {
+            if let Some((s, len)) = Self::decode_huff_long_regs(ac_tbl, self.buf) {
+                self.buf <<= len;
+                self.bits -= len;
+                s
+            } else if self.conceal {
+                self.buf <<= 16;
+                self.bits -= 16;
+                self.bad_huff += 1;
+                return Ok((k as u8, nat_or, true));
+            } else {
+                return Err(err_invalid_huff());
+            }
+        } else {
+            self.decode_huff(ac_tbl)?
+        };
         if sym == 0x00 {
-            return Ok(true);
+            return Ok((k as u8, nat_or, true));
         }
         let run = usize::from(sym >> 4);
         let size = sym & 0x0F;
         if size == 0 {
             if sym == 0xF0 {
-                *k += 16;
-                return Ok(false);
+                k += 16;
+                return Ok((k as u8, nat_or, false));
             }
             if self.conceal {
                 self.bad_huff += 1;
-                return Ok(true);
+                return Ok((k as u8, nat_or, true));
             }
             return Err(err_invalid_huff());
         }
-        *k += run;
-        if *k >= 64 {
+        k += run;
+        if k >= 64 {
             if strict {
                 return Err(err_corrupt_ac_oob());
             }
-            *oob_warn = true;
+            self.bad_huff += 1;
             let _ = self.read_bits(size)?;
-            return Ok(true);
+            return Ok((k as u8, nat_or, true));
         }
-        let nat = ZIGZAG_NAT_U8[*k];
-        *nat_or |= nat;
+        let nat = ZIGZAG_NAT_U8[k];
+        nat_or |= nat;
         coeffs_nat[usize::from(nat)] = self.receive_extend(size)?;
-        *k += 1;
-        Ok(false)
+        k += 1;
+        Ok((k as u8, nat_or, false))
     }
 
     /// Decode one sequential DCT block's DC delta (`0..=15`) and AC coefficients into natural order
@@ -1127,12 +1291,12 @@ impl<'a> BitReader<'a> {
         coeffs_nat: &mut [i32; 64],
         strict: bool,
     ) -> Result<(i32, u8, bool)> {
+        let before = self.bad_huff;
         let mut c = self.cache();
-        let res = self.decode_seq_block_natural_cached(&mut c, dc_tbl, ac_tbl, coeffs_nat, strict);
-        if res.is_ok() {
-            self.commit(c);
-        }
-        res
+        let (dc, nat) =
+            self.decode_seq_block_natural_cached(&mut c, dc_tbl, ac_tbl, coeffs_nat, strict)?;
+        self.commit(c);
+        Ok((dc, nat, self.bad_huff > before))
     }
 
     /// Synchronize to the expected restart marker `RSTm` (`expected_rst` in `0..=7`).
@@ -1245,6 +1409,10 @@ pub(crate) struct HuffEncodeTable {
     packed: [u32; 256],
     /// Pre-shifted packed `((code << (sym & 15)) << 8) | (len + (sym & 15))` (`0` = absent).
     packed64: [u64; 256],
+    /// Combined `(code_and_extra << 5) | total_len` for `run == 0` AC values in `-1024..=1023`.
+    run0_lut: [u32; 2048],
+    /// `true` iff all `run == 0`, `cat == 1..=11` AC codes fit in 31 bits and exist in `packed64`.
+    has_all_run0: bool,
 }
 
 impl HuffEncodeTable {
@@ -1270,7 +1438,39 @@ impl HuffEncodeTable {
             code <<= 1;
         }
 
-        Ok(Self { packed, packed64 })
+        let mut run0_lut = [0u32; 2048];
+        let mut idx = 0usize;
+        while idx < 2048 {
+            let val = (idx as i32) - 1024;
+            if val != 0 {
+                let entry = CAT_EXTRA_DCT_LUT[(val + 2047) as usize];
+                let cat = (entry >> 12) as usize;
+                let extra = u32::from(entry & 0x0FFF);
+                let p = packed64[cat & 15];
+                let tot = p as u8;
+                if tot != 0 && tot <= 31 {
+                    let comb = ((p >> 8) as u32) | extra;
+                    run0_lut[idx] = (comb << 5) | u32::from(tot);
+                }
+            }
+            idx += 1;
+        }
+        let mut has_all_run0 = true;
+        let mut cat = 1usize;
+        while cat <= 11 {
+            let tot = packed64[cat] as u8;
+            if tot == 0 || tot > 31 {
+                has_all_run0 = false;
+            }
+            cat += 1;
+        }
+
+        Ok(Self {
+            packed,
+            packed64,
+            run0_lut,
+            has_all_run0,
+        })
     }
 
     #[inline(always)]
@@ -1317,27 +1517,85 @@ pub(crate) struct BitWriteCache {
     pub(crate) bits: u8,
 }
 
+#[cold]
+#[inline(never)]
+fn reserve_out_grow_cold(
+    out: &mut Vec<u8>,
+    needed: usize,
+    additional: usize,
+    max_out_len: usize,
+) -> Result<()> {
+    if max_out_len == usize::MAX {
+        return out
+            .try_reserve(additional)
+            .map_err(|_| JpegError::LimitExceeded("output memory allocation failed"));
+    }
+    let target = out
+        .capacity()
+        .max(needed)
+        .saturating_mul(2)
+        .min(max_out_len);
+    let extra = target.saturating_sub(out.len());
+    out.try_reserve_exact(extra)
+        .map_err(|_| JpegError::LimitExceeded("output memory allocation failed"))
+}
+
+#[inline(always)]
+pub(crate) fn reserve_out_bounded(
+    out: &mut Vec<u8>,
+    additional: usize,
+    max_out_len: usize,
+) -> Result<()> {
+    let needed = out
+        .len()
+        .checked_add(additional)
+        .ok_or(JpegError::LimitExceeded("output memory allocation failed"))?;
+    if needed > max_out_len {
+        return Err(JpegError::LimitExceeded("output memory allocation failed"));
+    }
+    if out.capacity() < needed {
+        reserve_out_grow_cold(out, needed, additional, max_out_len)?;
+    }
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn push_bytes_bounded(
+    out: &mut Vec<u8>,
+    bytes: &[u8],
+    max_out_len: usize,
+) -> Result<()> {
+    reserve_out_bounded(out, bytes.len(), max_out_len)?;
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
 /// Fast 64-bit bitstream writer performing SWAR-accelerated `0xFF -> 0xFF 0x00` byte stuffing
 /// into a local staging buffer to eliminate per-word `Vec` length/capacity updates.
 pub(crate) struct BitWriter<'a> {
     out: &'a mut Vec<u8>,
+    max_out_len: usize,
     buf: u64,
     /// Number of currently pending valid bits in bottom of `buf` (`0..=31` between operations).
     bits: u8,
     stage: [u8; 2064],
     staged: usize,
-    raw: [u64; 128],
 }
 
 impl<'a> BitWriter<'a> {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(out: &'a mut Vec<u8>) -> Self {
+        Self::new_bounded(out, usize::MAX)
+    }
+
+    pub(crate) fn new_bounded(out: &'a mut Vec<u8>, max_out_len: usize) -> Self {
         Self {
             out,
+            max_out_len,
             buf: 0,
             bits: 0,
             stage: [0u8; 2064],
             staged: 0,
-            raw: [0u64; 128],
         }
     }
 
@@ -1357,16 +1615,27 @@ impl<'a> BitWriter<'a> {
 
     #[cold]
     #[inline(never)]
-    fn drain_stage(&mut self) {
-        self.out.extend_from_slice(&self.stage[..self.staged]);
-        self.staged = 0;
+    fn drain_stage(&mut self) -> Result<()> {
+        if self.staged > 0 {
+            push_bytes_bounded(self.out, &self.stage[..self.staged], self.max_out_len)?;
+            self.staged = 0;
+        }
+        Ok(())
     }
 
     #[cold]
     #[inline(never)]
-    fn drain_stage_to(stage: &mut [u8; 2064], pos: usize, out: &mut Vec<u8>) -> usize {
-        out.extend_from_slice(&stage[..pos.min(2048)]);
-        0
+    fn drain_stage_to(
+        stage: &mut [u8; 2064],
+        pos: usize,
+        out: &mut Vec<u8>,
+        max_out_len: usize,
+    ) -> Result<usize> {
+        let n = pos.min(2048);
+        if n > 0 {
+            push_bytes_bounded(out, &stage[..n], max_out_len)?;
+        }
+        Ok(0)
     }
 
     #[cold]
@@ -1386,6 +1655,30 @@ impl<'a> BitWriter<'a> {
 
     #[cold]
     #[inline(never)]
+    fn cat_extra_dct_slow(val: i32) -> (usize, u64) {
+        let (cat, extra) = Self::encode_category_bits_dct(val);
+        (usize::from(cat), u64::from(extra))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run0_slow(ac_tbl: &HuffEncodeTable, coef: i32) -> (u64, u8) {
+        let (ac_cat, ac_extra) = Self::cat_extra_dct_lut(coef);
+        let p_ac = ac_tbl.packed64[ac_cat & 31];
+        ((p_ac >> 8) | ac_extra, p_ac as u8)
+    }
+
+    #[inline(always)]
+    fn cat_extra_dct_lut(val: i32) -> (usize, u64) {
+        if ((val + 2047) as u32) <= 4094 {
+            let entry = CAT_EXTRA_DCT_LUT[(val + 2047) as usize];
+            return ((entry >> 12) as usize, u64::from(entry & 0x0FFF));
+        }
+        Self::cat_extra_dct_slow(val)
+    }
+
+    #[cold]
+    #[inline(never)]
     fn stage_u64_stuffed(stage: &mut [u8; 2064], pos: usize, word: u64) -> usize {
         debug_assert!(pos <= 2032);
         let mut p = pos & 2047;
@@ -1398,76 +1691,66 @@ impl<'a> BitWriter<'a> {
         p
     }
 
-    #[inline(never)]
-    fn flush_raw_words(&mut self, len: usize) {
-        let count = len.min(127);
-        if self.staged + count * 16 > 2048 {
-            self.drain_stage();
-        }
-        let c1 = 0x0101_0101_0101_0101u64;
-        let mut pos = self.staged;
-        for &full in &self.raw[..count] {
-            if (((!full).wrapping_sub(c1)) & full & (c1 << 7)) == 0 {
-                let s = pos & 2047;
-                self.stage[s..s + 8].copy_from_slice(&full.to_be_bytes());
-                pos += 8;
-            } else {
-                pos = Self::stage_u64_stuffed(&mut self.stage, pos, full);
-            }
-        }
-        self.staged = pos;
-    }
-
     #[inline(always)]
-    fn flush_u32_regs(&mut self, buf: u64, bits: &mut u8) {
+    fn flush_u32_regs(&mut self, buf: u64, bits: &mut u8) -> Result<()> {
         *bits -= 32;
         let word = (buf >> *bits) as u32;
         if (((!word).wrapping_sub(0x0101_0101)) & word & 0x8080_8080) == 0 {
             if self.staged + 4 > 2048 {
-                self.drain_stage();
+                self.drain_stage()?;
             }
             let pos = self.staged & 2047;
             self.stage[pos..pos + 4].copy_from_slice(&word.to_be_bytes());
             self.staged = pos + 4;
         } else {
-            self.flush_u32_stuffed(word);
+            self.flush_u32_stuffed(word)?;
         }
+        Ok(())
     }
 
     #[inline(always)]
-    fn flush_u32(&mut self) {
+    fn flush_u32(&mut self) -> Result<()> {
         let mut bits = self.bits;
-        self.flush_u32_regs(self.buf, &mut bits);
+        self.flush_u32_regs(self.buf, &mut bits)?;
         self.bits = bits;
+        Ok(())
     }
 
     #[cold]
     #[inline(never)]
-    fn flush_u32_stuffed(&mut self, word: u32) {
+    fn flush_u32_stuffed(&mut self, word: u32) -> Result<()> {
         if self.staged + 8 > 2048 {
-            self.drain_stage();
+            self.drain_stage()?;
         }
         self.staged = Self::stage_u32_stuffed(&mut self.stage, self.staged, word);
+        Ok(())
     }
 
     #[inline(always)]
-    pub(crate) fn write_raw_bits_u32(&mut self, bits: u32, len: u8) {
+    pub(crate) fn write_raw_bits_u32(&mut self, bits: u32, len: u8) -> Result<()> {
         self.buf = (self.buf << len) | u64::from(bits);
         self.bits += len;
         if self.bits >= 32 {
-            self.flush_u32();
+            self.flush_u32()?;
         }
+        Ok(())
     }
 
     #[inline(always)]
-    pub(crate) fn write_bits_cached(&mut self, c: &mut BitWriteCache, val: u16, len: u8) {
+    pub(crate) fn write_bits_cached(
+        &mut self,
+        c: &mut BitWriteCache,
+        val: u16,
+        len: u8,
+    ) -> Result<()> {
         debug_assert!(len > 0);
         let mask = BIT_MASKS[len as usize] as u64;
         c.buf = (c.buf << len) | (u64::from(val) & mask);
         c.bits += len;
         if c.bits >= 32 {
-            self.flush_u32_regs(c.buf, &mut c.bits);
+            self.flush_u32_regs(c.buf, &mut c.bits)?;
         }
+        Ok(())
     }
 
     /// Encode one 8x8 zigzag DCT block directly with register-local bit buffer and bitmask scan.
@@ -1481,7 +1764,7 @@ impl<'a> BitWriter<'a> {
         ac_tbl: &HuffEncodeTable,
     ) -> Result<()> {
         if self.staged > 1500 {
-            self.drain_stage();
+            self.drain_stage()?;
         }
         let mut buf = c.buf;
         let mut bits = c.bits;
@@ -1629,98 +1912,97 @@ impl<'a> BitWriter<'a> {
     }
 }
 
-macro_rules! encode_row_blk_inline {
-    ($stage:expr, $out:expr, $buf:expr, $bits:expr, $pos:expr,
-     $row:expr, $b:expr, $nz:expr, $pdc:expr, $dc_t:expr, $ac_t:expr, $bad_huff:expr, $lbl:tt) => {{
-        if $pos > 1500 {
-            $pos = BitWriter::drain_stage_to(&mut $stage, $pos, $out);
+macro_rules! encode_row_blk_64 {
+    ($stage:expr, $out:expr, $max_out:expr, $buf:expr, $free:expr, $pos:expr,
+     $row:expr, $b:expr, $nz:expr, $pdc:expr, $dc_t:expr, $ac_t:expr) => {{
+        const C1: u64 = 0x0101_0101_0101_0101;
+        if $pos > 1400 {
+            $pos = BitWriter::drain_stage_to(&mut $stage, $pos, $out, $max_out)?;
         }
-        macro_rules! flush_word {
-            () => {
-                if $bits >= 32 {
-                    $bits -= 32;
-                    let word = ($buf >> $bits) as u32;
-                    if (((!word).wrapping_sub(0x0101_0101)) & word & 0x8080_8080) == 0 {
+        macro_rules! emit_64_stage {
+            ($comb:expr, $tot:expr) => {{
+                let comb: u64 = $comb;
+                let tot: i32 = i32::from($tot);
+                $free -= tot;
+                if $free >= 0 {
+                    $buf = ($buf << tot) | comb;
+                } else {
+                    let pre = tot + $free;
+                    let rem = -$free;
+                    let full = ($buf << pre) | (comb >> rem);
+                    if (((!full).wrapping_sub(C1)) & full & (C1 << 7)) == 0 {
                         let s = $pos & 2047;
-                        $stage[s..s + 4].copy_from_slice(&word.to_be_bytes());
-                        $pos += 4;
+                        $stage[s..s + 8].copy_from_slice(&full.to_be_bytes());
+                        $pos += 8;
                     } else {
-                        $pos = BitWriter::stage_u32_stuffed(&mut $stage, $pos, word);
+                        $pos = BitWriter::stage_u64_stuffed(&mut $stage, $pos, full);
                     }
+                    $buf = comb;
+                    $free += 64;
                 }
-            };
+            }};
         }
 
-        let dc = i32::from($row[0][$b & 7]);
+        let b_idx = $b & 7;
+        let dc = i32::from($row[0][b_idx]);
         let diff = dc - *$pdc;
         *$pdc = dc;
-        let (dc_cat, dc_extra) = BitWriter::cat_extra_dct_fast(diff);
-        let p_dc = $dc_t.packed[(dc_cat as usize) & 15];
-        let h_dc = p_dc as u8;
-        if h_dc == 0 {
-            $bad_huff = true;
-            break $lbl;
+        let (dc_cat, dc_extra) = BitWriter::cat_extra_dct_lut(diff);
+        let p_dc = $dc_t.packed64[dc_cat & 31];
+        let tot_dc = p_dc as u8;
+        if tot_dc == 0 {
+            return Err(err_invalid_huff());
         }
-        let comb_dc = (u64::from(p_dc >> 8) << dc_cat) | u64::from(dc_extra);
-        $buf = ($buf << (h_dc + dc_cat)) | comb_dc;
-        $bits += h_dc + dc_cat;
-        flush_word!();
+        emit_64_stage!((p_dc >> 8) | dc_extra, tot_dc);
 
-        let mut mask = $nz & !1u64;
+        let mask = $nz & !1u64;
         if mask == 0 {
-            let p_eob = $ac_t.packed[0];
+            let p_eob = $ac_t.packed64[0];
             let l_eob = p_eob as u8;
             if l_eob == 0 {
-                $bad_huff = true;
-                break $lbl;
+                return Err(err_invalid_huff());
             }
-            $buf = ($buf << l_eob) | u64::from(p_eob >> 8);
-            $bits += l_eob;
-            flush_word!();
+            emit_64_stage!(p_eob >> 8, l_eob);
+        } else if (mask >> 46) != 0 && $ac_t.has_all_run0 && mask.count_ones() >= 50 {
+            let mut st = ($buf, $free, $pos);
+            BitWriter::encode_dense_ac_64(&mut $stage, &mut st, $row, b_idx, mask, $ac_t)?;
+            $buf = st.0;
+            $free = st.1;
+            $pos = st.2;
         } else {
+            let mut m = mask;
             let mut prev_k = 1u32;
-            let has_eob = (mask & (1u64 << 63)) == 0;
-            while mask != 0 {
-                let k = mask.trailing_zeros();
+            let has_eob = (m & (1u64 << 63)) == 0;
+            while m != 0 {
+                let k = m.trailing_zeros();
                 let mut r = k - prev_k;
                 prev_k = k + 1;
-                mask &= mask - 1;
+                m &= m - 1;
                 while r >= 16 {
-                    let p_zrl = $ac_t.packed[0xF0];
+                    let p_zrl = $ac_t.packed64[0xF0];
                     let l_zrl = p_zrl as u8;
                     if l_zrl == 0 {
-                        $bad_huff = true;
-                        break $lbl;
+                        return Err(err_invalid_huff());
                     }
-                    $buf = ($buf << l_zrl) | u64::from(p_zrl >> 8);
-                    $bits += l_zrl;
-                    flush_word!();
+                    emit_64_stage!(p_zrl >> 8, l_zrl);
                     r -= 16;
                 }
-                let coef = i32::from($row[(k as usize) & 63][$b & 7]);
-                let (ac_cat, ac_extra) = BitWriter::cat_extra_dct_fast(coef);
-                let p_ac = $ac_t.packed[(((r as usize) & 15) << 4) | (usize::from(ac_cat) & 15)];
-                let h_ac = p_ac as u8;
-                if h_ac == 0 {
-                    $bad_huff = true;
-                    break $lbl;
+                let coef = i32::from($row[(k as usize) & 63][b_idx]);
+                let (ac_cat, ac_extra) = BitWriter::cat_extra_dct_lut(coef);
+                let p_ac = $ac_t.packed64[(((r as usize & 15) << 4) | ac_cat) & 255];
+                let tot_ac = p_ac as u8;
+                if tot_ac == 0 {
+                    return Err(err_invalid_huff());
                 }
-                let comb_ac = (u64::from(p_ac >> 8) << ac_cat) | u64::from(ac_extra);
-                let tot = h_ac + ac_cat;
-                $buf = ($buf << tot) | comb_ac;
-                $bits += tot;
-                flush_word!();
+                emit_64_stage!((p_ac >> 8) | ac_extra, tot_ac);
             }
             if has_eob {
-                let p_eob = $ac_t.packed[0];
+                let p_eob = $ac_t.packed64[0];
                 let l_eob = p_eob as u8;
                 if l_eob == 0 {
-                    $bad_huff = true;
-                    break $lbl;
+                    return Err(err_invalid_huff());
                 }
-                $buf = ($buf << l_eob) | u64::from(p_eob >> 8);
-                $bits += l_eob;
-                flush_word!();
+                emit_64_stage!(p_eob >> 8, l_eob);
             }
         }
     }};
@@ -1728,9 +2010,9 @@ macro_rules! encode_row_blk_inline {
 
 impl BitWriter<'_> {
     #[inline(always)]
-    fn normalize_cache_32(&mut self, c: &mut BitWriteCache) {
+    fn normalize_cache_32(&mut self, c: &mut BitWriteCache) -> Result<()> {
         if self.staged > 1500 {
-            self.drain_stage();
+            self.drain_stage()?;
         }
         let mut rem = self.bits;
         let buf = self.buf;
@@ -1755,6 +2037,95 @@ impl BitWriter<'_> {
         self.bits = rem;
         c.buf = masked;
         c.bits = rem;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn encode_dense_ac_64(
+        stage: &mut [u8; 2064],
+        state: &mut (u64, i32, usize),
+        row: &[[i16; 8]; 64],
+        b_idx: usize,
+        mask: u64,
+        ac_tbl: &HuffEncodeTable,
+    ) -> Result<()> {
+        const C1: u64 = 0x0101_0101_0101_0101;
+        let (mut buf, mut free, mut pos) = *state;
+        debug_assert!(pos <= 1450);
+        macro_rules! emit_64_stage {
+            ($comb:expr, $tot:expr) => {{
+                let comb: u64 = $comb;
+                let tot: i32 = i32::from($tot);
+                free -= tot;
+                if free >= 0 {
+                    buf = (buf << tot) | comb;
+                } else {
+                    let pre = tot + free;
+                    let rem = -free;
+                    let full = (buf << pre) | (comb >> rem);
+                    if (((!full).wrapping_sub(C1)) & full & (C1 << 7)) == 0 {
+                        let s = pos & 2047;
+                        stage[s..s + 8].copy_from_slice(&full.to_be_bytes());
+                        pos += 8;
+                    } else {
+                        pos = Self::stage_u64_stuffed(stage, pos, full);
+                    }
+                    buf = comb;
+                    free += 64;
+                }
+            }};
+        }
+
+        let has_eob = (mask & (1u64 << 63)) == 0;
+        let mut rem = mask >> 1;
+        let mut k = 1usize;
+        while rem != 0 {
+            if (rem & 1) == 0 {
+                let zeros = rem.trailing_zeros();
+                k += zeros as usize;
+                rem >>= zeros;
+                let coef = i32::from(row[k & 63][b_idx]);
+                let (ac_cat, ac_extra) = Self::cat_extra_dct_lut(coef);
+                let p_ac = ac_tbl.packed64[(((zeros as usize & 15) << 4) | ac_cat) & 255];
+                let tot_ac = p_ac as u8;
+                if tot_ac == 0 {
+                    return Err(err_invalid_huff());
+                }
+                emit_64_stage!((p_ac >> 8) | ac_extra, tot_ac);
+                k += 1;
+                rem >>= 1;
+            } else {
+                let ones = (!rem).trailing_zeros() as usize;
+                let end = (k + ones).min(64);
+                while k < end {
+                    let coef = i32::from(row[k & 63][b_idx]);
+                    debug_assert_ne!(coef, 0);
+                    let (comb, tot_ac) = if ((coef + 1024) as u32) < 2048 {
+                        let p = ac_tbl.run0_lut[(coef + 1024) as usize];
+                        (u64::from(p >> 5), (p & 31) as u8)
+                    } else {
+                        let (comb, tot_ac) = Self::run0_slow(ac_tbl, coef);
+                        if tot_ac == 0 {
+                            return Err(err_invalid_huff());
+                        }
+                        (comb, tot_ac)
+                    };
+                    emit_64_stage!(comb, tot_ac);
+                    k += 1;
+                }
+                rem >>= ones;
+            }
+        }
+        if has_eob {
+            let p_eob = ac_tbl.packed64[0];
+            let l_eob = p_eob as u8;
+            if l_eob == 0 {
+                return Err(err_invalid_huff());
+            }
+            emit_64_stage!(p_eob >> 8, l_eob);
+        }
+        *state = (buf, free, pos);
+        Ok(())
     }
 
     /// Encode `count` (`1..=8`) single-component blocks from row-major batch8 output.
@@ -1771,44 +2142,113 @@ impl BitWriter<'_> {
         ac_tbl: &HuffEncodeTable,
     ) -> Result<()> {
         let mut buf = c.buf;
-        let mut bits = c.bits;
+        let mut free: i32 = 64 - i32::from(c.bits);
         let mut pos = self.staged;
+        if pos > 1400 {
+            pos = Self::drain_stage_to(&mut self.stage, pos, self.out, self.max_out_len)?;
+        }
         let mut dc0 = *prev_dc;
-        let mut bad_huff = false;
-        'mcu: for (k, &nz) in m_y.iter().enumerate().take(count) {
-            encode_row_blk_inline!(
-                self.stage, self.out, buf, bits, pos, y, k, nz, &mut dc0, dc_tbl, ac_tbl,
-                bad_huff, 'mcu
+        for (b, nz) in m_y.iter().copied().enumerate().take(count.min(8)) {
+            encode_row_blk_64!(
+                self.stage,
+                self.out,
+                self.max_out_len,
+                buf,
+                free,
+                pos,
+                y,
+                b,
+                nz,
+                &mut dc0,
+                dc_tbl,
+                ac_tbl
             );
         }
         *prev_dc = dc0;
-        c.buf = buf;
-        c.bits = bits;
+        self.buf = buf;
+        self.bits = (64 - free) as u8;
         self.staged = pos;
-        if bad_huff {
-            return Err(err_invalid_huff());
-        }
-        Ok(())
+        self.normalize_cache_32(c)
     }
 
-    /// Shared inner block encoder for row-major batch8 MCU loops (`64`-bit split staging buffer).
-    ///
-    /// Keeps `buf`, `free`, `pos`, and `dcs` in registers across all blocks in the MCU chunk.
-    #[inline(always)]
-    fn encode_row_slots_64(
-        &mut self,
-        c: &mut BitWriteCache,
-        slots: &[(&[[i16; 8]; 64], u64, usize, usize)],
-        dcs: &mut [i32; 3],
-        dc_tbls: [&HuffEncodeTable; 3],
-        ac_tbls: [&HuffEncodeTable; 3],
-    ) -> Result<()> {
-        let mut buf = c.buf;
-        let mut free: i32 = 64 - i32::from(c.bits);
-        let mut rw = 0usize;
-        let mut bad_huff = false;
+    #[cold]
+    #[inline(never)]
+    fn stage_self_u64_stuffed(&mut self, pos: usize, word: u64) -> usize {
+        Self::stage_u64_stuffed(&mut self.stage, pos, word)
+    }
 
-        macro_rules! emit_64_row {
+    #[cold]
+    #[inline(never)]
+    fn drain_self_stage(&mut self, pos: usize) -> Result<usize> {
+        Self::drain_stage_to(&mut self.stage, pos, self.out, self.max_out_len)
+    }
+
+    #[cold]
+    #[inline(never)]
+    const fn blk_stage_err(err: u64) -> JpegError {
+        if (err & (1u64 << 33)) != 0 {
+            JpegError::LimitExceeded("output memory allocation failed")
+        } else {
+            err_invalid_huff()
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_zrl_stage(&mut self, r: u32, ac_tbl: &HuffEncodeTable) -> u32 {
+        const C1: u64 = 0x0101_0101_0101_0101;
+        let mut buf = self.buf;
+        let mut free = 64 - i32::from(self.bits);
+        let mut pos = self.staged;
+        let mut rem_r = r;
+        let p_zrl = ac_tbl.packed64[0xF0];
+        let l_zrl = p_zrl as u8;
+        if l_zrl == 0 {
+            return u32::MAX;
+        }
+        let comb = p_zrl >> 8;
+        let tot = i32::from(l_zrl);
+        while rem_r >= 16 {
+            free -= tot;
+            if free >= 0 {
+                buf = (buf << tot) | comb;
+            } else {
+                let pre = tot + free;
+                let rem = -free;
+                let full = (buf << pre) | (comb >> rem);
+                if (((!full).wrapping_sub(C1)) & full & (C1 << 7)) == 0 {
+                    let s = pos & 2047;
+                    self.stage[s..s + 8].copy_from_slice(&full.to_be_bytes());
+                    pos += 8;
+                } else {
+                    pos = self.stage_self_u64_stuffed(pos, full);
+                }
+                buf = comb;
+                free += 64;
+            }
+            rem_r -= 16;
+        }
+        self.buf = buf;
+        self.bits = (64 - free) as u8;
+        self.staged = pos;
+        rem_r
+    }
+
+    /// Dense (`<= 5` zeros) AC block encoder reading/writing `(buf, bits, staged)` on `self`.
+    /// Note `<= 5` zeros guarantees run-length `r <= 5 < 16`, so no `ZRL` (`0xF0`) can occur.
+    #[inline(never)]
+    fn encode_dense_ac_stage(
+        &mut self,
+        row: &[[i16; 8]; 64],
+        mask: u64,
+        b_idx: usize,
+        ac_tbl: &HuffEncodeTable,
+    ) -> bool {
+        const C1: u64 = 0x0101_0101_0101_0101;
+        let mut buf = self.buf;
+        let mut free = 64 - i32::from(self.bits);
+        let mut pos = self.staged;
+        macro_rules! emit_64_stage {
             ($comb:expr, $tot:expr) => {{
                 let comb: u64 = $comb;
                 let tot: i32 = i32::from($tot);
@@ -1819,94 +2259,207 @@ impl BitWriter<'_> {
                     let pre = tot + free;
                     let rem = -free;
                     let full = (buf << pre) | (comb >> rem);
-                    self.raw[rw & 127] = full;
-                    rw += 1;
+                    if (((!full).wrapping_sub(C1)) & full & (C1 << 7)) == 0 {
+                        let s = pos & 2047;
+                        self.stage[s..s + 8].copy_from_slice(&full.to_be_bytes());
+                        pos += 8;
+                    } else {
+                        pos = self.stage_self_u64_stuffed(pos, full);
+                    }
                     buf = comb;
                     free += 64;
                 }
             }};
         }
 
-        'slots: for &(row, nz, b, ci) in slots {
-            let dc_tbl = dc_tbls[ci];
-            let ac_tbl = ac_tbls[ci];
-            let b_idx = b & 7;
-            let dc = i32::from(row[0][b_idx]);
-            let diff = dc - dcs[ci];
-            dcs[ci] = dc;
-            let (dc_cat, dc_extra) = Self::cat_extra_dct_fast(diff);
-            let p_dc = dc_tbl.packed64.get(dc_cat as usize).copied().unwrap_or(0);
-            let tot_dc = p_dc as u8;
-            if tot_dc == 0 {
-                bad_huff = true;
-                break 'slots;
-            }
-            emit_64_row!((p_dc >> 8) | u64::from(dc_extra), tot_dc);
-
-            let mut mask = nz & !1u64;
-            if mask == 0 {
-                let p_eob = ac_tbl.packed64[0];
-                let l_eob = p_eob as u8;
-                if l_eob == 0 {
-                    bad_huff = true;
-                    break 'slots;
+        let has_eob = (mask & (1u64 << 63)) == 0;
+        let mut rem = mask >> 1;
+        let mut k = 1usize;
+        while rem != 0 {
+            if (rem & 1) == 0 {
+                let zeros = rem.trailing_zeros();
+                k += zeros as usize;
+                rem >>= zeros;
+                let coef = i32::from(row[k & 63][b_idx]);
+                let (ac_cat, ac_extra) = Self::cat_extra_dct_lut(coef);
+                let p_ac = ac_tbl.packed64[(((zeros as usize & 15) << 4) | ac_cat) & 255];
+                let tot_ac = p_ac as u8;
+                if tot_ac == 0 {
+                    return false;
                 }
-                emit_64_row!(p_eob >> 8, l_eob);
+                emit_64_stage!((p_ac >> 8) | ac_extra, tot_ac);
+                k += 1;
+                rem >>= 1;
             } else {
-                let mut prev_k = 1u32;
-                let has_eob = (mask & (1u64 << 63)) == 0;
-                while mask != 0 {
-                    let k = mask.trailing_zeros();
-                    let mut r = k - prev_k;
-                    prev_k = k + 1;
-                    mask &= mask - 1;
-                    while r >= 16 {
-                        let p_zrl = ac_tbl.packed64[0xF0];
-                        let l_zrl = p_zrl as u8;
-                        if l_zrl == 0 {
-                            bad_huff = true;
-                            break 'slots;
+                let ones = (!rem).trailing_zeros() as usize;
+                let end = (k + ones).min(64);
+                while k < end {
+                    let coef = i32::from(row[k & 63][b_idx]);
+                    debug_assert_ne!(coef, 0);
+                    let (comb, tot_ac) = if ((coef + 1024) as u32) < 2048 {
+                        let p = ac_tbl.run0_lut[(coef + 1024) as usize];
+                        (u64::from(p >> 5), (p & 31) as u8)
+                    } else {
+                        let (comb, tot_ac) = Self::run0_slow(ac_tbl, coef);
+                        if tot_ac == 0 {
+                            return false;
                         }
-                        emit_64_row!(p_zrl >> 8, l_zrl);
-                        r -= 16;
-                    }
-                    let coef = i32::from(row[(k as usize) & 63][b_idx]);
-                    let (ac_cat, ac_extra) = Self::cat_extra_dct_fast(coef);
-                    let p_ac =
-                        ac_tbl.packed64[(((r as usize) & 15) << 4) | (usize::from(ac_cat) & 15)];
-                    let tot_ac = p_ac as u8;
-                    if tot_ac == 0 {
-                        bad_huff = true;
-                        break 'slots;
-                    }
-                    emit_64_row!((p_ac >> 8) | u64::from(ac_extra), tot_ac);
+                        (comb, tot_ac)
+                    };
+                    emit_64_stage!(comb, tot_ac);
+                    k += 1;
                 }
-                if has_eob {
-                    let p_eob = ac_tbl.packed64[0];
-                    let l_eob = p_eob as u8;
-                    if l_eob == 0 {
-                        bad_huff = true;
-                        break 'slots;
-                    }
-                    emit_64_row!(p_eob >> 8, l_eob);
-                }
-            }
-            if rw > 95 {
-                self.flush_raw_words(rw);
-                rw = 0;
+                rem >>= ones;
             }
         }
-
-        if rw > 0 {
-            self.flush_raw_words(rw);
+        if has_eob {
+            let p_eob = ac_tbl.packed64[0];
+            let l_eob = p_eob as u8;
+            if l_eob == 0 {
+                return false;
+            }
+            emit_64_stage!(p_eob >> 8, l_eob);
         }
         self.buf = buf;
         self.bits = (64 - free) as u8;
-        self.normalize_cache_32(c);
-        if bad_huff {
-            return Err(err_invalid_huff());
+        self.staged = pos;
+        true
+    }
+
+    /// Encode one 8x8 DCT block directly into `self.stage` using a 6-register-argument ABI.
+    /// Returns `(cur_dc as u32) as u64` on success, or `1u64 << 32` on missing Huffman symbol.
+    #[inline(never)]
+    fn encode_blk_to_stage(
+        &mut self,
+        row: &[[i16; 8]; 64],
+        nz: u64,
+        b_dc: i64,
+        dc_tbl: &HuffEncodeTable,
+        ac_tbl: &HuffEncodeTable,
+    ) -> u64 {
+        const C1: u64 = 0x0101_0101_0101_0101;
+        const ERR_SENTINEL: u64 = 1u64 << 32;
+        const ERR_LIMIT: u64 = 1u64 << 33;
+        let mut buf = self.buf;
+        let mut free = 64 - i32::from(self.bits);
+        let mut pos = self.staged;
+        if pos > 1400 {
+            match self.drain_self_stage(pos) {
+                Ok(p) => pos = p,
+                Err(_) => return ERR_LIMIT,
+            }
         }
-        Ok(())
+        macro_rules! emit_64_stage {
+            ($comb:expr, $tot:expr) => {{
+                let comb: u64 = $comb;
+                let tot: i32 = i32::from($tot);
+                free -= tot;
+                if free >= 0 {
+                    buf = (buf << tot) | comb;
+                } else {
+                    let pre = tot + free;
+                    let rem = -free;
+                    let full = (buf << pre) | (comb >> rem);
+                    if (((!full).wrapping_sub(C1)) & full & (C1 << 7)) == 0 {
+                        let s = pos & 2047;
+                        self.stage[s..s + 8].copy_from_slice(&full.to_be_bytes());
+                        pos += 8;
+                    } else {
+                        pos = self.stage_self_u64_stuffed(pos, full);
+                    }
+                    buf = comb;
+                    free += 64;
+                }
+            }};
+        }
+
+        let b_idx = (b_dc as usize) & 7;
+        let prev_dc = (b_dc >> 3) as i32;
+        let cur_dc = i32::from(row[0][b_idx]);
+        let diff = cur_dc - prev_dc;
+        let (dc_cat, dc_extra) = Self::cat_extra_dct_lut(diff);
+        let p_dc = dc_tbl.packed64[dc_cat & 31];
+        let tot_dc = p_dc as u8;
+        if tot_dc == 0 {
+            return ERR_SENTINEL;
+        }
+        emit_64_stage!((p_dc >> 8) | dc_extra, tot_dc);
+
+        let mask = nz & !1u64;
+        if mask == 0 {
+            let p_eob = ac_tbl.packed64[0];
+            let l_eob = p_eob as u8;
+            if l_eob == 0 {
+                return ERR_SENTINEL;
+            }
+            emit_64_stage!(p_eob >> 8, l_eob);
+        } else if ac_tbl.has_all_run0 && {
+            // Fast dense check: true iff bits 1..=63 have <= 5 zeros (>= 58 non-zeros),
+            // avoiding SWAR popcount and mid-distribution branch misprediction on q90 noise.
+            let mut z = (!mask) & !1u64;
+            z &= z.wrapping_sub(1);
+            z &= z.wrapping_sub(1);
+            z &= z.wrapping_sub(1);
+            z &= z.wrapping_sub(1);
+            z &= z.wrapping_sub(1);
+            z == 0
+        } {
+            self.buf = buf;
+            self.bits = (64 - free) as u8;
+            self.staged = pos;
+            if !self.encode_dense_ac_stage(row, mask, b_idx, ac_tbl) {
+                return ERR_SENTINEL;
+            }
+            return u64::from(cur_dc as u32);
+        } else {
+            let mut m = mask;
+            let mut prev_k = 1u32;
+            let has_eob = (m & (1u64 << 63)) == 0;
+            while m != 0 {
+                let k = m.trailing_zeros();
+                let mut r = k - prev_k;
+                prev_k = k + 1;
+                m &= m - 1;
+                if r >= 16 {
+                    self.buf = buf;
+                    self.bits = (64 - free) as u8;
+                    self.staged = pos;
+                    r = self.emit_zrl_stage(r, ac_tbl);
+                    if r == u32::MAX {
+                        return ERR_SENTINEL;
+                    }
+                    buf = self.buf;
+                    free = 64 - i32::from(self.bits);
+                    pos = self.staged;
+                }
+                let coef = i32::from(row[(k as usize) & 63][b_idx]);
+                let (ac_cat, ac_extra) = Self::cat_extra_dct_lut(coef);
+                let p_ac = ac_tbl.packed64[(((r as usize & 15) << 4) | ac_cat) & 255];
+                let tot_ac = p_ac as u8;
+                if tot_ac == 0 {
+                    return ERR_SENTINEL;
+                }
+                emit_64_stage!((p_ac >> 8) | ac_extra, tot_ac);
+            }
+            if has_eob {
+                let p_eob = ac_tbl.packed64[0];
+                let l_eob = p_eob as u8;
+                if l_eob == 0 {
+                    return ERR_SENTINEL;
+                }
+                emit_64_stage!(p_eob >> 8, l_eob);
+            }
+        }
+
+        self.buf = buf;
+        self.bits = (64 - free) as u8;
+        self.staged = pos;
+        u64::from(cur_dc as u32)
+    }
+
+    #[inline(always)]
+    fn pack_b_dc(dc: i32, b: usize) -> i64 {
+        (i64::from(dc) << 3) | (b as i64 & 7)
     }
 
     /// Encode `count` (`1..=8`) horizontally adjacent 4:2:0 MCUs directly from row-major batch8 output.
@@ -1928,28 +2481,76 @@ impl BitWriter<'_> {
         dc_tbls: [&HuffEncodeTable; 3],
         ac_tbls: [&HuffEncodeTable; 3],
     ) -> Result<()> {
-        let mut slots = [(cb, 0u64, 0usize, 0usize); 48];
-        let mut n = 0usize;
-        for k in 0..count {
+        self.buf = c.buf;
+        self.bits = c.bits;
+        let mut dc0 = prev_dc[0];
+        let mut dc1 = prev_dc[1];
+        let mut dc2 = prev_dc[2];
+        let mut err = 0u64;
+        let n = count.min(8);
+        for k in 0..n {
             let (yt, yb, mt, mb, bi) = if k < 4 {
                 (y_top.0, y_bot.0, m_y_top.0, m_y_bot.0, k * 2)
             } else {
                 (y_top.1, y_bot.1, m_y_top.1, m_y_bot.1, (k - 4) * 2)
             };
-            slots[n] = (yt, mt[bi], bi, 0);
-            slots[n + 1] = (yt, mt[bi + 1], bi + 1, 0);
-            slots[n + 2] = (yb, mb[bi], bi, 0);
-            slots[n + 3] = (yb, mb[bi + 1], bi + 1, 0);
-            slots[n + 4] = (cb, m_cb[k & 7], k, 1);
-            slots[n + 5] = (cr, m_cr[k & 7], k, 2);
-            n += 6;
+            let r0 = self.encode_blk_to_stage(
+                yt,
+                mt[bi],
+                Self::pack_b_dc(dc0, bi),
+                dc_tbls[0],
+                ac_tbls[0],
+            );
+            dc0 = r0 as i32;
+            let r1 = self.encode_blk_to_stage(
+                yt,
+                mt[bi + 1],
+                Self::pack_b_dc(dc0, bi + 1),
+                dc_tbls[0],
+                ac_tbls[0],
+            );
+            dc0 = r1 as i32;
+            let r2 = self.encode_blk_to_stage(
+                yb,
+                mb[bi],
+                Self::pack_b_dc(dc0, bi),
+                dc_tbls[0],
+                ac_tbls[0],
+            );
+            dc0 = r2 as i32;
+            let r3 = self.encode_blk_to_stage(
+                yb,
+                mb[bi + 1],
+                Self::pack_b_dc(dc0, bi + 1),
+                dc_tbls[0],
+                ac_tbls[0],
+            );
+            dc0 = r3 as i32;
+            let r4 = self.encode_blk_to_stage(
+                cb,
+                m_cb[k & 7],
+                Self::pack_b_dc(dc1, k),
+                dc_tbls[1],
+                ac_tbls[1],
+            );
+            dc1 = r4 as i32;
+            let r5 = self.encode_blk_to_stage(
+                cr,
+                m_cr[k & 7],
+                Self::pack_b_dc(dc2, k),
+                dc_tbls[2],
+                ac_tbls[2],
+            );
+            dc2 = r5 as i32;
+            err |= r0 | r1 | r2 | r3 | r4 | r5;
         }
-        let mut dcs = [prev_dc[0], prev_dc[1], prev_dc[2]];
-        let res = self.encode_row_slots_64(c, &slots[..n], &mut dcs, dc_tbls, ac_tbls);
-        prev_dc[0] = dcs[0];
-        prev_dc[1] = dcs[1];
-        prev_dc[2] = dcs[2];
-        res
+        prev_dc[0] = dc0;
+        prev_dc[1] = dc1;
+        prev_dc[2] = dc2;
+        if (err >> 32) != 0 {
+            return Err(Self::blk_stage_err(err));
+        }
+        self.normalize_cache_32(c)
     }
 
     /// Encode `count` (`1..=8`) horizontally adjacent 4:2:2 MCUs directly from row-major batch8 output.
@@ -1971,26 +2572,60 @@ impl BitWriter<'_> {
         dc_tbls: [&HuffEncodeTable; 3],
         ac_tbls: [&HuffEncodeTable; 3],
     ) -> Result<()> {
-        let mut slots = [(cb, 0u64, 0usize, 0usize); 32];
-        let mut n = 0usize;
-        for k in 0..count {
+        self.buf = c.buf;
+        self.bits = c.bits;
+        let mut dc0 = prev_dc[0];
+        let mut dc1 = prev_dc[1];
+        let mut dc2 = prev_dc[2];
+        let mut err = 0u64;
+        let n = count.min(8);
+        for k in 0..n {
             let (ys, ms, bi) = if k < 4 {
                 (y0, m_y0, k * 2)
             } else {
                 (y1, m_y1, (k - 4) * 2)
             };
-            slots[n] = (ys, ms[bi], bi, 0);
-            slots[n + 1] = (ys, ms[bi + 1], bi + 1, 0);
-            slots[n + 2] = (cb, m_cb[k & 7], k, 1);
-            slots[n + 3] = (cr, m_cr[k & 7], k, 2);
-            n += 4;
+            let r0 = self.encode_blk_to_stage(
+                ys,
+                ms[bi],
+                Self::pack_b_dc(dc0, bi),
+                dc_tbls[0],
+                ac_tbls[0],
+            );
+            dc0 = r0 as i32;
+            let r1 = self.encode_blk_to_stage(
+                ys,
+                ms[bi + 1],
+                Self::pack_b_dc(dc0, bi + 1),
+                dc_tbls[0],
+                ac_tbls[0],
+            );
+            dc0 = r1 as i32;
+            let r2 = self.encode_blk_to_stage(
+                cb,
+                m_cb[k & 7],
+                Self::pack_b_dc(dc1, k),
+                dc_tbls[1],
+                ac_tbls[1],
+            );
+            dc1 = r2 as i32;
+            let r3 = self.encode_blk_to_stage(
+                cr,
+                m_cr[k & 7],
+                Self::pack_b_dc(dc2, k),
+                dc_tbls[2],
+                ac_tbls[2],
+            );
+            dc2 = r3 as i32;
+            err |= r0 | r1 | r2 | r3;
         }
-        let mut dcs = [prev_dc[0], prev_dc[1], prev_dc[2]];
-        let res = self.encode_row_slots_64(c, &slots[..n], &mut dcs, dc_tbls, ac_tbls);
-        prev_dc[0] = dcs[0];
-        prev_dc[1] = dcs[1];
-        prev_dc[2] = dcs[2];
-        res
+        prev_dc[0] = dc0;
+        prev_dc[1] = dc1;
+        prev_dc[2] = dc2;
+        if (err >> 32) != 0 {
+            return Err(Self::blk_stage_err(err));
+        }
+        self.normalize_cache_32(c)
     }
 
     /// Encode `count` (`1..=8`) horizontally adjacent 4:4:0 MCUs directly from row-major batch8 output.
@@ -2012,21 +2647,56 @@ impl BitWriter<'_> {
         dc_tbls: [&HuffEncodeTable; 3],
         ac_tbls: [&HuffEncodeTable; 3],
     ) -> Result<()> {
-        let mut slots = [(cb, 0u64, 0usize, 0usize); 32];
-        let mut n = 0usize;
-        for k in 0..count {
-            slots[n] = (y_top, m_yt[k & 7], k, 0);
-            slots[n + 1] = (y_bot, m_yb[k & 7], k, 0);
-            slots[n + 2] = (cb, m_cb[k & 7], k, 1);
-            slots[n + 3] = (cr, m_cr[k & 7], k, 2);
-            n += 4;
+        self.buf = c.buf;
+        self.bits = c.bits;
+        let mut dc0 = prev_dc[0];
+        let mut dc1 = prev_dc[1];
+        let mut dc2 = prev_dc[2];
+        let mut err = 0u64;
+        let n = count.min(8);
+        for k in 0..n {
+            let kb = k & 7;
+            let r0 = self.encode_blk_to_stage(
+                y_top,
+                m_yt[kb],
+                Self::pack_b_dc(dc0, k),
+                dc_tbls[0],
+                ac_tbls[0],
+            );
+            dc0 = r0 as i32;
+            let r1 = self.encode_blk_to_stage(
+                y_bot,
+                m_yb[kb],
+                Self::pack_b_dc(dc0, k),
+                dc_tbls[0],
+                ac_tbls[0],
+            );
+            dc0 = r1 as i32;
+            let r2 = self.encode_blk_to_stage(
+                cb,
+                m_cb[kb],
+                Self::pack_b_dc(dc1, k),
+                dc_tbls[1],
+                ac_tbls[1],
+            );
+            dc1 = r2 as i32;
+            let r3 = self.encode_blk_to_stage(
+                cr,
+                m_cr[kb],
+                Self::pack_b_dc(dc2, k),
+                dc_tbls[2],
+                ac_tbls[2],
+            );
+            dc2 = r3 as i32;
+            err |= r0 | r1 | r2 | r3;
         }
-        let mut dcs = [prev_dc[0], prev_dc[1], prev_dc[2]];
-        let res = self.encode_row_slots_64(c, &slots[..n], &mut dcs, dc_tbls, ac_tbls);
-        prev_dc[0] = dcs[0];
-        prev_dc[1] = dcs[1];
-        prev_dc[2] = dcs[2];
-        res
+        prev_dc[0] = dc0;
+        prev_dc[1] = dc1;
+        prev_dc[2] = dc2;
+        if (err >> 32) != 0 {
+            return Err(Self::blk_stage_err(err));
+        }
+        self.normalize_cache_32(c)
     }
 
     /// Encode `count` (`1..=8`) horizontally adjacent 4:4:4 MCUs directly from row-major batch8 output.
@@ -2046,23 +2716,52 @@ impl BitWriter<'_> {
         dc_tbls: [&HuffEncodeTable; 3],
         ac_tbls: [&HuffEncodeTable; 3],
     ) -> Result<()> {
-        let mut slots = [(cb, 0u64, 0usize, 0usize); 24];
-        let mut n = 0usize;
-        for k in 0..count {
-            slots[n] = (y, m_y[k & 7], k, 0);
-            slots[n + 1] = (cb, m_cb[k & 7], k, 1);
-            slots[n + 2] = (cr, m_cr[k & 7], k, 2);
-            n += 3;
+        self.buf = c.buf;
+        self.bits = c.bits;
+        let mut dc0 = prev_dc[0];
+        let mut dc1 = prev_dc[1];
+        let mut dc2 = prev_dc[2];
+        let mut err = 0u64;
+        let n = count.min(8);
+        for k in 0..n {
+            let kb = k & 7;
+            let r0 = self.encode_blk_to_stage(
+                y,
+                m_y[kb],
+                Self::pack_b_dc(dc0, k),
+                dc_tbls[0],
+                ac_tbls[0],
+            );
+            dc0 = r0 as i32;
+            let r1 = self.encode_blk_to_stage(
+                cb,
+                m_cb[kb],
+                Self::pack_b_dc(dc1, k),
+                dc_tbls[1],
+                ac_tbls[1],
+            );
+            dc1 = r1 as i32;
+            let r2 = self.encode_blk_to_stage(
+                cr,
+                m_cr[kb],
+                Self::pack_b_dc(dc2, k),
+                dc_tbls[2],
+                ac_tbls[2],
+            );
+            dc2 = r2 as i32;
+            err |= r0 | r1 | r2;
         }
-        let mut dcs = [prev_dc[0], prev_dc[1], prev_dc[2]];
-        let res = self.encode_row_slots_64(c, &slots[..n], &mut dcs, dc_tbls, ac_tbls);
-        prev_dc[0] = dcs[0];
-        prev_dc[1] = dcs[1];
-        prev_dc[2] = dcs[2];
-        res
+        prev_dc[0] = dc0;
+        prev_dc[1] = dc1;
+        prev_dc[2] = dc2;
+        if (err >> 32) != 0 {
+            return Err(Self::blk_stage_err(err));
+        }
+        self.normalize_cache_32(c)
     }
 
     /// Encode a complete progressive AC-first scan (`ah == 0`) using register-resident bit staging.
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_prog_ac_first_scan(
         &mut self,
@@ -2110,6 +2809,7 @@ impl BitWriter<'_> {
         }
     }
 
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn write_prog_ac_first_scan_impl<const CACHED: bool>(
         &mut self,
@@ -2147,7 +2847,7 @@ impl BitWriter<'_> {
                 if bits >= 32 {
                     if pos > 1900 {
                         self.staged = pos;
-                        self.drain_stage();
+                        self.drain_stage()?;
                         pos = 0;
                     }
                     bits -= 32;
@@ -2200,7 +2900,7 @@ impl BitWriter<'_> {
             };
             for bx in 0..active_bw {
                 let mut mask = if CACHED {
-                    mask_row[bx]
+                    mask_row[bx] & band_mask
                 } else {
                     nz_mask_thresh_64(&blk_row[bx], al) & band_mask
                 };
@@ -2242,7 +2942,7 @@ impl BitWriter<'_> {
                     self.buf = buf;
                     self.bits = bits;
                     self.staged = pos;
-                    self.emit_restart(rst_num);
+                    self.emit_restart(rst_num)?;
                     buf = self.buf;
                     bits = self.bits;
                     pos = self.staged;
@@ -2259,11 +2959,11 @@ impl BitWriter<'_> {
         self.buf = buf;
         self.bits = bits;
         self.staged = pos;
-        self.flush_ones();
-        Ok(())
+        self.flush_ones()
     }
 
     /// Encode a complete progressive AC refinement scan (`ah > 0`) with register-local staging.
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_prog_ac_refine_scan(
         &mut self,
@@ -2278,6 +2978,7 @@ impl BitWriter<'_> {
         max_eob: usize,
         tbl: &HuffEncodeTable,
         cached_masks: Option<&[(u64, u64)]>,
+        eob_refine_bits: &mut Vec<(u64, u8)>,
     ) -> Result<()> {
         let total_mcus = active_bw * active_bh;
         if let Some(masks) = cached_masks.filter(|m| m.len() >= total_mcus) {
@@ -2293,6 +2994,7 @@ impl BitWriter<'_> {
                 max_eob,
                 tbl,
                 masks,
+                eob_refine_bits,
             )
         } else {
             self.write_prog_ac_refine_scan_impl::<false>(
@@ -2307,10 +3009,12 @@ impl BitWriter<'_> {
                 max_eob,
                 tbl,
                 &[],
+                eob_refine_bits,
             )
         }
     }
 
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn write_prog_ac_refine_scan_impl<const CACHED: bool>(
         &mut self,
@@ -2325,6 +3029,7 @@ impl BitWriter<'_> {
         max_eob: usize,
         tbl: &HuffEncodeTable,
         cached_masks: &[(u64, u64)],
+        eob_refine_bits: &mut Vec<(u64, u8)>,
     ) -> Result<()> {
         let total_mcus = active_bw * active_bh;
         let ri = usize::from(restart_interval);
@@ -2339,7 +3044,7 @@ impl BitWriter<'_> {
         let mut bits = self.bits;
         let mut pos = self.staged;
         let mut eobrun = 0usize;
-        let mut eob_refine_bits: Vec<(u64, u8)> = Vec::with_capacity(256);
+        eob_refine_bits.clear();
         let mut mcu_idx = 0usize;
         let mut rst_num = 0u8;
 
@@ -2348,7 +3053,7 @@ impl BitWriter<'_> {
                 if bits >= 32 {
                     if pos > 1900 {
                         self.staged = pos;
-                        self.drain_stage();
+                        self.drain_stage()?;
                         pos = 0;
                     }
                     bits -= 32;
@@ -2407,7 +3112,7 @@ impl BitWriter<'_> {
                     let n_bits = (usize::BITS - eobrun.leading_zeros() - 1) as u8;
                     let extra = (eobrun - (1usize << n_bits)) as u16;
                     emit_huff_extra!(n_bits << 4, extra, n_bits);
-                    for &(eb, el) in &eob_refine_bits {
+                    for &(eb, el) in eob_refine_bits.iter() {
                         emit_u64_bits!(eb, el);
                     }
                     eobrun = 0;
@@ -2541,7 +3246,7 @@ impl BitWriter<'_> {
                     self.buf = buf;
                     self.bits = bits;
                     self.staged = pos;
-                    self.emit_restart(rst_num);
+                    self.emit_restart(rst_num)?;
                     buf = self.buf;
                     bits = self.bits;
                     pos = self.staged;
@@ -2554,15 +3259,14 @@ impl BitWriter<'_> {
             let n_bits = (usize::BITS - eobrun.leading_zeros() - 1) as u8;
             let extra = (eobrun - (1usize << n_bits)) as u16;
             emit_huff_extra!(n_bits << 4, extra, n_bits);
-            for &(eb, el) in &eob_refine_bits {
+            for &(eb, el) in eob_refine_bits.iter() {
                 emit_u64_bits!(eb, el);
             }
         }
         self.buf = buf;
         self.bits = bits;
         self.staged = pos;
-        self.flush_ones();
-        Ok(())
+        self.flush_ones()
     }
 
     #[inline(always)]
@@ -2585,7 +3289,7 @@ impl BitWriter<'_> {
         c.buf = (c.buf << total_len) | combined;
         c.bits += total_len;
         if c.bits >= 32 {
-            self.flush_u32_regs(c.buf, &mut c.bits);
+            self.flush_u32_regs(c.buf, &mut c.bits)?;
         }
         Ok(())
     }
@@ -2619,7 +3323,7 @@ impl BitWriter<'_> {
         self.buf = (self.buf << total_len) | combined;
         self.bits += total_len;
         if self.bits >= 32 {
-            self.flush_u32();
+            self.flush_u32()?;
         }
         Ok(())
     }
@@ -2653,35 +3357,48 @@ impl BitWriter<'_> {
     }
 
     /// Pad any incomplete trailing byte with `1` bits per T.81 §F.1.2.3.
-    pub(crate) fn flush_ones(&mut self) {
+    pub(crate) fn flush_ones(&mut self) -> Result<()> {
         if self.staged > 0 {
-            self.drain_stage();
+            self.drain_stage()?;
         }
+        let mut tail = [0u8; 16];
+        let mut tlen = 0usize;
         while self.bits >= 8 {
             self.bits -= 8;
             let byte = (self.buf >> self.bits) as u8;
-            self.out.push(byte);
+            tail[tlen] = byte;
+            tlen += 1;
             if byte == 0xFF {
-                self.out.push(0x00);
+                tail[tlen] = 0x00;
+                tlen += 1;
             }
         }
         if self.bits > 0 {
             let pad = 8 - self.bits;
             let last = (((self.buf << pad) | ((1u64 << pad) - 1)) & 0xFF) as u8;
-            self.out.push(last);
+            tail[tlen] = last;
+            tlen += 1;
             if last == 0xFF {
-                self.out.push(0x00);
+                tail[tlen] = 0x00;
+                tlen += 1;
             }
+        }
+        if tlen > 0 {
+            push_bytes_bounded(self.out, &tail[..tlen], self.max_out_len)?;
         }
         self.buf = 0;
         self.bits = 0;
+        Ok(())
     }
 
     /// Flush remaining bits with `1`s and emit restart marker `RST(rst_idx & 7)`.
-    pub(crate) fn emit_restart(&mut self, rst_idx: u8) {
-        self.flush_ones();
-        self.out.push(0xFF);
-        self.out.push(MARKER_RST0 + (rst_idx & 7));
+    pub(crate) fn emit_restart(&mut self, rst_idx: u8) -> Result<()> {
+        self.flush_ones()?;
+        push_bytes_bounded(
+            self.out,
+            &[0xFF, MARKER_RST0 + (rst_idx & 7)],
+            self.max_out_len,
+        )
     }
 }
 
@@ -2796,4 +3513,511 @@ pub fn optimize_huffman_table(freqs: &[u64; 257]) -> HuffTableSpec {
 
     let values: Vec<u8> = syms.into_iter().map(|(_, s)| s).collect();
     HuffTableSpec { bits, values }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::markers::Tables;
+
+    fn make_full_dc_ac() -> (HuffEncodeTable, HuffEncodeTable) {
+        let mut dc_freqs = [0u64; 257];
+        dc_freqs[..=15].fill(10);
+        let dc_tbl = HuffEncodeTable::from_spec(&optimize_huffman_table(&dc_freqs)).unwrap();
+
+        let mut ac_freqs = [0u64; 257];
+        ac_freqs[0x00] = 100;
+        ac_freqs[0xF0] = 50;
+        for r in 0..=15 {
+            for cat in 1..=14 {
+                ac_freqs[(r << 4) | cat] = 10;
+            }
+        }
+        let ac_tbl = HuffEncodeTable::from_spec(&optimize_huffman_table(&ac_freqs)).unwrap();
+        assert!(ac_tbl.has_all_run0);
+        (dc_tbl, ac_tbl)
+    }
+
+    fn make_spec_table(syms: &[u8]) -> HuffEncodeTable {
+        let mut freqs = [0u64; 257];
+        for (idx, &sym) in syms.iter().enumerate() {
+            freqs[usize::from(sym)] = (syms.len() - idx) as u64 + 1;
+        }
+        HuffEncodeTable::from_spec(&optimize_huffman_table(&freqs)).unwrap()
+    }
+
+    #[test]
+    fn dct_row_1c_dense_slow_and_drain_paths() {
+        let (dc_tbl, ac_tbl) = make_full_dc_ac();
+        let mut out = Vec::new();
+        let mut bw = BitWriter::new(&mut out);
+        let mut bc = bw.write_cache();
+        let mut prev_dc = 0i32;
+
+        // Dense blocks (>= 50 nonzeros) covering run0_lut, run0_slow (|coef|>=1024),
+        // cat_extra_dct_slow (|coef|>=2048), zero gaps, has_eob = true/false,
+        // 0xFF stuffing, and pos > 1400 drain across many rows.
+        let mut row = [[0i16; 8]; 64];
+        let mut masks = [0u64; 8];
+        for b in 0..8 {
+            row[0][b] = if b & 1 == 0 { 3000 } else { -3000 };
+            let mut m = 1u64;
+            for (k, r) in row.iter_mut().enumerate().skip(1) {
+                if b == 0 && k == 63 {
+                    continue; // has_eob = true
+                }
+                if (k == 5 || k == 6) && b < 4 {
+                    continue; // zero gap inside dense block
+                }
+                r[b] = match k {
+                    1..=4 => -1, // triggers 0xFF bytes when combined with 1-bit codes
+                    7 => 2500,   // triggers run0_slow + cat_extra_dct_slow
+                    8 => -3000,  // triggers run0_slow + cat_extra_dct_slow
+                    _ => ((k as i16) * 17) - 512,
+                };
+                m |= 1u64 << k;
+            }
+            masks[b] = m;
+        }
+        for _ in 0..40 {
+            bw.write_dct_blocks_1c_row(&mut bc, &row, &masks, 8, &mut prev_dc, &dc_tbl, &ac_tbl)
+                .unwrap();
+        }
+
+        // Sparse block with |coef| >= 2048 in DC and AC, ZRL (r >= 16), and zero AC block.
+        let mut sp_row = [[0i16; 8]; 64];
+        sp_row[0][0] = 3500;
+        sp_row[20][0] = -2500;
+        sp_row[0][1] = -3500;
+        let sp_masks = [1u64 | (1u64 << 20), 1u64, 0, 0, 0, 0, 0, 0];
+        bw.write_dct_blocks_1c_row(
+            &mut bc,
+            &sp_row,
+            &sp_masks,
+            2,
+            &mut prev_dc,
+            &dc_tbl,
+            &ac_tbl,
+        )
+        .unwrap();
+
+        // Standard 8-bit table has has_all_run0 == false (lacks cat 11); dense block takes sparse path.
+        let std8 = Tables::standard_8bit(90);
+        let dc_std = HuffEncodeTable::from_spec(std8.dc_huff[0].as_ref().unwrap()).unwrap();
+        let ac_std = HuffEncodeTable::from_spec(std8.ac_huff[0].as_ref().unwrap()).unwrap();
+        assert!(!ac_std.has_all_run0);
+        let mut std_row = [[0i16; 8]; 64];
+        std_row[0][0] = 100;
+        prev_dc = 0;
+        for row_k in std_row.iter_mut().skip(1) {
+            row_k[0] = 7;
+        }
+        bw.write_dct_blocks_1c_row(
+            &mut bc,
+            &std_row,
+            &[!0u64; 8],
+            1,
+            &mut prev_dc,
+            &dc_std,
+            &ac_std,
+        )
+        .unwrap();
+
+        bw.commit_cache(bc);
+        bw.flush_ones().unwrap();
+        assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn dct_row_444_420_422_440_dense_slow_and_drain_paths() {
+        let (dc_tbl, ac_tbl) = make_full_dc_ac();
+        let mut out = Vec::new();
+        let mut bw = BitWriter::new(&mut out);
+        let mut bc = bw.write_cache();
+        let mut prev_dc = [0i32; 4];
+
+        // Dense blocks with <= 5 zeros (triggers encode_dense_ac_stage).
+        let mut row = [[0i16; 8]; 64];
+        let mut masks = [0u64; 8];
+        for b in 0..8 {
+            row[0][b] = if b % 2 == 0 { 3200 } else { -3200 };
+            let mut m = 1u64;
+            for (k, r) in row.iter_mut().enumerate().skip(1) {
+                if b == 0 && (k == 10 || k == 11 || k == 63) {
+                    continue; // <= 5 zeros AND has_eob = true
+                }
+                r[b] = match k {
+                    1..=6 => -1,
+                    7 => 2500,  // run0_slow
+                    8 => -3000, // run0_slow
+                    _ => ((k as i16) * 19) - 500,
+                };
+                m |= 1u64 << k;
+            }
+            masks[b] = m;
+        }
+        // Exhaust stage > 1400 inside encode_blk_to_stage (drain_self_stage + stage_self_u64_stuffed).
+        for _ in 0..20 {
+            bw.write_dct_blocks_444_mcu8_row(
+                &mut bc,
+                &row,
+                &row,
+                &row,
+                &masks,
+                &masks,
+                &masks,
+                8,
+                &mut prev_dc,
+                [&dc_tbl, &dc_tbl, &dc_tbl],
+                [&ac_tbl, &ac_tbl, &ac_tbl],
+            )
+            .unwrap();
+        }
+
+        // Exercise ZRL (>= 16 zeros) and 0xFF stuffing in emit_zrl_stage & sparse encode_blk_to_stage.
+        let mut zrl_row = [[0i16; 8]; 64];
+        zrl_row[0][0] = 3000;
+        zrl_row[40][0] = -2500;
+        let zrl_masks = [1u64 | (1u64 << 40), 1u64, 0, 0, 0, 0, 0, 0];
+        bw.write_dct_blocks_444_mcu8_row(
+            &mut bc,
+            &zrl_row,
+            &zrl_row,
+            &zrl_row,
+            &zrl_masks,
+            &zrl_masks,
+            &zrl_masks,
+            2,
+            &mut prev_dc,
+            [&dc_tbl, &dc_tbl, &dc_tbl],
+            [&ac_tbl, &ac_tbl, &ac_tbl],
+        )
+        .unwrap();
+
+        // Also cover 4:2:0, 4:2:2, and 4:4:0 MCU row encoders cleanly.
+        bw.write_dct_blocks_420_mcu8_row(
+            &mut bc,
+            (&row, &row),
+            (&row, &row),
+            &row,
+            &row,
+            (&masks, &masks),
+            (&masks, &masks),
+            &masks,
+            &masks,
+            8,
+            &mut prev_dc,
+            [&dc_tbl, &dc_tbl, &dc_tbl],
+            [&ac_tbl, &ac_tbl, &ac_tbl],
+        )
+        .unwrap();
+        bw.write_dct_blocks_422_mcu_row(
+            &mut bc,
+            &row,
+            &row,
+            &row,
+            &row,
+            &masks,
+            &masks,
+            &masks,
+            &masks,
+            8,
+            &mut prev_dc,
+            [&dc_tbl, &dc_tbl, &dc_tbl],
+            [&ac_tbl, &ac_tbl, &ac_tbl],
+        )
+        .unwrap();
+        bw.write_dct_blocks_440_mcu_row(
+            &mut bc,
+            &row,
+            &row,
+            &row,
+            &row,
+            &masks,
+            &masks,
+            &masks,
+            &masks,
+            8,
+            &mut prev_dc,
+            [&dc_tbl, &dc_tbl, &dc_tbl],
+            [&ac_tbl, &ac_tbl, &ac_tbl],
+        )
+        .unwrap();
+
+        bw.commit_cache(bc);
+        bw.flush_ones().unwrap();
+        assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn dct_row_missing_symbol_errors() {
+        let (dc_full, ac_full) = make_full_dc_ac();
+        let dc_empty = make_spec_table(&[1]); // missing cat 0
+        let ac_no_eob = make_spec_table(&[0x01, 0xF0]); // missing 0x00
+        let ac_no_zrl = make_spec_table(&[0x00, 0x01]); // missing 0xF0
+        let ac_no_cat1 = make_spec_table(&[0x00, 0xF0, 0x02]); // missing 0x01
+
+        // Dense AC table with cat 1..=11 ONLY (has_all_run0 == true), missing cat 12 (0x0C) and 0x11 and 0x00.
+        let mut dense_no_eob_syms: Vec<u8> = (1..=11).collect();
+        dense_no_eob_syms.push(0x11);
+        let ac_dense_no_eob = make_spec_table(&dense_no_eob_syms);
+        assert!(ac_dense_no_eob.has_all_run0);
+
+        let mut dense_no_slow_syms: Vec<u8> = (1..=11).collect();
+        dense_no_slow_syms.push(0x00);
+        let ac_dense_no_slow = make_spec_table(&dense_no_slow_syms);
+        assert!(ac_dense_no_slow.has_all_run0);
+
+        let mut dense_row = [[1i16; 8]; 64];
+        dense_row[0][0] = 0;
+        let dense_no_eob_mask = !(1u64 << 63); // 62 ACs -> dense, has_eob = true
+        let mut gap_row = dense_row;
+        gap_row[5][0] = 0;
+        let gap_mask = !(1u64 << 5); // zeros = 1 at k=5 -> needs 0x11
+        let mut slow_row = dense_row;
+        slow_row[5][0] = 3000; // cat 12 in run0_slow -> missing in ac_dense_no_slow
+
+        let mut sparse_zrl_row = [[0i16; 8]; 64];
+        sparse_zrl_row[20][0] = 1;
+        let zrl_mask = 1u64 | (1u64 << 20);
+        let mut sparse_ac_row = [[0i16; 8]; 64];
+        sparse_ac_row[1][0] = 1;
+        let ac1_mask = 1u64 | (1u64 << 1);
+        let zero_mask = 1u64;
+
+        let check_1c_err =
+            |row: &[[i16; 8]; 64], mask: u64, dc_t: &HuffEncodeTable, ac_t: &HuffEncodeTable| {
+                let mut out = Vec::new();
+                let mut bw = BitWriter::new(&mut out);
+                let mut bc = bw.write_cache();
+                let mut prev = 0;
+                let res =
+                    bw.write_dct_blocks_1c_row(&mut bc, row, &[mask; 8], 1, &mut prev, dc_t, ac_t);
+                assert!(res.is_err());
+            };
+        check_1c_err(&dense_row, zero_mask, &dc_empty, &ac_full);
+        check_1c_err(&dense_row, zero_mask, &dc_full, &ac_no_eob);
+        check_1c_err(&sparse_zrl_row, zrl_mask, &dc_full, &ac_no_zrl);
+        check_1c_err(&sparse_ac_row, ac1_mask, &dc_full, &ac_no_cat1);
+        check_1c_err(&sparse_ac_row, ac1_mask, &dc_full, &ac_no_eob);
+        check_1c_err(&dense_row, dense_no_eob_mask, &dc_full, &ac_dense_no_eob);
+        check_1c_err(&gap_row, gap_mask, &dc_full, &ac_dense_no_slow);
+        check_1c_err(&slow_row, !0u64, &dc_full, &ac_dense_no_slow);
+
+        let check_444_err =
+            |row: &[[i16; 8]; 64], mask: u64, dc_t: &HuffEncodeTable, ac_t: &HuffEncodeTable| {
+                let mut out = Vec::new();
+                let mut bw = BitWriter::new(&mut out);
+                let mut bc = bw.write_cache();
+                let mut prev = [0; 4];
+                let res = bw.write_dct_blocks_444_mcu8_row(
+                    &mut bc,
+                    row,
+                    row,
+                    row,
+                    &[mask; 8],
+                    &[mask; 8],
+                    &[mask; 8],
+                    1,
+                    &mut prev,
+                    [dc_t, dc_t, dc_t],
+                    [ac_t, ac_t, ac_t],
+                );
+                assert!(res.is_err());
+            };
+        check_444_err(&dense_row, zero_mask, &dc_empty, &ac_full);
+        check_444_err(&dense_row, zero_mask, &dc_full, &ac_no_eob);
+        check_444_err(&sparse_zrl_row, zrl_mask, &dc_full, &ac_no_zrl);
+        check_444_err(&sparse_ac_row, ac1_mask, &dc_full, &ac_no_cat1);
+        check_444_err(&sparse_ac_row, ac1_mask, &dc_full, &ac_no_eob);
+        check_444_err(&dense_row, dense_no_eob_mask, &dc_full, &ac_dense_no_eob);
+        check_444_err(&gap_row, gap_mask, &dc_full, &ac_dense_no_slow);
+        check_444_err(&slow_row, !0u64, &dc_full, &ac_dense_no_slow);
+
+        // Also cover the error return branch in 4:2:0, 4:2:2, and 4:4:0 MCU row writers.
+        let mut out = Vec::new();
+        let mut bw = BitWriter::new(&mut out);
+        let mut bc = bw.write_cache();
+        let mut prev = [0; 4];
+        assert!(
+            bw.write_dct_blocks_420_mcu8_row(
+                &mut bc,
+                (&dense_row, &dense_row),
+                (&dense_row, &dense_row),
+                &dense_row,
+                &dense_row,
+                (&[zero_mask; 8], &[zero_mask; 8]),
+                (&[zero_mask; 8], &[zero_mask; 8]),
+                &[zero_mask; 8],
+                &[zero_mask; 8],
+                1,
+                &mut prev,
+                [&dc_empty; 3],
+                [&ac_full; 3],
+            )
+            .is_err()
+        );
+        assert!(
+            bw.write_dct_blocks_422_mcu_row(
+                &mut bc,
+                &dense_row,
+                &dense_row,
+                &dense_row,
+                &dense_row,
+                &[zero_mask; 8],
+                &[zero_mask; 8],
+                &[zero_mask; 8],
+                &[zero_mask; 8],
+                1,
+                &mut prev,
+                [&dc_empty; 3],
+                [&ac_full; 3],
+            )
+            .is_err()
+        );
+        assert!(
+            bw.write_dct_blocks_440_mcu_row(
+                &mut bc,
+                &dense_row,
+                &dense_row,
+                &dense_row,
+                &dense_row,
+                &[zero_mask; 8],
+                &[zero_mask; 8],
+                &[zero_mask; 8],
+                &[zero_mask; 8],
+                1,
+                &mut prev,
+                [&dc_empty; 3],
+                [&ac_full; 3],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn bit_reader_edge_and_error_paths() {
+        let mut br = BitReader::new(&[0u8; 16], 0);
+        br.refill();
+        assert!(br.bits > 56);
+        br.refill();
+        assert_eq!(br.read_bits(0).unwrap(), 0);
+
+        let mut bits = [0u8; 16];
+        bits[1] = 1;
+        let spec = HuffTableSpec {
+            bits,
+            values: vec![0],
+        };
+        let tbl = HuffDecodeTable::from_spec(&spec).unwrap();
+        let data = [0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00];
+        let mut r1 = BitReader::new(&data, 0);
+        assert!(r1.decode_huff(&tbl).is_err());
+        let mut r2 = BitReader::new(&data, 0).with_conceal(true);
+        assert_eq!(r2.decode_huff(&tbl).unwrap(), 0);
+        assert!(r2.take_bad_huff_warnings() > 0);
+
+        let mut bits16 = [0u8; 16];
+        bits16[0] = 1;
+        bits16[1] = 1;
+        let spec16 = HuffTableSpec {
+            bits: bits16,
+            values: vec![16, 17],
+        };
+        let t16 = HuffDecodeTable::from_spec_dc(&spec16).unwrap();
+        let mut r3 = BitReader::new(&[0x00, 0x00, 0x00, 0x00], 0);
+        assert_eq!(r3.decode_diff(&t16).unwrap(), -32768);
+        let mut r4 = BitReader::new(&[0x80, 0x00, 0x00, 0x00], 0);
+        assert!(r4.decode_diff(&t16).is_err());
+        let mut r5 = BitReader::new(&[0x80], 0);
+        assert!(r5.decode_diff(&t16).is_err());
+
+        let (dc_tbl, ac_tbl) = make_full_dc_ac();
+        let mut out = Vec::new();
+        let mut bw = BitWriter::new(&mut out);
+        let mut bc = bw.write_cache();
+        let mut blk = [0i16; 64];
+        blk[0] = 3000;
+        blk[1..40].fill(2500);
+        let mut prev_dc = 0;
+        for _ in 0..250 {
+            bw.write_dct_block_cached(&mut bc, &blk, &mut prev_dc, &dc_tbl, &ac_tbl)
+                .unwrap();
+        }
+        bw.commit_cache(bc);
+        bw.flush_ones().unwrap();
+        assert!(!out.is_empty());
+
+        let mut bits_long = [0u8; 16];
+        bits_long[0] = 1;
+        bits_long[11] = 2;
+        let ac_long = HuffDecodeTable::from_spec(&HuffTableSpec {
+            bits: bits_long,
+            values: vec![0x00, 0xF1, 0x51],
+        })
+        .unwrap();
+        let dc_zero = HuffDecodeTable::from_spec_dc(&HuffTableSpec {
+            bits: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            values: vec![0x00],
+        })
+        .unwrap();
+        // DC = '0' (1b), followed by four 12-bit 0xF1 symbols ('1000_0000_0000' + '0' sign bit) -> k >= 64 in decode_seq_ac_tail.
+        let mut long_bytes = Vec::new();
+        {
+            let mut long_bw = BitWriter::new(&mut long_bytes);
+            long_bw.write_raw_bits_u32(0, 1).unwrap(); // DC cat 0
+            for _ in 0..4 {
+                long_bw.write_raw_bits_u32(0x800, 12).unwrap(); // 0xF1
+                long_bw.write_raw_bits_u32(0, 1).unwrap(); // 1 extra bit
+            }
+            long_bw.flush_ones().unwrap();
+        }
+        let mut coeffs = [0i32; 64];
+        let mut lr = BitReader::new(&long_bytes, 0);
+        let (_, _, oob) = lr
+            .decode_seq_block_natural(&dc_zero, &ac_long, &mut coeffs, false)
+            .unwrap();
+        assert!(oob);
+
+        // Truncated right before the final extra bit triggers `Err(UnexpectedEof)` inside `decode_seq_ac_tail`.
+        let mut trunc_bw_bytes = Vec::new();
+        {
+            let mut tbw = BitWriter::new(&mut trunc_bw_bytes);
+            tbw.write_raw_bits_u32(0, 1).unwrap();
+            for _ in 0..3 {
+                tbw.write_raw_bits_u32(0x800, 12).unwrap();
+                tbw.write_raw_bits_u32(0, 1).unwrap();
+            }
+            tbw.write_raw_bits_u32(0x800, 12).unwrap(); // missing 1 extra bit
+            tbw.flush_ones().unwrap();
+        }
+        // Only 1+39+12 = 52 bits -> pad bits make 4 bits left; feed 6 bytes + 4-bit short slice without final byte:
+        let trunc_short = &trunc_bw_bytes[..trunc_bw_bytes.len().saturating_sub(1)];
+        let mut lr_eof = BitReader::new(trunc_short, 0);
+        assert!(
+            lr_eof
+                .decode_seq_block_natural(&dc_zero, &ac_long, &mut coeffs, false)
+                .is_err()
+        );
+        for trunc_len in 1..long_bytes.len() {
+            let mut lr_t = BitReader::new(&long_bytes[..trunc_len], 0);
+            let _ = lr_t.decode_seq_block_natural(&dc_zero, &ac_long, &mut coeffs, true);
+        }
+
+        let mut bits16_only = [0u8; 16];
+        bits16_only[15] = 1;
+        let tbl16 = HuffDecodeTable::from_spec(&HuffTableSpec {
+            bits: bits16_only,
+            values: vec![0x42],
+        })
+        .unwrap();
+        let all_ones = [
+            0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00,
+        ];
+        let mut r16 = BitReader::new(&all_ones, 0);
+        assert!(r16.decode_huff(&tbl16).is_err());
+        let mut r16c = BitReader::new(&all_ones, 0).with_conceal(true);
+        assert_eq!(r16c.decode_huff(&tbl16).unwrap(), 0);
+        assert!(r16c.take_bad_huff_warnings() > 0);
+    }
 }

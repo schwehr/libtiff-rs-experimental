@@ -404,26 +404,88 @@ pub struct FseTable {
 
 #[inline]
 fn load_u64_padded(src: &[u8], off: usize) -> u64 {
-    if off + 8 <= src.len() {
-        u64::from_le_bytes(src[off..off + 8].try_into().unwrap())
-    } else {
-        let mut raw = 0u64;
-        let rem = src.len().saturating_sub(off).min(8);
-        for i in 0..rem {
-            raw |= u64::from(src[off + i]) << (i * 8);
-        }
-        raw
+    let mut raw = 0u64;
+    let rem = src.len().saturating_sub(off).min(8);
+    for i in 0..rem {
+        raw |= u64::from(src[off + i]) << (i * 8);
     }
+    raw
 }
 
 /// Decodes an RFC 8878 FSE `NCount` header into `norm[..=max_symbol]`,
+/// Decodes an FSE `NCount` header using `decode_ncount_core_prezeroed`,
 /// returning `(header_bytes_consumed, norm_len, table_log)`.
-pub(crate) fn decode_ncount_into(
+pub(crate) fn decode_ncount_into_prezeroed_at(
+    level: tiff_simd::SimdLevel,
     src: &[u8],
     max_symbol: usize,
     max_table_log: u8,
     norm: &mut [i16],
 ) -> Result<(usize, usize, u8), Error> {
+    crate::dispatch_v3!(level, (src, max_symbol, max_table_log, norm), |(
+        src,
+        max_symbol,
+        max_table_log,
+        norm,
+    )| {
+        decode_ncount_core_prezeroed(src, max_symbol, max_table_log, norm)
+    })
+}
+
+#[inline(never)]
+pub(crate) fn decode_ncount_core_prezeroed(
+    src: &[u8],
+    max_symbol: usize,
+    max_table_log: u8,
+    norm: &mut [i16],
+) -> Result<(usize, usize, u8), Error> {
+    let (used, _active_len, norm_len, table_log) =
+        decode_ncount_core_impl(src, max_symbol, max_table_log, norm)?;
+    Ok((used, norm_len, table_log))
+}
+
+#[inline(never)]
+pub(crate) fn decode_ncount_core_prezeroed_active(
+    src: &[u8],
+    max_symbol: usize,
+    max_table_log: u8,
+    norm: &mut [i16],
+) -> Result<(usize, usize, u8), Error> {
+    let (used, active_len, _norm_len, table_log) =
+        decode_ncount_core_impl(src, max_symbol, max_table_log, norm)?;
+    Ok((used, active_len, table_log))
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn decode_ncount_core_impl(
+    src: &[u8],
+    max_symbol: usize,
+    max_table_log: u8,
+    norm: &mut [i16],
+) -> Result<(usize, usize, usize, u8), Error> {
+    #[inline(always)]
+    fn fast_u64(src: &[u8], off: usize) -> u64 {
+        if off + 8 <= src.len() {
+            u64::from_le_bytes(src[off..off + 8].try_into().unwrap())
+        } else {
+            load_u64_padded(src, off)
+        }
+    }
+
+    #[inline(always)]
+    fn refill(src: &[u8], bit_pos: usize, win_byte: &mut usize, win: &mut u64) -> usize {
+        let sh = bit_pos - (*win_byte << 3);
+        if sh > 40 {
+            let nb = bit_pos >> 3;
+            *win_byte = nb;
+            *win = fast_u64(src, nb);
+            bit_pos & 7
+        } else {
+            sh
+        }
+    }
+
     if max_symbol > 255 || max_symbol >= norm.len() {
         return Err(Error::Corruption("FSE max_symbol exceeds 255"));
     }
@@ -431,23 +493,13 @@ pub(crate) fn decode_ncount_into(
         return Err(Error::UnexpectedEof);
     }
     let norm_len = max_symbol + 1;
-    norm[..norm_len].fill(0);
 
     let total_bits = src.len() * 8;
-    let mut bit_pos: usize = 0;
+    let mut bit_pos: usize = 4;
     let mut win_byte: usize = 0;
-    let mut win: u64 = load_u64_padded(src, 0);
-
-    #[inline(always)]
-    fn refill(src: &[u8], bit_pos: usize, win_byte: &mut usize, win: &mut u64) {
-        if bit_pos - (*win_byte << 3) > 40 {
-            *win_byte = bit_pos >> 3;
-            *win = load_u64_padded(src, *win_byte);
-        }
-    }
+    let mut win: u64 = fast_u64(src, 0);
 
     let table_log = ((win as u8) & 0x0F) + FSE_MIN_TABLELOG;
-    bit_pos += 4;
     if table_log > max_table_log {
         return Err(Error::Corruption("FSE tableLog exceeds maximum"));
     }
@@ -458,14 +510,97 @@ pub(crate) fn decode_ncount_into(
     let mut sym = 0usize;
     let mut previous_zero = false;
 
+    if src.len() >= 8 {
+        let safe_ip = src.len() - 8;
+        let mut ip = 0usize;
+        let mut consumed = 4usize;
+        let mut bs = u64::from_le_bytes(src[0..8].try_into().unwrap()) >> 4;
+        'fast: while remaining > 1 {
+            if consumed >= 32 {
+                ip += consumed >> 3;
+                consumed &= 7;
+                if ip > safe_ip {
+                    win_byte = ip;
+                    win = load_u64_padded(src, ip);
+                    bit_pos = ip * 8 + consumed;
+                    break 'fast;
+                }
+                bs = u64::from_le_bytes(src[ip..ip + 8].try_into().unwrap()) >> consumed;
+            }
+            if previous_zero {
+                loop {
+                    if consumed >= 32 {
+                        ip += consumed >> 3;
+                        consumed &= 7;
+                        if ip > safe_ip {
+                            win_byte = ip;
+                            win = load_u64_padded(src, ip);
+                            bit_pos = ip * 8 + consumed;
+                            break 'fast;
+                        }
+                        bs = u64::from_le_bytes(src[ip..ip + 8].try_into().unwrap()) >> consumed;
+                    }
+                    let repeat = (bs & 3) as usize;
+                    bs >>= 2;
+                    consumed += 2;
+                    sym += repeat;
+                    if sym > max_symbol {
+                        return Err(Error::Corruption("FSE NCount symbol exceeds maximum"));
+                    }
+                    if repeat < 3 {
+                        break;
+                    }
+                }
+                previous_zero = false;
+                continue;
+            }
+            if sym > max_symbol {
+                return Err(Error::Corruption("FSE NCount symbol exceeds maximum"));
+            }
+
+            let n_lo = nb_bits - 1;
+            let mask_lo = (1i32 << n_lo) - 1;
+            let max_val = (2 * threshold - 1) - remaining;
+            let low = (bs as i32) & mask_lo;
+            let mut count = if low < max_val {
+                bs >>= n_lo;
+                consumed += usize::from(n_lo);
+                low
+            } else {
+                let high = ((bs >> n_lo) as i32) & 1;
+                bs >>= n_lo + 1;
+                consumed += usize::from(n_lo) + 1;
+                let raw = low | (high << n_lo);
+                if raw >= threshold { raw - max_val } else { raw }
+            };
+            count -= 1;
+
+            remaining -= count.abs();
+            norm[sym] = count as i16;
+            previous_zero = count == 0;
+            sym += 1;
+
+            if remaining > 1 && remaining < threshold {
+                let shift = (remaining.leading_zeros() - threshold.leading_zeros())
+                    .min(u32::from(nb_bits - 1));
+                nb_bits -= shift as u8;
+                threshold >>= shift;
+            }
+        }
+        if remaining <= 1 {
+            let used = ip + consumed.div_ceil(8);
+            return Ok((used, sym.min(norm_len), norm_len, table_log));
+        }
+    }
+
     while remaining > 1 {
         if previous_zero {
             loop {
-                refill(src, bit_pos, &mut win_byte, &mut win);
+                let sh = refill(src, bit_pos, &mut win_byte, &mut win);
                 if bit_pos + 2 > total_bits {
                     return Err(Error::UnexpectedEof);
                 }
-                let repeat = ((win >> (bit_pos - (win_byte << 3))) & 3) as usize;
+                let repeat = ((win >> sh) & 3) as usize;
                 bit_pos += 2;
                 sym += repeat;
                 if sym > max_symbol {
@@ -482,12 +617,11 @@ pub(crate) fn decode_ncount_into(
             return Err(Error::Corruption("FSE NCount symbol exceeds maximum"));
         }
 
-        refill(src, bit_pos, &mut win_byte, &mut win);
+        let sh = refill(src, bit_pos, &mut win_byte, &mut win);
         let n_lo = nb_bits - 1;
         if bit_pos + usize::from(n_lo) > total_bits {
             return Err(Error::UnexpectedEof);
         }
-        let sh = bit_pos - (win_byte << 3);
         let mask_lo = (1i32 << n_lo) - 1;
         let max_val = (2 * threshold - 1) - remaining;
         let low = ((win >> sh) as i32) & mask_lo;
@@ -501,11 +635,7 @@ pub(crate) fn decode_ncount_into(
             let high = ((win >> (sh + usize::from(n_lo))) as i32) & 1;
             bit_pos += 1;
             let raw = low | (high << n_lo);
-            if raw >= threshold {
-                raw - max_val
-            } else {
-                raw
-            }
+            if raw >= threshold { raw - max_val } else { raw }
         };
         count -= 1;
 
@@ -520,7 +650,7 @@ pub(crate) fn decode_ncount_into(
         }
     }
 
-    Ok((bit_pos.div_ceil(8), norm_len, table_log))
+    Ok((bit_pos.div_ceil(8), sym.min(norm_len), norm_len, table_log))
 }
 
 impl FseTable {
@@ -587,6 +717,45 @@ impl FseTable {
             return Err(Error::Corruption("FSE alphabet exceeds 256 symbols"));
         }
         let table_size = 1usize << table_log;
+        if table_size <= 64 && norm.len() <= 16 {
+            self.reset_from_normalized_buf::<64, 16>(norm, table_log)
+        } else {
+            self.reset_from_normalized_large(norm, table_log)
+        }
+    }
+
+    /// Rebuilds this FSE decoding table in place for small Huffman-weight tables (`table_log <= 6`, `norm.len() <= 16`).
+    #[cfg(test)]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn reset_from_normalized_small(
+        &mut self,
+        norm: &[i16],
+        table_log: u8,
+    ) -> Result<(), Error> {
+        if !(FSE_MIN_TABLELOG..=6).contains(&table_log) {
+            return Err(Error::Corruption("FSE tableLog out of bounds"));
+        }
+        if norm.len() > 16 {
+            return Err(Error::Corruption("FSE alphabet exceeds 256 symbols"));
+        }
+        self.reset_from_normalized_buf::<64, 16>(norm, table_log)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reset_from_normalized_large(&mut self, norm: &[i16], table_log: u8) -> Result<(), Error> {
+        self.reset_from_normalized_buf::<512, 256>(norm, table_log)
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn build_entries_buf<const TMAX: usize, const NMAX: usize>(
+        norm: &[i16],
+        table_log: u8,
+        entries: &mut [FseEntry],
+    ) -> Result<(), Error> {
+        let table_size = 1usize << table_log;
         let mut sum_abs = 0usize;
         for &c in norm {
             if c < -1 {
@@ -601,20 +770,10 @@ impl FseTable {
             ));
         }
 
-        let mut syms_small = [0u8; 64];
-        let mut syms_large = [0u8; 512];
-        let syms: &mut [u8] = if table_size <= 64 {
-            &mut syms_small[..table_size]
-        } else {
-            &mut syms_large[..table_size]
-        };
-        let mut next_small = [0u16; 64];
-        let mut next_large = [0u16; 256];
-        let next_state: &mut [u16] = if norm.len() <= 64 {
-            &mut next_small[..norm.len()]
-        } else {
-            &mut next_large[..norm.len()]
-        };
+        let mut syms_arr = [0u8; TMAX];
+        let syms = &mut syms_arr[..table_size];
+        let mut next_arr = [0u16; NMAX];
+        let next_state = &mut next_arr[..norm.len()];
         let mut high_threshold = table_size;
 
         for (sym_idx, &c) in norm.iter().enumerate() {
@@ -655,19 +814,7 @@ impl FseTable {
             }
         }
 
-        self.table_log = table_log;
-        self.entries.resize(
-            table_size,
-            FseEntry {
-                symbol: 0,
-                nb_bits: 0,
-                next_base: 0,
-            },
-        );
-        for (dst, &sym) in self.entries[..table_size]
-            .iter_mut()
-            .zip(&syms[..table_size])
-        {
+        for (dst, &sym) in entries[..table_size].iter_mut().zip(&syms[..table_size]) {
             let ns = next_state[usize::from(sym)];
             next_state[usize::from(sym)] = ns + 1;
             let high_bit = 15 - (ns.leading_zeros() as u8);
@@ -681,6 +828,28 @@ impl FseTable {
         }
 
         Ok(())
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn reset_from_normalized_buf<const TMAX: usize, const NMAX: usize>(
+        &mut self,
+        norm: &[i16],
+        table_log: u8,
+    ) -> Result<(), Error> {
+        let table_size = 1usize << table_log;
+        self.table_log = table_log;
+        if self.entries.len() != table_size {
+            self.entries.resize(
+                table_size,
+                FseEntry {
+                    symbol: 0,
+                    nb_bits: 0,
+                    next_base: 0,
+                },
+            );
+        }
+        Self::build_entries_buf::<TMAX, NMAX>(norm, table_log, &mut self.entries)
     }
 
     /// Builds an FSE decoding table from normalized counts (`-1` for low-probability symbols,
@@ -698,16 +867,40 @@ impl FseTable {
         max_symbol: usize,
         max_table_log: u8,
     ) -> Result<usize, Error> {
+        if max_symbol < 16 {
+            let mut norm = [0i16; 16];
+            let (header_bytes, norm_len, table_log) = decode_ncount_into_prezeroed_at(
+                tiff_simd::SimdLevel::detect(),
+                src,
+                max_symbol,
+                max_table_log,
+                &mut norm,
+            )?;
+            self.reset_from_normalized(&norm[..norm_len], table_log)?;
+            Ok(header_bytes)
+        } else {
+            self.decode_header_into_wide(src, max_symbol, max_table_log)
+        }
+    }
+
+    #[inline(never)]
+    fn decode_header_into_wide(
+        &mut self,
+        src: &[u8],
+        max_symbol: usize,
+        max_table_log: u8,
+    ) -> Result<usize, Error> {
+        let level = tiff_simd::SimdLevel::detect();
         if max_symbol < 64 {
             let mut norm = [0i16; 64];
             let (header_bytes, norm_len, table_log) =
-                decode_ncount_into(src, max_symbol, max_table_log, &mut norm)?;
+                decode_ncount_into_prezeroed_at(level, src, max_symbol, max_table_log, &mut norm)?;
             self.reset_from_normalized(&norm[..norm_len], table_log)?;
             Ok(header_bytes)
         } else {
             let mut norm = [0i16; 256];
             let (header_bytes, norm_len, table_log) =
-                decode_ncount_into(src, max_symbol, max_table_log, &mut norm)?;
+                decode_ncount_into_prezeroed_at(level, src, max_symbol, max_table_log, &mut norm)?;
             self.reset_from_normalized(&norm[..norm_len], table_log)?;
             Ok(header_bytes)
         }
@@ -742,7 +935,8 @@ impl FseCData {
         }
     }
 
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn encode_raw(&self, state: u32, symbol: u8) -> (u32, u32, u8) {
         let info = self.sym_delta[usize::from(symbol)];
         let dnb = info as u32;
@@ -949,22 +1143,13 @@ pub fn normalize_counts_into(counts: &[u32], table_log: u8, norm_out: &mut [i16]
     norm_out[..counts.len()].fill(0);
     let mut low_count = 0usize;
     let mut low_sum = 0u64;
-    if total <= (1u64 << 48) {
-        let ts64 = table_size as u64;
-        for (i, &c) in counts.iter().enumerate() {
-            if c > 0 && u64::from(c) * ts64 < total {
-                norm_out[i] = -1;
-                low_count += 1;
-                low_sum += u64::from(c);
-            }
-        }
-    } else {
-        for (i, &c) in counts.iter().enumerate() {
-            if c > 0 && u128::from(c) * (table_size as u128) < u128::from(total) {
-                norm_out[i] = -1;
-                low_count += 1;
-                low_sum += u64::from(c);
-            }
+    // `table_size <= 32768` and `total <= u32::MAX`, so `u64::from(c) * table_size <= 2^47 < 2^64`.
+    let ts64 = table_size as u64;
+    for (i, &c) in counts.iter().enumerate() {
+        if c > 0 && u64::from(c) * ts64 < total {
+            norm_out[i] = -1;
+            low_count += 1;
+            low_sum += u64::from(c);
         }
     }
 
@@ -974,35 +1159,19 @@ pub fn normalize_counts_into(counts: &[u32], table_log: u8, norm_out: &mut [i16]
     let mut largest_idx = 0usize;
     let mut largest_count = 0u32;
 
-    if rem_total <= (1u64 << 48) {
-        let rt64 = rem_table as u64;
-        for (i, &c) in counts.iter().enumerate() {
-            if c == 0 || norm_out[i] == -1 {
-                continue;
-            }
-            if c > largest_count {
-                largest_count = c;
-                largest_idx = i;
-            }
-            let share = ((u64::from(c) * rt64) / rem_total) as i16;
-            let clamped = share.max(1);
-            norm_out[i] = clamped;
-            distributed += clamped as usize;
+    let rt64 = rem_table as u64;
+    for (i, &c) in counts.iter().enumerate() {
+        if c == 0 || norm_out[i] == -1 {
+            continue;
         }
-    } else {
-        for (i, &c) in counts.iter().enumerate() {
-            if c == 0 || norm_out[i] == -1 {
-                continue;
-            }
-            if c > largest_count {
-                largest_count = c;
-                largest_idx = i;
-            }
-            let share = ((u128::from(c) * (rem_table as u128)) / u128::from(rem_total)) as i16;
-            let clamped = share.max(1);
-            norm_out[i] = clamped;
-            distributed += clamped as usize;
+        if c > largest_count {
+            largest_count = c;
+            largest_idx = i;
         }
+        let share = ((u64::from(c) * rt64) / rem_total) as i16;
+        let clamped = share.max(1);
+        norm_out[i] = clamped;
+        distributed += clamped as usize;
     }
 
     while distributed < table_size {
@@ -1114,6 +1283,16 @@ pub fn decompress_2state(
     max_out: usize,
     out: &mut Vec<u8>,
 ) -> Result<(), Error> {
+    decompress_2state_at(tiff_simd::SimdLevel::detect(), src, table, max_out, out)
+}
+
+pub(crate) fn decompress_2state_at(
+    level: tiff_simd::SimdLevel,
+    src: &[u8],
+    table: &FseTable,
+    max_out: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
     out.clear();
     let entries = table.entries();
     if entries.is_empty() {
@@ -1121,77 +1300,263 @@ pub fn decompress_2state(
     }
     let tlog = table.table_log();
     let mut reader = BitReaderRev::new(src)?;
-    let mut state1 = reader.read_bits(tlog)? as usize;
-    let mut state2 = reader.read_bits(tlog)? as usize;
+    let state1 = reader.read_bits(tlog)? as usize;
+    let state2 = reader.read_bits(tlog)? as usize;
     let mask = entries.len() - 1;
+    out.reserve(max_out.min(256));
 
-    if reader.ptr_ge_8() && max_out >= 2 {
-        out.reserve(max_out.min(256));
-        let (mut bc, mut bcons, mut ptr, bytes) = reader.raw_parts();
-        let mut buf = [0u8; 256];
-        while ptr >= 8 && out.len() + 2 <= max_out {
-            let chunk_cap = (max_out - out.len()).min(256);
-            let mut wp = 0usize;
-            while ptr >= 8 && wp + 2 <= chunk_cap {
-                if bcons > 45 {
-                    let step = (bcons >> 3) as usize;
-                    ptr -= step;
-                    bcons &= 7;
-                    bc = u64::from_le_bytes(bytes[ptr..ptr + 8].try_into().unwrap());
-                    if ptr < 8 {
-                        break;
-                    }
-                }
-                let e1 = entries[state1 & mask];
-                let v1 = ((bc.wrapping_shl(bcons) >> 1) >> (63 - u32::from(e1.nb_bits))) as usize;
-                bcons += u32::from(e1.nb_bits);
-                state1 = usize::from(e1.next_base) + v1;
+    crate::dispatch_v3!(
+        level,
+        (
+            entries,
+            tlog,
+            mask,
+            &mut reader,
+            state1,
+            state2,
+            max_out,
+            out
+        ),
+        |(entries, tlog, mask, reader, state1, state2, max_out, out)| {
+            let mut buf = [0u8; 256];
+            decompress_2state_core_impl::<VecSink>(
+                entries, tlog, mask, reader, state1, state2, max_out, &mut buf, out,
+            )?;
+            Ok(())
+        }
+    )
+}
 
-                let e2 = entries[state2 & mask];
-                let v2 = ((bc.wrapping_shl(bcons) >> 1) >> (63 - u32::from(e2.nb_bits))) as usize;
-                bcons += u32::from(e2.nb_bits);
-                state2 = usize::from(e2.next_base) + v2;
+#[allow(clippy::inline_always)]
+#[inline(always)]
+#[cfg(test)]
+pub(crate) fn decompress_2state_core_to_array(
+    src: &[u8],
+    table: &FseTable,
+    out: &mut [u8; 256],
+) -> Result<usize, Error> {
+    let entries = table.entries();
+    if entries.is_empty() {
+        return Err(Error::Corruption("empty FSE table"));
+    }
+    let tlog = table.table_log();
+    let mut reader = BitReaderRev::new(src)?;
+    let state1 = reader.read_bits(tlog)? as usize;
+    let state2 = reader.read_bits(tlog)? as usize;
+    let mask = entries.len() - 1;
+    let mut dummy = Vec::new();
+    decompress_2state_core_impl::<ArraySink>(
+        entries,
+        tlog,
+        mask,
+        &mut reader,
+        state1,
+        state2,
+        255,
+        out,
+        &mut dummy,
+    )
+}
 
-                buf[wp] = e1.symbol;
-                buf[wp + 1] = e2.symbol;
-                wp += 2;
-            }
-            if wp == 0 {
-                break;
-            }
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(crate) fn decompress_2state_normalized_small_to_array(
+    src: &[u8],
+    norm: &[i16],
+    table_log: u8,
+    out: &mut [u8; 256],
+) -> Result<usize, Error> {
+    if !(FSE_MIN_TABLELOG..=6).contains(&table_log) {
+        return Err(Error::Corruption("FSE tableLog out of bounds"));
+    }
+    if norm.len() > 16 {
+        return Err(Error::Corruption("FSE alphabet exceeds 256 symbols"));
+    }
+    let mut entries_arr = [FseEntry {
+        symbol: 0,
+        nb_bits: 0,
+        next_base: 0,
+    }; 64];
+    let table_size = 1usize << table_log;
+    FseTable::build_entries_buf::<64, 16>(norm, table_log, &mut entries_arr[..table_size])?;
+    let mut reader = BitReaderRev::new(src)?;
+    let (state1, state2) = if reader.ptr() >= 8 {
+        let s1 = reader.read_bits_unchecked(table_log) as usize;
+        let s2 = reader.read_bits_unchecked(table_log) as usize;
+        (s1, s2)
+    } else {
+        let s1 = reader.read_bits(table_log)? as usize;
+        let s2 = reader.read_bits(table_log)? as usize;
+        (s1, s2)
+    };
+    let mut dummy = Vec::new();
+    decompress_2state_core_impl::<ArraySink>(
+        &entries_arr[..table_size],
+        table_log,
+        table_size - 1,
+        &mut reader,
+        state1,
+        state2,
+        255,
+        out,
+        &mut dummy,
+    )
+}
+
+trait Fse2StateSink {
+    fn flush_fast(buf: &mut [u8; 256], wp: &mut usize, out: &mut Vec<u8>);
+    fn flush_tail(buf: &mut [u8; 256], wp: &mut usize, out: &mut Vec<u8>);
+    fn flush_end(buf: &[u8; 256], wp: usize, out: &mut Vec<u8>);
+}
+
+struct VecSink;
+impl Fse2StateSink for VecSink {
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn flush_fast(buf: &mut [u8; 256], wp: &mut usize, out: &mut Vec<u8>) {
+        if *wp > 254 {
+            out.extend_from_slice(&buf[..*wp]);
+            *wp = 0;
+        }
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn flush_tail(buf: &mut [u8; 256], wp: &mut usize, out: &mut Vec<u8>) {
+        if *wp == buf.len() {
+            out.extend_from_slice(buf);
+            *wp = 0;
+        }
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn flush_end(buf: &[u8; 256], wp: usize, out: &mut Vec<u8>) {
+        if wp > 0 {
             out.extend_from_slice(&buf[..wp]);
         }
-        reader.set_raw_parts(bc, bcons, ptr);
+    }
+}
+
+struct ArraySink;
+impl Fse2StateSink for ArraySink {
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn flush_fast(_buf: &mut [u8; 256], _wp: &mut usize, _out: &mut Vec<u8>) {}
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn flush_tail(_buf: &mut [u8; 256], _wp: &mut usize, _out: &mut Vec<u8>) {}
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn flush_end(_buf: &[u8; 256], _wp: usize, _out: &mut Vec<u8>) {}
+}
+
+#[allow(clippy::too_many_arguments, clippy::inline_always)]
+#[inline(always)]
+fn decompress_2state_core_impl<S: Fse2StateSink>(
+    entries: &[FseEntry],
+    tlog: u8,
+    mask: usize,
+    reader: &mut BitReaderRev<'_>,
+    state1: usize,
+    state2: usize,
+    max_out: usize,
+    buf: &mut [u8; 256],
+    out: &mut Vec<u8>,
+) -> Result<usize, Error> {
+    let mut s1 = state1;
+    let mut s2 = state2;
+    let mut wp = 0usize;
+    let mut total = 0usize;
+
+    let (mut bc, mut bcons, mut ptr, bytes) = reader.raw_parts();
+    let bits_limit = if bytes.len() >= 8 {
+        64u32
+    } else {
+        (bytes.len() as u32) * 8
+    };
+    if max_out >= 2 {
+        let lim_bcons = bits_limit.saturating_sub(u32::from(tlog).saturating_mul(2));
+        while total + 2 <= max_out {
+            if bcons > lim_bcons {
+                let step = ptr.min((bcons >> 3) as usize);
+                if step == 0 {
+                    break;
+                }
+                ptr -= step;
+                bcons -= (step as u32) << 3;
+                bc = u64::from_le_bytes(bytes[ptr..ptr + 8].try_into().unwrap());
+                if bcons > lim_bcons {
+                    break;
+                }
+            }
+            S::flush_fast(buf, &mut wp, out);
+            let mut wc = bc << bcons;
+            let e1 = entries[s1 & mask];
+            let n1 = u32::from(e1.nb_bits);
+            let v1 = ((wc >> 1) >> (63 - n1)) as usize;
+            wc = wc.wrapping_shl(n1);
+            s1 = usize::from(e1.next_base) + v1;
+
+            let e2 = entries[s2 & mask];
+            let n2 = u32::from(e2.nb_bits);
+            let v2 = ((wc >> 1) >> (63 - n2)) as usize;
+            bcons += n1 + n2;
+            s2 = usize::from(e2.next_base) + v2;
+
+            buf[wp] = e1.symbol;
+            buf[wp + 1] = e2.symbol;
+            wp += 2;
+            total += 2;
+        }
     }
 
+    let mut turn = false;
     loop {
-        let e1 = entries[state1 & mask];
-        out.push(e1.symbol);
-        if out.len() > max_out {
+        S::flush_tail(buf, &mut wp, out);
+        let cur = if turn { s2 } else { s1 };
+        let e = entries[cur & mask];
+        if total >= max_out {
             return Err(Error::Corruption("FSE 2-state output exceeds max length"));
         }
-        if reader.bits_remaining() < usize::from(e1.nb_bits) {
-            out.push(entries[state2 & mask].symbol);
+        buf[wp] = e.symbol;
+        wp += 1;
+        total += 1;
+        let nb = u32::from(e.nb_bits);
+        let mut avail = bits_limit.saturating_sub(bcons);
+        if avail < nb && ptr > 0 && bcons >= 8 {
+            let step = ptr.min((bcons >> 3) as usize);
+            ptr -= step;
+            bcons -= (step as u32) << 3;
+            bc = u64::from_le_bytes(bytes[ptr..ptr + 8].try_into().unwrap());
+            avail = bits_limit.saturating_sub(bcons);
+        }
+        if avail < nb {
+            let other = if turn { s1 } else { s2 };
+            S::flush_tail(buf, &mut wp, out);
+            buf[wp] = entries[other & mask].symbol;
+            wp += 1;
+            total += 1;
             break;
         }
-        state1 = usize::from(e1.next_base) + (reader.read_bits(e1.nb_bits)? as usize);
-
-        let e2 = entries[state2 & mask];
-        out.push(e2.symbol);
-        if out.len() > max_out {
-            return Err(Error::Corruption("FSE 2-state output exceeds max length"));
+        let v = ((bc.wrapping_shl(bcons) >> 1) >> (63 - nb)) as usize;
+        bcons += nb;
+        let next = usize::from(e.next_base) + v;
+        if turn {
+            s2 = next;
+        } else {
+            s1 = next;
         }
-        if reader.bits_remaining() < usize::from(e2.nb_bits) {
-            out.push(entries[state1 & mask].symbol);
-            break;
-        }
-        state2 = usize::from(e2.next_base) + (reader.read_bits(e2.nb_bits)? as usize);
+        turn = !turn;
     }
+    S::flush_end(buf, wp, out);
 
-    if out.len() > max_out {
+    if total > max_out {
         return Err(Error::Corruption("FSE 2-state output exceeds max length"));
     }
-    Ok(())
+    Ok(total)
 }
 
 /// Encodes `src` (`src.len() >= 2`) using 2-state interleaved FSE into `out`.
@@ -1225,4 +1590,302 @@ pub fn compress_2state(src: &[u8], ctable: &FseCTable, out: &mut Vec<u8>) -> Res
     ctable.flush_state_target(state1, &mut writer);
     writer.finish();
     Ok(())
+}
+
+#[cfg(test)]
+mod scalar_tests {
+    use super::*;
+
+    #[test]
+    fn fse_scalar_bitreader_ncount_and_2state_coverage() {
+        // 1. BitReaderRev helper methods.
+        let mut buf = [0x12u8, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x80];
+        let mut r = BitReaderRev::new(&buf).unwrap();
+        let _ = r.bits_remaining();
+        let _ = r.peek_fast_11();
+        let _ = r.peek_padded(11);
+        r.consume(5);
+        assert!(r.bits_remaining() > 0);
+        // Drain to cover consume/refill and small slice peek_padded.
+        for _ in 0..8 {
+            let _ = r.peek_padded(8);
+            r.consume(8);
+        }
+        buf[0] = 0x01;
+        let mut r_short = BitReaderRev::new(&buf[..1]).unwrap();
+        let _ = r_short.peek_padded(4);
+
+        // 2. Large >200-symbol NCount header hitting Scalar refill / load_u64_padded + error paths.
+        let mut counts = vec![8u32; 220];
+        counts[0] = 400;
+        counts[110] = 200;
+        counts[219] = 150;
+        let mut norm = [0i16; 220];
+        let tlog = (8u8..=15)
+            .find(|&tl| normalize_counts_into(&counts, tl, &mut norm))
+            .expect("220-symbol table should normalize");
+        let mut hdr = Vec::new();
+        write_ncount_header(&norm, tlog, &mut hdr);
+
+        let mut dec_norm = [0i16; 256];
+        let (consumed, got_len, got_tlog) = decode_ncount_into_prezeroed_at(
+            tiff_simd::SimdLevel::Scalar,
+            &hdr,
+            255,
+            FSE_MAX_TABLELOG,
+            &mut dec_norm,
+        )
+        .unwrap();
+        assert_eq!(consumed, hdr.len());
+        assert_eq!(got_tlog, tlog);
+        assert_eq!(got_len, 256);
+        assert_eq!(&dec_norm[..220], &norm[..]);
+
+        // Truncated / malformed NCount headers under Scalar.
+        assert!(
+            decode_ncount_into_prezeroed_at(
+                tiff_simd::SimdLevel::Scalar,
+                &[],
+                255,
+                9,
+                &mut dec_norm
+            )
+            .is_err()
+        );
+        assert!(
+            decode_ncount_into_prezeroed_at(
+                tiff_simd::SimdLevel::Scalar,
+                &hdr,
+                256,
+                9,
+                &mut dec_norm
+            )
+            .is_err()
+        );
+        assert!(
+            decode_ncount_into_prezeroed_at(
+                tiff_simd::SimdLevel::Scalar,
+                &hdr,
+                255,
+                6,
+                &mut dec_norm
+            )
+            .is_err()
+        );
+        // Nibble declaring accuracy_log > max_table_log.
+        let mut bad_tlog_hdr = hdr.clone();
+        bad_tlog_hdr[0] = 0x0F;
+        assert!(
+            decode_ncount_into_prezeroed_at(
+                tiff_simd::SimdLevel::Scalar,
+                &bad_tlog_hdr,
+                255,
+                9,
+                &mut dec_norm
+            )
+            .is_err()
+        );
+        // Truncations across the whole >200-symbol header.
+        for trunc in 1..hdr.len() {
+            dec_norm.fill(0);
+            let _ = decode_ncount_into_prezeroed_at(
+                tiff_simd::SimdLevel::Scalar,
+                &hdr[..trunc],
+                255,
+                FSE_MAX_TABLELOG,
+                &mut dec_norm,
+            );
+        }
+        // Corrupt header where remaining does not go to 0 cleanly or exceeds max_symbol.
+        let zero_only = [0x04u8, 0x00, 0x00, 0x00];
+        dec_norm.fill(0);
+        let _ = decode_ncount_into_prezeroed_at(
+            tiff_simd::SimdLevel::Scalar,
+            &zero_only,
+            2,
+            9,
+            &mut dec_norm,
+        );
+        // Zero-run repeat bits overflowing remaining symbols (0x1B = zeros repeat).
+        let repeat_ovf = [0x01u8, 0x01, 0xDF, 0xFF, 0xFF, 0xFF];
+        dec_norm.fill(0);
+        let _ = decode_ncount_into_prezeroed_at(
+            tiff_simd::SimdLevel::Scalar,
+            &repeat_ovf,
+            3,
+            9,
+            &mut dec_norm,
+        );
+
+        // 3. 2-state FSE compress/decompress under Scalar on empty table, short lengths, and >= 300B.
+        let empty_tbl = FseTable::empty();
+        let mut out = Vec::new();
+        assert!(
+            decompress_2state_at(
+                tiff_simd::SimdLevel::Scalar,
+                &[0x01],
+                &empty_tbl,
+                32,
+                &mut out
+            )
+            .is_err()
+        );
+
+        let fwd = BitReaderFwd::new(&buf);
+        let _ = fwd.bytes_consumed();
+        let _ = FseCTable::dummy_rle();
+
+        let ct = FseCTable::from_normalized(&norm, tlog).unwrap();
+        let mut tbl = FseTable::empty();
+        tbl.decode_header_into(&hdr, 255, FSE_MAX_TABLELOG).unwrap();
+
+        let mut err_comp = Vec::new();
+        assert!(compress_2state(&[0u8], &ct, &mut err_comp).is_err());
+
+        // Exercise both USE_FAST=true (small tlog=6) & false (tlog=11) + tail reload (1408-1412).
+        let small_counts = [16u32, 16, 16, 16];
+        let mut small_norm = [0i16; 4];
+        assert!(normalize_counts_into(&small_counts, 6, &mut small_norm));
+        let mut small_hdr = Vec::new();
+        write_ncount_header(&small_norm, 6, &mut small_hdr);
+        let small_ct = FseCTable::from_normalized(&small_norm, 6).unwrap();
+        let mut small_tbl = FseTable::empty();
+        small_tbl
+            .decode_header_into(&small_hdr, 3, FSE_MAX_TABLELOG)
+            .unwrap();
+
+        let big_counts = [100u32; 40];
+        let mut big_norm = [0i16; 40];
+        let big_tlog = [11u8, 12, 10, 9, 8]
+            .into_iter()
+            .find(|&tl| normalize_counts_into(&big_counts, tl, &mut big_norm))
+            .unwrap();
+        let mut big_hdr = Vec::new();
+        write_ncount_header(&big_norm, big_tlog, &mut big_hdr);
+        let big_ct = FseCTable::from_normalized(&big_norm, big_tlog).unwrap();
+        let mut big_tbl = FseTable::empty();
+        big_tbl
+            .decode_header_into(&big_hdr, 39, FSE_MAX_TABLELOG)
+            .unwrap();
+
+        for (ct_cur, tbl_cur, alpha) in [
+            (&ct, &tbl, 220usize),
+            (&small_ct, &small_tbl, 4usize),
+            (&big_ct, &big_tbl, 40usize),
+        ] {
+            for lvl in [tiff_simd::SimdLevel::detect(), tiff_simd::SimdLevel::Scalar] {
+                for n in [
+                    2usize, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 256, 257,
+                    384, 385,
+                ] {
+                    let src: Vec<u8> = (0..n).map(|i| ((i * 37) % alpha) as u8).collect();
+                    let mut comp = Vec::new();
+                    compress_2state(&src, ct_cur, &mut comp).unwrap();
+                    out.clear();
+                    decompress_2state_at(lvl, &comp, tbl_cur, src.len(), &mut out).unwrap();
+                    assert_eq!(out, src);
+                    // Dst too small / max_out exceeded + truncated comp.
+                    let mut small = Vec::new();
+                    let _ = decompress_2state_at(lvl, &comp, tbl_cur, src.len() - 1, &mut small);
+                    if comp.len() > 1 {
+                        let _ = decompress_2state_at(
+                            lvl,
+                            &comp[..comp.len() - 1],
+                            tbl_cur,
+                            src.len(),
+                            &mut small,
+                        );
+                    }
+                }
+            }
+        }
+        // Extra corrupt NCount headers, reset_from_normalized_small bounds, empty table, and tail refill under Scalar.
+        let mut s_tbl = FseTable::empty();
+        assert!(s_tbl.reset_from_normalized_small(&[4; 16], 7).is_err());
+        assert!(s_tbl.reset_from_normalized_small(&[1; 17], 5).is_err());
+        let mut arr_out = [0u8; 256];
+        assert!(
+            decompress_2state_core_to_array(&[0x80], &FseTable::empty(), &mut arr_out).is_err()
+        );
+        assert!(
+            decode_ncount_into_prezeroed_at(
+                tiff_simd::SimdLevel::Scalar,
+                &[0x10, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+                2,
+                FSE_MAX_TABLELOG,
+                &mut dec_norm,
+            )
+            .is_err()
+        );
+        assert!(
+            decode_ncount_into_prezeroed_at(
+                tiff_simd::SimdLevel::Scalar,
+                &[0x21, 0xFC],
+                10,
+                9,
+                &mut dec_norm,
+            )
+            .is_err()
+        );
+        let _ = decode_ncount_into_prezeroed_at(
+            tiff_simd::SimdLevel::Scalar,
+            &hdr,
+            2,
+            FSE_MAX_TABLELOG,
+            &mut dec_norm,
+        );
+        let _ = decode_ncount_into_prezeroed_at(
+            tiff_simd::SimdLevel::Scalar,
+            &[0x24u8, 0xFF, 0xFF, 0xFF],
+            10,
+            9,
+            &mut dec_norm,
+        );
+        // Trigger avail < nb && ptr > 0 && bcons >= 8 in decompress_2state_core_impl tail loop, plus ArraySink overflow.
+        let src9 = vec![0xAAu8; 9];
+        let mut br9 = BitReaderRev::new(&src9).unwrap();
+        br9.consume(62); // ptr = 1, bcons >= 62 => avail <= 2 < nb
+        let high_nb_state = big_tbl
+            .entries()
+            .iter()
+            .position(|e| e.nb_bits >= 5)
+            .unwrap_or(0);
+        let mut d_buf = [0u8; 256];
+        let mut d_out = Vec::new();
+        let _ = decompress_2state_core_impl::<VecSink>(
+            big_tbl.entries(),
+            big_tbl.table_log(),
+            big_tbl.entries().len() - 1,
+            &mut br9,
+            high_nb_state,
+            high_nb_state,
+            1,
+            &mut d_buf,
+            &mut d_out,
+        );
+        let src_over: Vec<u8> = (0..260).map(|i| (i % 4) as u8).collect();
+        let mut comp_over = Vec::new();
+        compress_2state(&src_over, &small_ct, &mut comp_over).unwrap();
+        assert!(decompress_2state_core_to_array(&comp_over, &small_tbl, &mut arr_out).is_err());
+        // Bad truncated / empty / oversized comp payloads.
+        assert!(
+            decompress_2state_at(tiff_simd::SimdLevel::Scalar, &[], &tbl, 32, &mut out).is_err()
+        );
+        assert!(
+            decompress_2state_at(tiff_simd::SimdLevel::Scalar, &[0x00], &tbl, 32, &mut out)
+                .is_err()
+        );
+        assert!(decompress_2state_core_to_array(&[0x01], &small_tbl, &mut arr_out).is_err());
+        assert!(decompress_2state_core_to_array(&[0x40], &small_tbl, &mut arr_out).is_err());
+        assert!(
+            FseTable::empty()
+                .decode_header_into(&[0x00, 0x00], 35, 9)
+                .is_err()
+        );
+        assert!(
+            FseTable::empty()
+                .decode_header_into(&[0x00, 0x00], 255, 9)
+                .is_err()
+        );
+    }
 }

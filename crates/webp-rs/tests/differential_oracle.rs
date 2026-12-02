@@ -136,6 +136,17 @@ struct LibWebpOracle {
     encode_lossless_rgb:
         unsafe extern "C" fn(*const u8, c_int, c_int, c_int, *mut *mut u8) -> usize,
     free: unsafe extern "C" fn(*mut c_void),
+    get_info: unsafe extern "C" fn(*const u8, usize, *mut c_int, *mut c_int) -> c_int,
+    decode_yuv: unsafe extern "C" fn(
+        *const u8,
+        usize,
+        *mut c_int,
+        *mut c_int,
+        *mut *mut u8,
+        *mut *mut u8,
+        *mut c_int,
+        *mut c_int,
+    ) -> *mut u8,
     config_init: unsafe extern "C" fn(*mut CWebPConfig, c_int, c_float, c_int) -> c_int,
     picture_init: unsafe extern "C" fn(*mut CWebPPicture, c_int) -> c_int,
     picture_import_rgba: unsafe extern "C" fn(*mut CWebPPicture, *const u8, c_int) -> c_int,
@@ -158,6 +169,8 @@ impl LibWebpOracle {
                 encode_lossless_rgba: *lib.symbol("WebPEncodeLosslessRGBA")?,
                 encode_lossless_rgb: *lib.symbol("WebPEncodeLosslessRGB")?,
                 free: *lib.symbol("WebPFree")?,
+                get_info: *lib.symbol("WebPGetInfo")?,
+                decode_yuv: *lib.symbol("WebPDecodeYUV")?,
                 config_init: *lib.symbol("WebPConfigInitInternal")?,
                 picture_init: *lib.symbol("WebPPictureInitInternal")?,
                 picture_import_rgba: *lib.symbol("WebPPictureImportRGBA")?,
@@ -193,6 +206,57 @@ impl LibWebpOracle {
         let out = slice.to_vec();
         unsafe { (self.free)(ptr.cast()) };
         Some((w as u32, h as u32, out))
+    }
+
+    fn get_info(&self, data: &[u8]) -> Option<(u32, u32)> {
+        let (mut w, mut h) = (0, 0);
+        // SAFETY: `self.get_info` is the live `WebPGetInfo` symbol from `libwebp`, and `data`/`w`/`h` point to valid initialized Rust memory for the call.
+        let ok = unsafe { (self.get_info)(data.as_ptr(), data.len(), &raw mut w, &raw mut h) };
+        (ok != 0).then_some((w as u32, h as u32))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn decode_yuv(&self, data: &[u8]) -> Option<(u32, u32, Vec<u8>, Vec<u8>, Vec<u8>)> {
+        let (mut w, mut h, mut stride, mut uv_stride) = (0, 0, 0, 0);
+        let mut u_ptr: *mut u8 = core::ptr::null_mut();
+        let mut v_ptr: *mut u8 = core::ptr::null_mut();
+        // SAFETY: `self.decode_yuv` is the live `WebPDecodeYUV` symbol from `libwebp`, and all out-pointers point to stack locals valid for the call.
+        let y_ptr = unsafe {
+            (self.decode_yuv)(
+                data.as_ptr(),
+                data.len(),
+                &raw mut w,
+                &raw mut h,
+                &raw mut u_ptr,
+                &raw mut v_ptr,
+                &raw mut stride,
+                &raw mut uv_stride,
+            )
+        };
+        if y_ptr.is_null() {
+            return None;
+        }
+        let wu = w as usize;
+        let hu = h as usize;
+        let uw = wu.div_ceil(2);
+        let uh = hu.div_ceil(2);
+        let y_s = stride as usize;
+        let uv_s = uv_stride as usize;
+        let mut y = Vec::with_capacity(wu * hu);
+        let mut u = Vec::with_capacity(uw * uh);
+        let mut v = Vec::with_capacity(uw * uh);
+        // SAFETY: Non-null `y_ptr` returned by `WebPDecodeYUV` points to a contiguous `libwebp`-allocated YUV buffer valid for `hu`/`uh` rows at `y_s`/`uv_s` strides until released by `self.free`.
+        unsafe {
+            for r in 0..hu {
+                y.extend_from_slice(core::slice::from_raw_parts(y_ptr.add(r * y_s), wu));
+            }
+            for r in 0..uh {
+                u.extend_from_slice(core::slice::from_raw_parts(u_ptr.add(r * uv_s), uw));
+                v.extend_from_slice(core::slice::from_raw_parts(v_ptr.add(r * uv_s), uw));
+            }
+            (self.free)(y_ptr.cast());
+        }
+        Some((w as u32, h as u32, y, u, v))
     }
 
     fn encode_rgb(&self, rgb: &[u8], w: u32, h: u32, q: f32) -> Vec<u8> {
@@ -1207,4 +1271,697 @@ fn test_vp8_idct_pass1_wrap16_parity() {
     let (rw_a, rh_a, r_rgba) = decode_rgba(VP8_IDCT_PASS1_WRAP16_REPRO).unwrap();
     assert_eq!((rw_a, rh_a), (cw_a, ch_a));
     assert_eq!(r_rgba, c_rgba);
+}
+
+#[rustfmt::skip]
+const RFC_DEFAULT_COEFF_PROBS: [u8; 1056] = [
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 253, 136, 254, 255, 228, 219, 128, 128, 128, 128, 128, 189, 129, 242, 255,
+    227, 213, 255, 219, 128, 128, 128, 106, 126, 227, 252, 214, 209, 255, 255, 128,
+    128, 128, 1, 98, 248, 255, 236, 226, 255, 255, 128, 128, 128, 181, 133, 238,
+    254, 221, 234, 255, 154, 128, 128, 128, 78, 134, 202, 247, 198, 180, 255, 219,
+    128, 128, 128, 1, 185, 249, 255, 243, 255, 128, 128, 128, 128, 128, 184, 150,
+    247, 255, 236, 224, 128, 128, 128, 128, 128, 77, 110, 216, 255, 236, 230, 128,
+    128, 128, 128, 128, 1, 101, 251, 255, 241, 255, 128, 128, 128, 128, 128, 170,
+    139, 241, 252, 236, 209, 255, 255, 128, 128, 128, 37, 116, 196, 243, 228, 255,
+    255, 255, 128, 128, 128, 1, 204, 254, 255, 245, 255, 128, 128, 128, 128, 128,
+    207, 160, 250, 255, 238, 128, 128, 128, 128, 128, 128, 102, 103, 231, 255, 211,
+    171, 128, 128, 128, 128, 128, 1, 152, 252, 255, 240, 255, 128, 128, 128, 128,
+    128, 177, 135, 243, 255, 234, 225, 128, 128, 128, 128, 128, 80, 129, 211, 255,
+    194, 224, 128, 128, 128, 128, 128, 1, 1, 255, 128, 128, 128, 128, 128, 128,
+    128, 128, 246, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128, 255, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 198, 35, 237, 223, 193, 187, 162, 160,
+    145, 155, 62, 131, 45, 198, 221, 172, 176, 220, 157, 252, 221, 1, 68, 47,
+    146, 208, 149, 167, 221, 162, 255, 223, 128, 1, 149, 241, 255, 221, 224, 255,
+    255, 128, 128, 128, 184, 141, 234, 253, 222, 220, 255, 199, 128, 128, 128, 81,
+    99, 181, 242, 176, 190, 249, 202, 255, 255, 128, 1, 129, 232, 253, 214, 197,
+    242, 196, 255, 255, 128, 99, 121, 210, 250, 201, 198, 255, 202, 128, 128, 128,
+    23, 91, 163, 242, 170, 187, 247, 210, 255, 255, 128, 1, 200, 246, 255, 234,
+    255, 128, 128, 128, 128, 128, 109, 178, 241, 255, 231, 245, 255, 255, 128, 128,
+    128, 44, 130, 201, 253, 205, 192, 255, 255, 128, 128, 128, 1, 132, 239, 251,
+    219, 209, 255, 165, 128, 128, 128, 94, 136, 225, 251, 218, 190, 255, 255, 128,
+    128, 128, 22, 100, 174, 245, 186, 161, 255, 199, 128, 128, 128, 1, 182, 249,
+    255, 232, 235, 128, 128, 128, 128, 128, 124, 143, 241, 255, 227, 234, 128, 128,
+    128, 128, 128, 35, 77, 181, 251, 193, 211, 255, 205, 128, 128, 128, 1, 157,
+    247, 255, 236, 231, 255, 255, 128, 128, 128, 121, 141, 235, 255, 225, 227, 255,
+    255, 128, 128, 128, 45, 99, 188, 251, 195, 217, 255, 224, 128, 128, 128, 1,
+    1, 251, 255, 213, 255, 128, 128, 128, 128, 128, 203, 1, 248, 255, 255, 128,
+    128, 128, 128, 128, 128, 137, 1, 177, 255, 224, 255, 128, 128, 128, 128, 128,
+    253, 9, 248, 251, 207, 208, 255, 192, 128, 128, 128, 175, 13, 224, 243, 193,
+    185, 249, 198, 255, 255, 128, 73, 17, 171, 221, 161, 179, 236, 167, 255, 234,
+    128, 1, 95, 247, 253, 212, 183, 255, 255, 128, 128, 128, 239, 90, 244, 250,
+    211, 209, 255, 255, 128, 128, 128, 155, 77, 195, 248, 188, 195, 255, 255, 128,
+    128, 128, 1, 24, 239, 251, 218, 219, 255, 205, 128, 128, 128, 201, 51, 219,
+    255, 196, 186, 128, 128, 128, 128, 128, 69, 46, 190, 239, 201, 218, 255, 228,
+    128, 128, 128, 1, 191, 251, 255, 255, 128, 128, 128, 128, 128, 128, 223, 165,
+    249, 255, 213, 255, 128, 128, 128, 128, 128, 141, 124, 248, 255, 255, 128, 128,
+    128, 128, 128, 128, 1, 16, 248, 255, 255, 128, 128, 128, 128, 128, 128, 190,
+    36, 230, 255, 236, 255, 128, 128, 128, 128, 128, 149, 1, 255, 128, 128, 128,
+    128, 128, 128, 128, 128, 1, 226, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+    247, 192, 255, 128, 128, 128, 128, 128, 128, 128, 128, 240, 128, 255, 128, 128,
+    128, 128, 128, 128, 128, 128, 1, 134, 252, 255, 255, 128, 128, 128, 128, 128,
+    128, 213, 62, 250, 255, 255, 128, 128, 128, 128, 128, 128, 55, 93, 255, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 202, 24, 213, 235, 186, 191, 220, 160,
+    240, 175, 255, 126, 38, 182, 232, 169, 184, 228, 174, 255, 187, 128, 61, 46,
+    138, 219, 151, 178, 240, 170, 255, 216, 128, 1, 112, 230, 250, 199, 191, 247,
+    159, 255, 255, 128, 166, 109, 228, 252, 211, 215, 255, 174, 128, 128, 128, 39,
+    77, 162, 232, 172, 180, 245, 178, 255, 255, 128, 1, 52, 220, 246, 198, 199,
+    249, 220, 255, 255, 128, 124, 74, 191, 243, 183, 193, 250, 221, 255, 255, 128,
+    24, 71, 130, 219, 154, 170, 243, 182, 255, 255, 128, 1, 182, 225, 249, 219,
+    240, 255, 224, 128, 128, 128, 149, 150, 226, 252, 216, 205, 255, 171, 128, 128,
+    128, 28, 108, 170, 242, 183, 194, 254, 223, 255, 255, 128, 1, 81, 230, 252,
+    204, 203, 255, 192, 128, 128, 128, 123, 102, 209, 247, 188, 196, 255, 233, 128,
+    128, 128, 20, 95, 153, 243, 164, 173, 255, 203, 128, 128, 128, 1, 222, 248,
+    255, 216, 213, 128, 128, 128, 128, 128, 168, 175, 246, 252, 235, 205, 255, 255,
+    128, 128, 128, 47, 116, 215, 255, 211, 212, 255, 255, 128, 128, 128, 1, 121,
+    236, 253, 212, 214, 255, 255, 128, 128, 128, 141, 84, 213, 252, 201, 202, 255,
+    219, 128, 128, 128, 42, 80, 160, 240, 162, 185, 255, 205, 128, 128, 128, 1,
+    1, 255, 128, 128, 128, 128, 128, 128, 128, 128, 244, 1, 255, 128, 128, 128,
+    128, 128, 128, 128, 128, 238, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+];
+
+#[rustfmt::skip]
+const RFC_COEFF_UPDATE_PROBS: [u8; 1056] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 176, 246, 255, 255, 255, 255, 255, 255, 255, 255, 255, 223, 241, 252, 255,
+    255, 255, 255, 255, 255, 255, 255, 249, 253, 253, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 244, 252, 255, 255, 255, 255, 255, 255, 255, 255, 234, 254, 254,
+    255, 255, 255, 255, 255, 255, 255, 255, 253, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 246, 254, 255, 255, 255, 255, 255, 255, 255, 255, 239, 253,
+    254, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 254, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 248, 254, 255, 255, 255, 255, 255, 255, 255, 255, 251,
+    255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    251, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 254, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 254, 253, 255, 254, 255, 255, 255, 255, 255,
+    255, 250, 255, 254, 255, 254, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 217, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 225, 252, 241, 253, 255, 255, 254, 255, 255, 255, 255, 234, 250,
+    241, 250, 253, 255, 253, 254, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 223, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 238,
+    253, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 248, 254, 255, 255, 255,
+    255, 255, 255, 255, 255, 249, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 253, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 247, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 253, 254, 255,
+    255, 255, 255, 255, 255, 255, 255, 252, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 254,
+    255, 255, 255, 255, 255, 255, 255, 255, 253, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254,
+    253, 255, 255, 255, 255, 255, 255, 255, 255, 250, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    186, 251, 250, 255, 255, 255, 255, 255, 255, 255, 255, 234, 251, 244, 254, 255,
+    255, 255, 255, 255, 255, 255, 251, 251, 243, 253, 254, 255, 254, 255, 255, 255,
+    255, 255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 236, 253, 254, 255,
+    255, 255, 255, 255, 255, 255, 255, 251, 253, 253, 254, 254, 255, 255, 255, 255,
+    255, 255, 255, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 254, 254, 254,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 254,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 248, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 250, 254, 252, 254, 255, 255, 255, 255, 255, 255, 255, 248, 254,
+    249, 253, 255, 255, 255, 255, 255, 255, 255, 255, 253, 253, 255, 255, 255, 255,
+    255, 255, 255, 255, 246, 253, 253, 255, 255, 255, 255, 255, 255, 255, 255, 252,
+    254, 251, 254, 254, 255, 255, 255, 255, 255, 255, 255, 254, 252, 255, 255, 255,
+    255, 255, 255, 255, 255, 248, 254, 253, 255, 255, 255, 255, 255, 255, 255, 255,
+    253, 255, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 251, 254, 255, 255,
+    255, 255, 255, 255, 255, 255, 245, 251, 254, 255, 255, 255, 255, 255, 255, 255,
+    255, 253, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 251, 253, 255,
+    255, 255, 255, 255, 255, 255, 255, 252, 253, 254, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 252, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 249, 255, 254, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    253, 255, 255, 255, 255, 255, 255, 255, 255, 250, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+];
+
+fn synth_16x16_webp(show_frame: bool, i16_mode: bool, lf_level: u8, tok_bytes: &[u8]) -> Vec<u8> {
+    let mut p0 = webp_rs::bool_coder::Vp8BitWriter::new();
+    p0.write_bit(0, 128);
+    p0.write_bit(0, 128);
+    p0.write_bit(0, 128);
+    p0.write_bit(0, 128);
+    p0.write_literal(u32::from(lf_level & 63), 6);
+    p0.write_literal(0, 3);
+    p0.write_bit(0, 128);
+    p0.write_literal(0, 2);
+    p0.write_literal(0, 7);
+    for _ in 0..5 {
+        p0.write_bit(0, 128);
+    }
+    p0.write_bit(0, 128);
+    for &p in &RFC_COEFF_UPDATE_PROBS {
+        p0.write_bit(0, p);
+    }
+    p0.write_bit(0, 128);
+    if i16_mode {
+        p0.write_bit(1, 145);
+        p0.write_bit(0, 156);
+        p0.write_bit(0, 163);
+    } else {
+        p0.write_bit(0, 145);
+        for _ in 0..16 {
+            p0.write_bit(0, 231);
+        }
+    }
+    p0.write_bit(0, 142);
+    let p0_b = p0.finish();
+    let tag = (u32::from(show_frame) << 4) | ((p0_b.len() as u32) << 5);
+    let mut vp8 = Vec::new();
+    vp8.extend_from_slice(&tag.to_le_bytes()[0..3]);
+    vp8.extend_from_slice(&[0x9D, 0x01, 0x2A]);
+    vp8.extend_from_slice(&16u16.to_le_bytes());
+    vp8.extend_from_slice(&16u16.to_le_bytes());
+    vp8.extend_from_slice(&p0_b);
+    vp8.extend_from_slice(tok_bytes);
+    webp_rs::riff::mux_vp8(&vp8, None, 16, 16, &webp_rs::riff::MuxOptions::default()).unwrap()
+}
+
+fn check_yuv_and_rgb_oracle(oracle: &LibWebpOracle, webp: &[u8], tag: &str) {
+    let (cw, ch, cy, cu, cv) = oracle.decode_yuv(webp).expect(tag);
+    let dm = webp_rs::riff::demux_webp(webp).unwrap();
+    let webp_rs::riff::ImagePayload::Lossy { vp8, .. } = dm.payload else {
+        panic!("expected lossy");
+    };
+    let ryuv = webp_rs::vp8::decode_vp8_yuv(vp8, false).expect(tag);
+    assert_eq!((ryuv.width, ryuv.height), (cw, ch), "{tag}");
+    let wu = cw as usize;
+    let hu = ch as usize;
+    for r in 0..hu {
+        assert_eq!(
+            &ryuv.y[r * ryuv.y_stride..r * ryuv.y_stride + wu],
+            &cy[r * wu..(r + 1) * wu],
+            "{tag} Y row {r}"
+        );
+    }
+    let uw = wu.div_ceil(2);
+    let uh = hu.div_ceil(2);
+    for r in 0..uh {
+        assert_eq!(
+            &ryuv.u[r * ryuv.uv_stride..r * ryuv.uv_stride + uw],
+            &cu[r * uw..(r + 1) * uw],
+            "{tag} U row {r}"
+        );
+        assert_eq!(
+            &ryuv.v[r * ryuv.uv_stride..r * ryuv.uv_stride + uw],
+            &cv[r * uw..(r + 1) * uw],
+            "{tag} V row {r}"
+        );
+    }
+    let (_, _, crgb) = oracle.decode_rgb(webp).expect(tag);
+    let (_, _, rrgb) = decode_rgb(webp).expect(tag);
+    assert_eq!(rrgb, crgb, "{tag} RGB");
+}
+
+#[test]
+fn diff_vp8_show_frame_zero_matches_libwebp() {
+    let Some(oracle) = open_optional(LibWebpOracle::open(), "libwebp") else {
+        return;
+    };
+    let mut tok = webp_rs::bool_coder::Vp8BitWriter::new();
+    for _ in 0..32 {
+        tok.write_bit(0, 128);
+    }
+    let webp = synth_16x16_webp(false, true, 0, &tok.finish());
+    assert!(oracle.get_info(&webp).is_none());
+    assert!(oracle.decode_rgb(&webp).is_none());
+    assert!(webp_rs::probe_info(&webp).is_err());
+    assert!(decode_rgb(&webp).is_err());
+}
+
+#[test]
+fn diff_vp8_dct0_end_of_block_cases() {
+    let Some(oracle) = open_optional(LibWebpOracle::open(), "libwebp") else {
+        return;
+    };
+    #[allow(clippy::items_after_statements)]
+    const BANDS: [usize; 16] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7];
+    let t3 = &RFC_DEFAULT_COEFF_PROBS[3 * 264..4 * 264];
+    let t0 = &RFC_DEFAULT_COEFF_PROBS[0..264];
+    let t1 = &RFC_DEFAULT_COEFF_PROBS[264..528];
+
+    // (a1) FIRST=0 (I4x4) all-zero DCT_0 hitting n=16, followed by nonzero block 1 (ctx=1 per libwebp GetCoeffsFast)
+    let mut tok_a0_exact = webp_rs::bool_coder::Vp8BitWriter::new();
+    tok_a0_exact.write_bit(1, t3[0]);
+    tok_a0_exact.write_bit(0, t3[1]);
+    for &b in &BANDS[1..16] {
+        tok_a0_exact.write_bit(0, t3[b * 33 + 1]);
+    }
+    // Block 1 sees ctx=1 (`GetCoeffsFast` returns 16 -> first < 16 => nz=1): encode DC=+1, EOB at n=1 (ctx=1)
+    tok_a0_exact.write_bit(1, t3[11]);
+    tok_a0_exact.write_bit(1, t3[12]);
+    tok_a0_exact.write_bit(0, t3[13]);
+    tok_a0_exact.write_bit(0, 128);
+    tok_a0_exact.write_bit(0, t3[33 + 11]);
+    for _ in 0..48 {
+        tok_a0_exact.write_bit(0, 128);
+    }
+    check_yuv_and_rgb_oracle(
+        &oracle,
+        &synth_16x16_webp(true, false, 16, &tok_a0_exact.finish()),
+        "case_a_first0",
+    );
+
+    // (a2) FIRST=1 (I16, Y2=0) all-zero DCT_0 from n=1..16, followed by nonzero Y1 block 1 with ctx=1
+    let mut tok_a1 = webp_rs::bool_coder::Vp8BitWriter::new();
+    tok_a1.write_bit(0, t1[0]); // Y2 EOB=0
+    tok_a1.write_bit(1, t0[33]); // Y1 block 0 not EOB at n=1 (ctx=0)
+    for &b in &BANDS[1..16] {
+        tok_a1.write_bit(0, t0[b * 33 + 1]);
+    }
+    // Y1 block 1 sees ctx=1 (`GetCoeffsFast` returns 16 -> 1 < 16 => nz=1): AC[1]=+1, EOB at n=2 ctx=1
+    tok_a1.write_bit(1, t0[33 + 11]);
+    tok_a1.write_bit(1, t0[33 + 12]);
+    tok_a1.write_bit(0, t0[33 + 13]);
+    tok_a1.write_bit(0, 128);
+    tok_a1.write_bit(0, t0[2 * 33 + 11]);
+    for _ in 0..48 {
+        tok_a1.write_bit(0, 128);
+    }
+    check_yuv_and_rgb_oracle(
+        &oracle,
+        &synth_16x16_webp(true, true, 16, &tok_a1.finish()),
+        "case_a_first1",
+    );
+
+    // (b1) FIRST=0: nonzero DC=1 at n=0, EOB=1 at n=1 (ctx=1!), then 15 DCT_0s to n=16 without trailing EOB
+    let mut tok_b0 = webp_rs::bool_coder::Vp8BitWriter::new();
+    tok_b0.write_bit(1, t3[0]);
+    tok_b0.write_bit(1, t3[1]);
+    tok_b0.write_bit(0, t3[2]); // DC = 1 -> next_ctx = 1
+    tok_b0.write_bit(0, 128);
+    tok_b0.write_bit(1, t3[33 + 11]); // NOT EOB at n=1 (ctx=1)
+    for (idx, &b) in BANDS[1..16].iter().enumerate() {
+        let ctx_off = if idx == 0 { 11 } else { 0 };
+        tok_b0.write_bit(0, t3[b * 33 + ctx_off + 1]);
+    }
+    for _ in 0..48 {
+        tok_b0.write_bit(0, 128);
+    }
+    check_yuv_and_rgb_oracle(
+        &oracle,
+        &synth_16x16_webp(true, false, 16, &tok_b0.finish()),
+        "case_b_first0_dc",
+    );
+
+    // (b2) FIRST=1: Y2=0, Y1 block 0 has AC[1]=1, EOB=1 at n=2 (ctx=1!), then 14 DCT_0s to n=16 without trailing EOB
+    let mut tok_b1 = webp_rs::bool_coder::Vp8BitWriter::new();
+    tok_b1.write_bit(0, t1[0]); // Y2 EOB=0
+    tok_b1.write_bit(1, t0[33]); // Y1 block 0 not EOB
+    tok_b1.write_bit(1, t0[33 + 1]); // n=1 nonzero
+    tok_b1.write_bit(0, t0[33 + 2]); // lit 1 -> next_ctx = 1
+    tok_b1.write_bit(0, 128);
+    tok_b1.write_bit(1, t0[2 * 33 + 11]); // NOT EOB at n=2 (ctx=1)
+    for (idx, &b) in BANDS[2..16].iter().enumerate() {
+        let ctx_off = if idx == 0 { 11 } else { 0 };
+        tok_b1.write_bit(0, t0[b * 33 + ctx_off + 1]);
+    }
+    for _ in 0..48 {
+        tok_b1.write_bit(0, 128);
+    }
+    check_yuv_and_rgb_oracle(
+        &oracle,
+        &synth_16x16_webp(true, true, 16, &tok_b1.finish()),
+        "case_b_first1_ac1",
+    );
+}
+
+#[test]
+fn diff_vp8_seg_abs_default_and_ac3_overflow() {
+    let Some(oracle) = open_optional(LibWebpOracle::open(), "libwebp") else {
+        return;
+    };
+    // 1. Regression for `seg_abs` default = true when `seg_enabled == true && update_data == false`:
+    // `qi = 82`, but `seg_abs` stays true so segments use `quant = 0` (`dc_q = 4`), not `82` (`76`).
+    let mut p0_seg = webp_rs::bool_coder::Vp8BitWriter::new();
+    p0_seg.write_bit(0, 128);
+    p0_seg.write_bit(0, 128);
+    p0_seg.write_bit(1, 128); // seg_enabled = 1
+    p0_seg.write_bit(0, 128); // update_seg_map = 0
+    p0_seg.write_bit(0, 128); // update_data = 0 (seg_abs stays default true)
+    p0_seg.write_bit(0, 128);
+    p0_seg.write_literal(0, 6);
+    p0_seg.write_literal(0, 3);
+    p0_seg.write_bit(0, 128);
+    p0_seg.write_literal(0, 2);
+    p0_seg.write_literal(82, 7); // y_ac_qi = 82
+    for _ in 0..5 {
+        p0_seg.write_bit(0, 128);
+    }
+    p0_seg.write_bit(0, 128);
+    for _ in 0..1056 {
+        p0_seg.write_bit(0, 255);
+    }
+    p0_seg.write_bit(0, 128);
+    p0_seg.write_bit(0, 145); // B_PRED
+    for _ in 0..16 {
+        p0_seg.write_bit(0, 231);
+    }
+    p0_seg.write_bit(0, 142);
+    let p0_b = p0_seg.finish();
+    let t3 = &RFC_DEFAULT_COEFF_PROBS[3 * 264..4 * 264];
+    let mut tok_seg = webp_rs::bool_coder::Vp8BitWriter::new();
+    tok_seg.write_bit(1, t3[0]);
+    tok_seg.write_bit(1, t3[1]);
+    tok_seg.write_bit(0, t3[2]); // DC = +1 (+4 with seg_abs=true vs +76 if buggy!)
+    tok_seg.write_bit(0, 128);
+    tok_seg.write_bit(0, t3[33 + 11]);
+    for _ in 0..48 {
+        tok_seg.write_bit(0, 128);
+    }
+    let tb = tok_seg.finish();
+    let tag = (1u32 << 4) | ((p0_b.len() as u32) << 5);
+    let mut vp8 = Vec::new();
+    vp8.extend_from_slice(&tag.to_le_bytes()[0..3]);
+    vp8.extend_from_slice(&[0x9D, 0x01, 0x2A]);
+    vp8.extend_from_slice(&16u16.to_le_bytes());
+    vp8.extend_from_slice(&16u16.to_le_bytes());
+    vp8.extend_from_slice(&p0_b);
+    vp8.extend_from_slice(&tb);
+    let webp_seg =
+        webp_rs::riff::mux_vp8(&vp8, None, 16, 16, &webp_rs::riff::MuxOptions::default()).unwrap();
+    check_yuv_and_rgb_oracle(&oracle, &webp_seg, "seg_abs_default_true");
+
+    // 2. Regression for `idct4x4_add_ac3` (`eob == 3` with large CAT6 coeffs overflowing i16 sums):
+    let mut p0_ac3 = webp_rs::bool_coder::Vp8BitWriter::new();
+    p0_ac3.write_bit(0, 128);
+    p0_ac3.write_bit(0, 128);
+    p0_ac3.write_bit(0, 128);
+    p0_ac3.write_bit(0, 128);
+    p0_ac3.write_literal(0, 6);
+    p0_ac3.write_literal(0, 3);
+    p0_ac3.write_bit(0, 128);
+    p0_ac3.write_literal(0, 2);
+    p0_ac3.write_literal(77, 7); // dc_q=72, ac_q=104
+    for _ in 0..5 {
+        p0_ac3.write_bit(0, 128);
+    }
+    p0_ac3.write_bit(0, 128);
+    for _ in 0..1056 {
+        p0_ac3.write_bit(0, 255);
+    }
+    p0_ac3.write_bit(0, 128);
+    p0_ac3.write_bit(0, 145);
+    for _ in 0..16 {
+        p0_ac3.write_bit(0, 231);
+    }
+    p0_ac3.write_bit(0, 142);
+    let p0_ac3_b = p0_ac3.finish();
+    #[allow(clippy::items_after_statements)]
+    const CAT6_PROBS: [u8; 11] = [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129];
+    let mut tok_ac3 = webp_rs::bool_coder::Vp8BitWriter::new();
+    // n=0 (DC): mag=2114 (-152208 as i16 = -21136)
+    tok_ac3.write_bit(1, t3[0]);
+    tok_ac3.write_bit(1, t3[1]);
+    tok_ac3.write_bit(1, t3[2]);
+    tok_ac3.write_bit(1, t3[3]);
+    tok_ac3.write_bit(1, t3[6]);
+    tok_ac3.write_bit(1, t3[8]);
+    tok_ac3.write_bit(1, t3[10]);
+    for &p in &CAT6_PROBS {
+        tok_ac3.write_bit(1, p);
+    }
+    tok_ac3.write_bit(1, 128); // negative
+    // n=1 (AC[1]): mag=2114 (+219856 as i16 = +23248), ctx=2 at band 1 (base 33 + 22)
+    tok_ac3.write_bit(1, t3[33 + 22]);
+    tok_ac3.write_bit(1, t3[33 + 22 + 1]);
+    tok_ac3.write_bit(1, t3[33 + 22 + 2]);
+    tok_ac3.write_bit(1, t3[33 + 22 + 3]);
+    tok_ac3.write_bit(1, t3[33 + 22 + 6]);
+    tok_ac3.write_bit(1, t3[33 + 22 + 8]);
+    tok_ac3.write_bit(1, t3[33 + 22 + 10]);
+    for &p in &CAT6_PROBS {
+        tok_ac3.write_bit(1, p);
+    }
+    tok_ac3.write_bit(0, 128); // positive
+    // n=2 (AC[4]): mag=1 (+104), EOB at n=3 (band 3 = 99, ctx=1 = +11)
+    tok_ac3.write_bit(1, t3[66 + 22]);
+    tok_ac3.write_bit(1, t3[66 + 22 + 1]);
+    tok_ac3.write_bit(0, t3[66 + 22 + 2]);
+    tok_ac3.write_bit(0, 128);
+    tok_ac3.write_bit(0, t3[99 + 11]);
+    for _ in 0..48 {
+        tok_ac3.write_bit(0, 128);
+    }
+    let tb_ac3 = tok_ac3.finish();
+    let tag_ac3 = (1u32 << 4) | ((p0_ac3_b.len() as u32) << 5);
+    let mut vp8_ac3 = Vec::new();
+    vp8_ac3.extend_from_slice(&tag_ac3.to_le_bytes()[0..3]);
+    vp8_ac3.extend_from_slice(&[0x9D, 0x01, 0x2A]);
+    vp8_ac3.extend_from_slice(&16u16.to_le_bytes());
+    vp8_ac3.extend_from_slice(&16u16.to_le_bytes());
+    vp8_ac3.extend_from_slice(&p0_ac3_b);
+    vp8_ac3.extend_from_slice(&tb_ac3);
+    let webp_ac3 = webp_rs::riff::mux_vp8(
+        &vp8_ac3,
+        None,
+        16,
+        16,
+        &webp_rs::riff::MuxOptions::default(),
+    )
+    .unwrap();
+    check_yuv_and_rgb_oracle(&oracle, &webp_ac3, "ac3_large_coeff_eob3");
+}
+
+#[test]
+fn diff_vp8_mutation_fuzz_10000_cases() {
+    let Some(oracle) = open_optional(LibWebpOracle::open(), "libwebp") else {
+        return;
+    };
+    let mut seeds = Vec::new();
+    for (w, h, q) in [
+        (21u32, 41u32, 75.0f32),
+        (16, 16, 40.0),
+        (17, 19, 85.0),
+        (33, 25, 60.0),
+    ] {
+        let rgb = make_natural_rgb(w, h);
+        seeds.push(oracle.encode_rgb(&rgb, w, h, q));
+        seeds.push(encode_lossy_rgb(&rgb, w, h, q).unwrap());
+    }
+
+    let mut state: u64 = 0x1357_2468_9ABC_DEF0;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    let mut both_ok = 0usize;
+    let mut diffs = 0usize;
+    for iter in 0..10_000usize {
+        let base = &seeds[iter % seeds.len()];
+        let mut mutated = base.clone();
+        // Keep RIFF container + 10-byte VP8 frame header valid so mutations target VP8 bitstreams
+        let vp8_off = 20usize;
+        let payload_start = vp8_off + 10;
+        if mutated.len() > payload_start {
+            let n_flips = 1 + ((next_u64() as usize) % 3);
+            for _ in 0..n_flips {
+                let idx = payload_start + ((next_u64() as usize) % (mutated.len() - payload_start));
+                let bit = (next_u64() & 7) as u32;
+                mutated[idx] ^= 1u8 << bit;
+            }
+        }
+        let c_res = oracle.decode_yuv(&mutated);
+        let r_res = decode_rgb(&mutated);
+        if let (Some((cw, ch, cy, cu, cv)), Ok((rw, rh, rrgb))) = (c_res, r_res) {
+            both_ok += 1;
+            let dm = webp_rs::riff::demux_webp(&mutated).unwrap();
+            let webp_rs::riff::ImagePayload::Lossy { vp8, .. } = dm.payload else {
+                unreachable!();
+            };
+            let ryuv = webp_rs::vp8::decode_vp8_yuv(vp8, false).unwrap();
+            assert_eq!((rw, rh), (cw, ch));
+            let wu = cw as usize;
+            let hu = ch as usize;
+            let uw = wu.div_ceil(2);
+            let uh = hu.div_ceil(2);
+            let mut yuv_match = true;
+            for r in 0..hu {
+                if ryuv.y[r * ryuv.y_stride..r * ryuv.y_stride + wu] != cy[r * wu..(r + 1) * wu] {
+                    yuv_match = false;
+                    break;
+                }
+            }
+            if yuv_match {
+                for r in 0..uh {
+                    if ryuv.u[r * ryuv.uv_stride..r * ryuv.uv_stride + uw]
+                        != cu[r * uw..(r + 1) * uw]
+                        || ryuv.v[r * ryuv.uv_stride..r * ryuv.uv_stride + uw]
+                            != cv[r * uw..(r + 1) * uw]
+                    {
+                        yuv_match = false;
+                        break;
+                    }
+                }
+            }
+            let (_, _, crgb) = oracle.decode_rgb(&mutated).unwrap();
+            if !yuv_match || rrgb != crgb {
+                diffs += 1;
+            }
+        }
+    }
+    assert!(both_ok > 100, "expected valid mutated decodes: {both_ok}");
+    assert_eq!(
+        diffs, 0,
+        "found {diffs} YUV/RGB diffs across {both_ok} valid decodes"
+    );
+}
+
+#[test]
+fn diff_vp8l_simple2_unsorted_symbols() {
+    struct LsbWriter {
+        out: Vec<u8>,
+        buf: u64,
+        bits: u8,
+    }
+    impl LsbWriter {
+        fn new() -> Self {
+            Self {
+                out: Vec::new(),
+                buf: 0,
+                bits: 0,
+            }
+        }
+        fn write_bits(&mut self, val: u32, n: u8) {
+            self.buf |= (u64::from(val) & ((1u64 << n) - 1)) << self.bits;
+            self.bits += n;
+            while self.bits >= 8 {
+                self.out.push((self.buf & 0xFF) as u8);
+                self.buf >>= 8;
+                self.bits -= 8;
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.bits > 0 {
+                self.out.push((self.buf & 0xFF) as u8);
+            }
+            self.out
+        }
+    }
+
+    fn write_simple_tree(w: &mut LsbWriter, sym0: u8, sym1_opt: Option<u8>, first_8bits: bool) {
+        w.write_bits(1, 1); // is_simple = 1
+        match sym1_opt {
+            None => {
+                w.write_bits(0, 1); // num_symbols = 1
+                w.write_bits(u32::from(first_8bits), 1);
+                w.write_bits(u32::from(sym0), if first_8bits { 8 } else { 1 });
+            }
+            Some(sym1) => {
+                w.write_bits(1, 1); // num_symbols = 2
+                w.write_bits(u32::from(first_8bits), 1);
+                w.write_bits(u32::from(sym0), if first_8bits { 8 } else { 1 });
+                w.write_bits(u32::from(sym1), 8);
+            }
+        }
+    }
+
+    fn build_vp8l_webp(
+        width: u32,
+        height: u32,
+        g_spec: (u8, Option<u8>, bool),
+        r_spec: (u8, Option<u8>, bool),
+        pixel_codes: &[(u8, Option<u8>)],
+    ) -> Vec<u8> {
+        let mut w = LsbWriter::new();
+        w.out.push(0x2F);
+        let hdr = (width - 1) | ((height - 1) << 14);
+        w.out.extend_from_slice(&hdr.to_le_bytes());
+        w.write_bits(0, 1); // no transforms
+        w.write_bits(0, 1); // no color cache
+        w.write_bits(0, 1); // no meta prefix
+        write_simple_tree(&mut w, g_spec.0, g_spec.1, g_spec.2);
+        write_simple_tree(&mut w, r_spec.0, r_spec.1, r_spec.2);
+        write_simple_tree(&mut w, 0, None, false); // B = 0
+        write_simple_tree(&mut w, 255, None, true); // A = 255
+        write_simple_tree(&mut w, 0, None, false); // Distance = 0
+        for &(g_bit, r_bit) in pixel_codes {
+            w.write_bits(u32::from(g_bit), 1);
+            if let Some(rb) = r_bit {
+                w.write_bits(u32::from(rb), 1);
+            }
+        }
+        let vp8l = w.finish();
+        webp_rs::riff::mux_vp8l(
+            &vp8l,
+            width,
+            height,
+            false,
+            &webp_rs::riff::MuxOptions::default(),
+        )
+        .unwrap()
+    }
+
+    let Some(oracle) = open_optional(LibWebpOracle::open(), "libwebp") else {
+        return;
+    };
+
+    // 1. 8-bit unsorted simple-2 prefix code (`sym0=26 > sym1=20` on Green, `sym0=200 > sym1=50` on Red).
+    let webp_8bit = build_vp8l_webp(
+        4,
+        1,
+        (26, Some(20), true),
+        (200, Some(50), true),
+        &[(0, Some(1)), (1, Some(0)), (1, Some(1)), (0, Some(0))],
+    );
+    let (cw8, ch8, c_rgba8) = oracle.decode_rgba(&webp_8bit).unwrap();
+    let (rw8, rh8, r_rgba8) = decode_rgba(&webp_8bit).unwrap();
+    assert_eq!((rw8, rh8), (cw8, ch8));
+    assert_eq!(
+        r_rgba8, c_rgba8,
+        "8-bit simple2 unsorted sym0>sym1 RGBA mismatch vs libwebp"
+    );
+    assert_eq!(
+        r_rgba8,
+        vec![
+            200, 20, 0, 255, 50, 26, 0, 255, 200, 26, 0, 255, 50, 20, 0, 255
+        ]
+    );
+    let (_, _, c_rgb8) = oracle.decode_rgb(&webp_8bit).unwrap();
+    let (_, _, r_rgb8) = decode_rgb(&webp_8bit).unwrap();
+    assert_eq!(r_rgb8, c_rgb8);
+
+    // 2. 1-bit unsorted simple-2 prefix code (`is_first_8bits=0`, `sym0=1 > sym1=0`).
+    let webp_1bit = build_vp8l_webp(
+        4,
+        1,
+        (1, Some(0), false),
+        (0, None, false),
+        &[(0, None), (1, None), (1, None), (0, None)],
+    );
+    let (cw1, ch1, c_rgba1) = oracle.decode_rgba(&webp_1bit).unwrap();
+    let (rw1, rh1, r_rgba1) = decode_rgba(&webp_1bit).unwrap();
+    assert_eq!((rw1, rh1), (cw1, ch1));
+    assert_eq!(
+        r_rgba1, c_rgba1,
+        "1-bit simple2 unsorted sym0>sym1 RGBA mismatch vs libwebp"
+    );
+    assert_eq!(
+        r_rgba1,
+        vec![0, 0, 0, 255, 0, 1, 0, 255, 0, 1, 0, 255, 0, 0, 0, 255]
+    );
+    let (_, _, c_rgb1) = oracle.decode_rgb(&webp_1bit).unwrap();
+    let (_, _, r_rgb1) = decode_rgb(&webp_1bit).unwrap();
+    assert_eq!(r_rgb1, c_rgb1);
 }

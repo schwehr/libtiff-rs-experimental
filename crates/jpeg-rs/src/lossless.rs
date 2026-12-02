@@ -160,10 +160,11 @@ pub(crate) fn write_lossless_u8_interleaved(
     tbl0: &HuffEncodeTable,
     tbl1: &HuffEncodeTable,
     out: &mut Vec<u8>,
+    max_out_len: usize,
 ) -> Result<()> {
     debug_assert!(w > 0 && h > 0);
     let lut0 = LosslessFastLut::from_table(tbl0);
-    let mut writer = BitWriter::new(out);
+    let mut writer = BitWriter::new_bounded(out, max_out_len);
 
     macro_rules! emit_lut {
         ($lut:expr, $diff:expr) => {{
@@ -171,7 +172,7 @@ pub(crate) fn write_lossless_u8_interleaved(
             if entry == 0 {
                 return Err(JpegError::InvalidHuffmanCode);
             }
-            writer.write_raw_bits_u32(entry >> 5, (entry & 31) as u8);
+            writer.write_raw_bits_u32(entry >> 5, (entry & 31) as u8)?;
         }};
     }
 
@@ -211,8 +212,7 @@ pub(crate) fn write_lossless_u8_interleaved(
             6 => write_u8_1c!(|ra, rb, rc| rb + ((ra - rc) >> 1)),
             _ => write_u8_1c!(|ra, rb, _| (ra + rb) >> 1),
         }
-        writer.flush_ones();
-        return Ok(());
+        return writer.flush_ones();
     }
 
     let lut1 = LosslessFastLut::from_table(tbl1);
@@ -280,8 +280,7 @@ pub(crate) fn write_lossless_u8_interleaved(
         6 => write_u8_3c!(|ra, rb, rc| rb + ((ra - rc) >> 1)),
         _ => write_u8_3c!(|ra, rb, _| (ra + rb) >> 1),
     }
-    writer.flush_ones();
-    Ok(())
+    writer.flush_ones()
 }
 
 /// Fast direct-to-interleaved 8-bit `SOF3` lossless decode (`nc == 1` or `3`, `1x1`, `pt == 0`, `ri == 0`).
@@ -545,6 +544,7 @@ fn count_lossless_freqs_single(
 }
 
 /// Fast single-component entropy writing (`ns == 1, ri == 0`) with hoisted predictor.
+#[allow(clippy::too_many_arguments)]
 fn write_lossless_single(
     plane: &[u16],
     w: usize,
@@ -553,9 +553,10 @@ fn write_lossless_single(
     default_pred: i32,
     tbl: &HuffEncodeTable,
     out: &mut Vec<u8>,
+    max_out_len: usize,
 ) -> Result<()> {
     debug_assert!(w > 0 && h > 0);
-    let mut writer = BitWriter::new(out);
+    let mut writer = BitWriter::new_bounded(out, max_out_len);
     let emit = |w: &mut BitWriter<'_>, diff: i16| -> Result<()> {
         let (cat, extra) = BitWriter::encode_category_bits(i32::from(diff));
         let extra_len = if cat == 16 { 0 } else { cat };
@@ -597,8 +598,7 @@ fn write_lossless_single(
         6 => write_rows!(|ra, rb, rc| rb + ((ra - rc) >> 1)),
         _ => write_rows!(|ra, rb, _| (ra + rb) >> 1),
     }
-    writer.flush_ones();
-    Ok(())
+    writer.flush_ones()
 }
 
 type ShiftedPlanes<'a> = (Vec<Cow<'a, [u16]>>, Vec<(usize, usize)>);
@@ -663,6 +663,7 @@ pub(crate) fn encode_lossless_scan(
     huff_tables: Option<&[&HuffEncodeTable]>,
     mut freq_out: Option<&mut [[u64; 257]]>,
     out: &mut Vec<u8>,
+    max_out_len: usize,
 ) -> Result<()> {
     let precision = frame.precision;
     let psv = scan.ss;
@@ -699,7 +700,7 @@ pub(crate) fn encode_lossless_scan(
         }
         if let Some(tbls) = huff_tables {
             let tbl = tbls[usize::from(sc.dc_tbl_no)];
-            write_lossless_single(plane, cw, ch, psv, default_pred, tbl, out)?;
+            write_lossless_single(plane, cw, ch, psv, default_pred, tbl, out, max_out_len)?;
         }
         return Ok(());
     }
@@ -785,7 +786,7 @@ pub(crate) fn encode_lossless_scan(
             let t0 = tbls[slot0];
             let t1 = tbls[slot1];
             let t2 = tbls[slot2];
-            let mut writer = BitWriter::new(out);
+            let mut writer = BitWriter::new_bounded(out, max_out_len);
             let mut emit = |tbl: &HuffEncodeTable, diff: i16| -> Result<()> {
                 let (cat, extra) = BitWriter::encode_category_bits(i32::from(diff));
                 let extra_len = if cat == 16 { 0 } else { cat };
@@ -842,12 +843,11 @@ pub(crate) fn encode_lossless_scan(
                 6 => write_u16_3c!(|ra, rb, rc| rb + ((ra - rc) >> 1)),
                 _ => write_u16_3c!(|ra, rb, _| (ra + rb) >> 1),
             }
-            writer.flush_ones();
-            return Ok(());
+            return writer.flush_ones();
         }
     }
 
-    let mut writer = huff_tables.map(|_| BitWriter::new(out));
+    let mut writer = huff_tables.map(|_| BitWriter::new_bounded(out, max_out_len));
     let mut mcu_idx = 0usize;
     let mut rst_num = 0u8;
     let mut first_line_of_restart = vec![true; ns];
@@ -909,7 +909,7 @@ pub(crate) fn encode_lossless_scan(
             mcu_idx += 1;
             if ri > 0 && mcu_idx < total_mcus && mcu_idx.is_multiple_of(ri) {
                 if let Some(ref mut w) = writer {
-                    w.emit_restart(rst_num);
+                    w.emit_restart(rst_num)?;
                 }
                 rst_num = (rst_num + 1) & 7;
             }
@@ -917,7 +917,7 @@ pub(crate) fn encode_lossless_scan(
     }
 
     if let Some(ref mut w) = writer {
-        w.flush_ones();
+        w.flush_ones()?;
     }
     Ok(())
 }

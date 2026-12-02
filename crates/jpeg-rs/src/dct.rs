@@ -785,6 +785,12 @@ fn idct_1d_2tap(x0: i32, x1: i32, shift: u32) -> [i32; 8] {
     ]
 }
 
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn dequant_elem_exact(c: i32, q: u16) -> i32 {
+    (c.clamp(-16384, 16384) * i32::from(q)).clamp(-16384, 16383)
+}
+
 /// Bit-exact 8-bit 1-AC (`(0,0)` + `(0,1)`) IDCT matching `tiff_simd::jpeg_simd::idct8x8_u8`.
 #[inline]
 fn idct_8bit_1ac_strided(
@@ -794,8 +800,8 @@ fn idct_8bit_1ac_strided(
     out: &mut [u8],
     stride: usize,
 ) {
-    let c0 = (i64::from(dc_coef) * i64::from(quant.values[0])).clamp(-16384, 16383) as i32;
-    let c1 = (i64::from(ac_coef) * i64::from(quant.values[1])).clamp(-16384, 16383) as i32;
+    let c0 = dequant_elem_exact(dc_coef, quant.values[0]);
+    let c1 = dequant_elem_exact(ac_coef, quant.values[1]);
     let w0 = (c0 << IDCT_PASS1_BITS_8).clamp(-16384, 16383);
     let w1 = (c1 << IDCT_PASS1_BITS_8).clamp(-16384, 16383);
     let res = idct_1d_2tap(w0, w1, IDCT_CONST_BITS + IDCT_PASS1_BITS_8 + 3);
@@ -823,8 +829,8 @@ fn idct_8bit_1col_strided(
     out: &mut [u8],
     stride: usize,
 ) {
-    let c0 = (i64::from(dc_coef) * i64::from(quant.values[0])).clamp(-16384, 16383) as i32;
-    let c1 = (i64::from(ac10_coef) * i64::from(quant.values[8])).clamp(-16384, 16383) as i32;
+    let c0 = dequant_elem_exact(dc_coef, quant.values[0]);
+    let c1 = dequant_elem_exact(ac10_coef, quant.values[8]);
     let col = idct_1d_2tap(c0, c1, IDCT_CONST_BITS - IDCT_PASS1_BITS_8);
     for (r, &w) in col.iter().enumerate() {
         let wc = w.clamp(-16384, 16383);
@@ -842,10 +848,10 @@ fn idct_8bit_2x2_strided(
     out: &mut [u8],
     stride: usize,
 ) {
-    let c00 = (i64::from(dc_coef) * i64::from(quant.values[0])).clamp(-16384, 16383) as i32;
-    let c01 = (i64::from(coeffs_nat[1]) * i64::from(quant.values[1])).clamp(-16384, 16383) as i32;
-    let c10 = (i64::from(coeffs_nat[8]) * i64::from(quant.values[8])).clamp(-16384, 16383) as i32;
-    let c11 = (i64::from(coeffs_nat[9]) * i64::from(quant.values[9])).clamp(-16384, 16383) as i32;
+    let c00 = dequant_elem_exact(dc_coef, quant.values[0]);
+    let c01 = dequant_elem_exact(coeffs_nat[1], quant.values[1]);
+    let c10 = dequant_elem_exact(coeffs_nat[8], quant.values[8]);
+    let c11 = dequant_elem_exact(coeffs_nat[9], quant.values[9]);
     let col0 = idct_1d_2tap(c00, c10, IDCT_CONST_BITS - IDCT_PASS1_BITS_8);
     let col1 = if c11 == 0 {
         [(c01 << IDCT_PASS1_BITS_8).clamp(-16384, 16383); 8]
@@ -865,7 +871,7 @@ fn idct_8bit_2x2_strided(
 }
 
 /// Bit-exact 8-bit row-0 IDCT (`coeffs[1..64]` nonzero only in `0..8`) matching `idct8x8_u8`.
-#[inline(never)]
+#[inline]
 fn idct_8bit_row0_strided(
     coeffs_nat: &[i32; 64],
     dc_coef: i32,
@@ -874,11 +880,9 @@ fn idct_8bit_row0_strided(
     stride: usize,
 ) {
     let mut w = [0i32; 8];
-    w[0] = (((i64::from(dc_coef) * i64::from(quant.values[0])).clamp(-16384, 16383) as i32)
-        << IDCT_PASS1_BITS_8)
-        .clamp(-16384, 16383);
+    w[0] = (dequant_elem_exact(dc_coef, quant.values[0]) << IDCT_PASS1_BITS_8).clamp(-16384, 16383);
     for k in 1..8 {
-        let d = (i64::from(coeffs_nat[k]) * i64::from(quant.values[k])).clamp(-16384, 16383) as i32;
+        let d = dequant_elem_exact(coeffs_nat[k], quant.values[k]);
         w[k] = (d << IDCT_PASS1_BITS_8).clamp(-16384, 16383);
     }
     let res = idct_1d_8tap(w, IDCT_CONST_BITS + IDCT_PASS1_BITS_8 + 3);
@@ -898,7 +902,7 @@ fn idct_8bit_row0_strided(
 }
 
 /// Bit-exact 8-bit col-0 IDCT (nonzero only in `0,8,16,...,56`) matching `idct8x8_u8`.
-#[inline(never)]
+#[inline]
 fn idct_8bit_col0_strided(
     coeffs_nat: &[i32; 64],
     dc_coef: i32,
@@ -907,18 +911,38 @@ fn idct_8bit_col0_strided(
     stride: usize,
 ) {
     let mut c = [0i32; 8];
-    c[0] = (i64::from(dc_coef) * i64::from(quant.values[0])).clamp(-16384, 16383) as i32;
+    c[0] = dequant_elem_exact(dc_coef, quant.values[0]);
     for (r, slot) in c.iter_mut().enumerate().skip(1) {
         let idx = r * 8;
-        *slot =
-            (i64::from(coeffs_nat[idx]) * i64::from(quant.values[idx])).clamp(-16384, 16383) as i32;
+        *slot = dequant_elem_exact(coeffs_nat[idx], quant.values[idx]);
     }
     let col = idct_1d_8tap(c, IDCT_CONST_BITS - IDCT_PASS1_BITS_8);
     for (r, &w) in col.iter().enumerate() {
         let wc = w.clamp(-16384, 16383);
         let val = (((wc + 16) >> 5) + 128).clamp(0, 255) as u8;
-        out[r * stride..r * stride + 8].fill(val);
+        out[r * stride..r * stride + 8].copy_from_slice(&[val; 8]);
     }
+}
+
+/// Perform 8-bit integer IDCT directly from natural-order coefficients using fast bit-exact
+/// sparse paths driven by `nat_or`, falling back to `tiff_simd::jpeg_simd::idct8x8_u8_with_level`.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+pub(crate) fn idct_8bit_natural_sparse_strided_inlined(
+    coeffs_nat: &mut [i32; 64],
+    dc_coef: i32,
+    nat_or: u8,
+    quant: &QuantTable,
+    out: &mut [u8],
+    stride: usize,
+    level: SimdLevel,
+) {
+    if nat_or >= 8 && (nat_or & 7) != 0 && nat_or != 9 {
+        coeffs_nat[0] = dc_coef;
+        idct8x8_u8_with_level(coeffs_nat, &quant.values, out, stride, level);
+        return;
+    }
+    idct_8bit_sparse_fallback(coeffs_nat, dc_coef, nat_or, quant, out, stride);
 }
 
 /// Perform 8-bit integer IDCT directly from natural-order coefficients using fast bit-exact
@@ -933,6 +957,23 @@ pub(crate) fn idct_8bit_natural_sparse_strided(
     out: &mut [u8],
     stride: usize,
     level: SimdLevel,
+) {
+    if nat_or >= 8 && (nat_or & 7) != 0 && nat_or != 9 {
+        coeffs_nat[0] = dc_coef;
+        idct8x8_u8_with_level(coeffs_nat, &quant.values, out, stride, level);
+        return;
+    }
+    idct_8bit_sparse_fallback(coeffs_nat, dc_coef, nat_or, quant, out, stride);
+}
+
+#[inline(never)]
+fn idct_8bit_sparse_fallback(
+    coeffs_nat: &[i32; 64],
+    dc_coef: i32,
+    nat_or: u8,
+    quant: &QuantTable,
+    out: &mut [u8],
+    stride: usize,
 ) {
     if nat_or == 1 {
         idct_8bit_1ac_strided(dc_coef, coeffs_nat[1], quant, out, stride);
@@ -950,12 +991,7 @@ pub(crate) fn idct_8bit_natural_sparse_strided(
         idct_8bit_row0_strided(coeffs_nat, dc_coef, quant, out, stride);
         return;
     }
-    if nat_or.trailing_zeros() >= 3 {
-        idct_8bit_col0_strided(coeffs_nat, dc_coef, quant, out, stride);
-        return;
-    }
-    coeffs_nat[0] = dc_coef;
-    idct8x8_u8_with_level(coeffs_nat, &quant.values, out, stride, level);
+    idct_8bit_col0_strided(coeffs_nat, dc_coef, quant, out, stride);
 }
 
 /// Fast DC-only 8-bit block fill bit-exact with `tiff_simd::jpeg_simd::idct8x8_u8` (`PASS1_BITS=2`).
@@ -966,30 +1002,28 @@ pub(crate) fn idct_8bit_dc_only_strided(
     out: &mut [u8],
     stride: usize,
 ) {
-    let nat0 = (i64::from(dc_coeff) * i64::from(dc_quant)).clamp(-16384, 16383) as i32;
+    let nat0 = dequant_elem_exact(dc_coeff, dc_quant);
     let ws0 = (nat0 << 2).clamp(-16384, 16383);
     let val = (((ws0 + 16) >> 5) + 128).clamp(0, 255) as u8;
+    let row_bytes = [val; 8];
     for row in 0..8 {
-        out[row * stride..row * stride + 8].fill(val);
+        out[row * stride..row * stride + 8].copy_from_slice(&row_bytes);
     }
 }
 
-/// Dequantize zigzag-ordered `i16` coefficients and compute 8-bit IDCT directly into a strided plane.
-pub(crate) fn dequantize_idct_8bit_zigzag_strided(
+/// Dequantize zigzag-ordered `i16` coefficients and compute 8-bit IDCT directly into a strided plane,
+/// intended for inline execution inside `dispatch_fast_ctx_with_level`.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+pub(crate) fn dequantize_idct_8bit_zigzag_strided_inlined(
     coeffs_zz: &[i16; 64],
     quant: &QuantTable,
     out: &mut [u8],
     stride: usize,
     level: SimdLevel,
 ) {
-    let mut all_ac_zero = true;
-    for chunk in coeffs_zz[1..64].chunks_exact(7) {
-        if (chunk[0] | chunk[1] | chunk[2] | chunk[3] | chunk[4] | chunk[5] | chunk[6]) != 0 {
-            all_ac_zero = false;
-            break;
-        }
-    }
-    if all_ac_zero {
+    let ac_or = coeffs_zz[1..].iter().fold(0i16, |acc, &c| acc | c);
+    if ac_or == 0 {
         idct_8bit_dc_only_strided(i32::from(coeffs_zz[0]), quant.values[0], out, stride);
         return;
     }
@@ -998,16 +1032,6 @@ pub(crate) fn dequantize_idct_8bit_zigzag_strided(
         nat[usize::from(nat_idx)] = i32::from(coeffs_zz[zz_idx]);
     }
     idct8x8_u8_with_level(&nat, &quant.values, out, stride, level);
-}
-
-/// Dequantize zigzag-ordered `i16` coefficients and compute 8-bit IDCT into `[0..=255]`.
-pub(crate) fn dequantize_idct_8bit_zigzag(
-    coeffs_zz: &[i16; 64],
-    quant: &QuantTable,
-    out_u8: &mut [u8; 64],
-    level: SimdLevel,
-) {
-    dequantize_idct_8bit_zigzag_strided(coeffs_zz, quant, out_u8, 8, level);
 }
 
 /// Fast DC-only 12-bit block fill bit-exact with `tiff_simd::jpeg_simd::idct8x8_u12` (`PASS1_BITS=1`).
@@ -1090,7 +1114,7 @@ mod tests {
             }
             let dc_coef = ((next_u64() % 4095) as i32) - 2048;
             let mut coeffs = [0i32; 64];
-            let nat_or: u8 = match case % 6 {
+            let nat_or: u8 = match case % 10 {
                 0 => {
                     // dc-only
                     let mut got = [0u8; 64];
@@ -1130,7 +1154,7 @@ mod tests {
                         m
                     }
                 }
-                _ => {
+                5 => {
                     let mut m = 0u8;
                     for r in 1..8usize {
                         if next_u64().is_multiple_of(2) {
@@ -1145,25 +1169,104 @@ mod tests {
                         m
                     }
                 }
+                6 => {
+                    // 4x4 upper-left
+                    let mut m = 0u8;
+                    for r in 0..4usize {
+                        for c in 0..4usize {
+                            if (r != 0 || c != 0) && next_u64().is_multiple_of(2) {
+                                coeffs[r * 8 + c] = ((next_u64() % 4095) as i32) - 2048;
+                                m |= (r * 8 + c) as u8;
+                            }
+                        }
+                    }
+                    coeffs[27] = -31;
+                    m | 0x1b
+                }
+                7 => {
+                    // cols 0..4 only
+                    let mut m = 0u8;
+                    for r in 0..8usize {
+                        for c in 0..4usize {
+                            if (r != 0 || c != 0) && next_u64().is_multiple_of(2) {
+                                coeffs[r * 8 + c] = ((next_u64() % 4095) as i32) - 2048;
+                                m |= (r * 8 + c) as u8;
+                            }
+                        }
+                    }
+                    coeffs[59] = 43;
+                    m | 0x3b
+                }
+                8 => {
+                    // rows 0..4 (or rows 0..2) only
+                    let max_r = if case % 20 == 8 { 2 } else { 4 };
+                    let mut m = 0u8;
+                    for r in 0..max_r {
+                        for c in 0..8usize {
+                            if (r != 0 || c != 0) && next_u64().is_multiple_of(2) {
+                                coeffs[r * 8 + c] = ((next_u64() % 4095) as i32) - 2048;
+                                m |= (r * 8 + c) as u8;
+                            }
+                        }
+                    }
+                    coeffs[(max_r - 1) * 8 + 7] = -67;
+                    m | ((max_r - 1) * 8 + 7) as u8
+                }
+                _ => {
+                    // Full 8x8 dense block with extreme range
+                    let mut m = 0u8;
+                    for (idx, slot) in coeffs.iter_mut().enumerate().skip(1) {
+                        if next_u64().is_multiple_of(2) {
+                            *slot = ((next_u64() % 65535) as i32) - 32768;
+                            m |= idx as u8;
+                        }
+                    }
+                    coeffs[63] = 32767;
+                    m | 63
+                }
             };
             let mut got = [0u8; 64];
             let mut exp = [0u8; 64];
             let mut full = coeffs;
             full[0] = dc_coef;
-            idct_8bit_natural_sparse_strided(
-                &mut coeffs,
-                dc_coef,
-                nat_or,
-                &quant,
-                &mut got,
-                8,
+            tiff_simd::dispatch_fast_ctx_with_level(
                 level,
+                (&mut coeffs, &mut got),
+                |(c_nat, dst)| {
+                    idct_8bit_natural_sparse_strided_inlined(
+                        c_nat, dc_coef, nat_or, &quant, dst, 8, level,
+                    );
+                },
+                |(c_nat, dst)| {
+                    idct_8bit_natural_sparse_strided(c_nat, dc_coef, nat_or, &quant, dst, 8, level);
+                },
             );
             idct8x8_u8_with_level(&full, &quant.values, &mut exp, 8, level);
             assert_eq!(
                 got, exp,
                 "sparse nat_or={nat_or:#x} mismatch at case {case}"
             );
+            // Also verify zigzag sparse IDCT bit-exactness.
+            let mut zz = [0i16; 64];
+            for (zi, &ni) in ZIGZAG_NAT_U8.iter().enumerate() {
+                zz[zi] = full[usize::from(ni)].clamp(-32768, 32767) as i16;
+            }
+            full[0] = i32::from(zz[0]);
+            for zi in 1..64usize {
+                full[usize::from(ZIGZAG_NAT_U8[zi])] = i32::from(zz[zi]);
+            }
+            idct8x8_u8_with_level(&full, &quant.values, &mut exp, 8, level);
+            tiff_simd::dispatch_fast_ctx_with_level(
+                level,
+                &mut got,
+                |dst| {
+                    dequantize_idct_8bit_zigzag_strided_inlined(&zz, &quant, dst, 8, level);
+                },
+                |dst| {
+                    dequantize_idct_8bit_zigzag_strided_inlined(&zz, &quant, dst, 8, level);
+                },
+            );
+            assert_eq!(got, exp, "zigzag mismatch at case {case}");
         }
 
         // Verify 8-block ISLOW batched FDCT + FastQuantZz matches tiff-simd ISLOW bit-for-bit

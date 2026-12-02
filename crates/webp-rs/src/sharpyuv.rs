@@ -8,8 +8,8 @@
 
 use crate::error::{Result, WebpError};
 use std::sync::OnceLock;
-use tiff_simd::SimdLevel;
 use tiff_simd::webp_simd::{vp8_yuv_to_rgb_planar_with_level, vp8_yuv_to_rgba_planar_with_level};
+use tiff_simd::{SimdLevel, dispatch_fast_ctx_with_level};
 
 const YUV_FIX: i32 = 16;
 const YUV_HALF: i32 = 1 << (YUV_FIX - 1);
@@ -100,6 +100,20 @@ impl YuvMatrix {
             return Err(WebpError::InvalidInput("invalid YuvMatrix range bounds"));
         }
         Ok(())
+    }
+
+    #[inline]
+    fn fits_i32(&self) -> bool {
+        let sum_abs = |c: &[i32; 4], scale: i64| -> i64 {
+            (i64::from(c[0].unsigned_abs())
+                + i64::from(c[1].unsigned_abs())
+                + i64::from(c[2].unsigned_abs()))
+                * scale
+                + i64::from(c[3].unsigned_abs()) * (scale / 255)
+        };
+        sum_abs(&self.rgb_to_y, 255) < 1_000_000_000
+            && sum_abs(&self.rgb_to_u, 1020) < 1_000_000_000
+            && sum_abs(&self.rgb_to_v, 1020) < 1_000_000_000
     }
 }
 
@@ -238,6 +252,155 @@ pub fn rgba_to_yuv420_sharp(
 }
 
 #[allow(clippy::many_single_char_names)]
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn convert_to_yuv420_fast_i32_inner(
+    src: &[u8],
+    frame: &mut Yuv420Frame,
+    w: usize,
+    h: usize,
+    stride: usize,
+    bpp: usize,
+    m: YuvMatrix,
+) {
+    let uv_w = frame.uv_stride;
+    let uv_h = h.div_ceil(2);
+    let my0 = m.rgb_to_y[0];
+    let my1 = m.rgb_to_y[1];
+    let my2 = m.rgb_to_y[2];
+    let my3 = m.rgb_to_y[3] + YUV_HALF;
+    let mu0 = m.rgb_to_u[0];
+    let mu1 = m.rgb_to_u[1];
+    let mu2 = m.rgb_to_u[2];
+    let mu3 = (m.rgb_to_u[3] << 2) + (1 << (YUV_FIX + 1));
+    let mv0 = m.rgb_to_v[0];
+    let mv1 = m.rgb_to_v[1];
+    let mv2 = m.rgb_to_v[2];
+    let mv3 = (m.rgb_to_v[3] << 2) + (1 << (YUV_FIX + 1));
+    let y_min = m.y_min.clamp(0, 255);
+    let y_max = m.y_max.clamp(0, 255);
+    let uv_min = m.uv_min.clamp(0, 255);
+    let uv_max = m.uv_max.clamp(0, 255);
+    let min_stride = w * bpp;
+
+    for y in 0..h {
+        let row = &src[y * stride..y * stride + min_stride];
+        let y_row = &mut frame.y[y * w..(y + 1) * w];
+        if bpp == 3 {
+            let (chunks, _) = row.as_chunks::<3>();
+            let (c8, tail) = chunks.as_chunks::<8>();
+            let (d8, d_tail) = y_row.as_chunks_mut::<8>();
+            for (dst, src8) in d8.iter_mut().zip(c8) {
+                for k in 0..8 {
+                    let px = src8[k];
+                    dst[k] = ((my0 * i32::from(px[0])
+                        + my1 * i32::from(px[1])
+                        + my2 * i32::from(px[2])
+                        + my3)
+                        >> YUV_FIX)
+                        .clamp(y_min, y_max) as u8;
+                }
+            }
+            for (dst, px) in d_tail.iter_mut().zip(tail) {
+                *dst = ((my0 * i32::from(px[0])
+                    + my1 * i32::from(px[1])
+                    + my2 * i32::from(px[2])
+                    + my3)
+                    >> YUV_FIX)
+                    .clamp(y_min, y_max) as u8;
+            }
+        } else {
+            let (chunks, _) = row.as_chunks::<4>();
+            let (c8, tail) = chunks.as_chunks::<8>();
+            let (d8, d_tail) = y_row.as_chunks_mut::<8>();
+            for (dst, src8) in d8.iter_mut().zip(c8) {
+                for k in 0..8 {
+                    let px = src8[k];
+                    dst[k] = ((my0 * i32::from(px[0])
+                        + my1 * i32::from(px[1])
+                        + my2 * i32::from(px[2])
+                        + my3)
+                        >> YUV_FIX)
+                        .clamp(y_min, y_max) as u8;
+                }
+            }
+            for (dst, px) in d_tail.iter_mut().zip(tail) {
+                *dst = ((my0 * i32::from(px[0])
+                    + my1 * i32::from(px[1])
+                    + my2 * i32::from(px[2])
+                    + my3)
+                    >> YUV_FIX)
+                    .clamp(y_min, y_max) as u8;
+            }
+        }
+    }
+
+    let even_uv_w = w / 2;
+    let odd_tail = w & 1;
+    let uv_shift = YUV_FIX + 2;
+    for cy in 0..uv_h {
+        let y0 = cy * 2;
+        let y1 = (y0 + 1).min(h - 1);
+        let r0 = &src[y0 * stride..y0 * stride + min_stride];
+        let r1 = &src[y1 * stride..y1 * stride + min_stride];
+        let u_row = &mut frame.u[cy * uv_w..cy * uv_w + uv_w];
+        let v_row = &mut frame.v[cy * uv_w..cy * uv_w + uv_w];
+        if bpp == 3 {
+            let (c0, _) = r0[..even_uv_w * 6].as_chunks::<6>();
+            let (c1, _) = r1[..even_uv_w * 6].as_chunks::<6>();
+            for ((u_dst, v_dst), (p0, p1)) in u_row[..even_uv_w]
+                .iter_mut()
+                .zip(v_row[..even_uv_w].iter_mut())
+                .zip(c0.iter().zip(c1))
+            {
+                let r_sum =
+                    i32::from(p0[0]) + i32::from(p0[3]) + i32::from(p1[0]) + i32::from(p1[3]);
+                let g_sum =
+                    i32::from(p0[1]) + i32::from(p0[4]) + i32::from(p1[1]) + i32::from(p1[4]);
+                let b_sum =
+                    i32::from(p0[2]) + i32::from(p0[5]) + i32::from(p1[2]) + i32::from(p1[5]);
+                *u_dst = ((mu0 * r_sum + mu1 * g_sum + mu2 * b_sum + mu3) >> uv_shift)
+                    .clamp(uv_min, uv_max) as u8;
+                *v_dst = ((mv0 * r_sum + mv1 * g_sum + mv2 * b_sum + mv3) >> uv_shift)
+                    .clamp(uv_min, uv_max) as u8;
+            }
+        } else {
+            let (c0, _) = r0[..even_uv_w * 8].as_chunks::<8>();
+            let (c1, _) = r1[..even_uv_w * 8].as_chunks::<8>();
+            for ((u_dst, v_dst), (p0, p1)) in u_row[..even_uv_w]
+                .iter_mut()
+                .zip(v_row[..even_uv_w].iter_mut())
+                .zip(c0.iter().zip(c1))
+            {
+                let r_sum =
+                    i32::from(p0[0]) + i32::from(p0[4]) + i32::from(p1[0]) + i32::from(p1[4]);
+                let g_sum =
+                    i32::from(p0[1]) + i32::from(p0[5]) + i32::from(p1[1]) + i32::from(p1[5]);
+                let b_sum =
+                    i32::from(p0[2]) + i32::from(p0[6]) + i32::from(p1[2]) + i32::from(p1[6]);
+                *u_dst = ((mu0 * r_sum + mu1 * g_sum + mu2 * b_sum + mu3) >> uv_shift)
+                    .clamp(uv_min, uv_max) as u8;
+                *v_dst = ((mv0 * r_sum + mv1 * g_sum + mv2 * b_sum + mv3) >> uv_shift)
+                    .clamp(uv_min, uv_max) as u8;
+            }
+        }
+        if odd_tail != 0 {
+            let off = (w - 1) * bpp;
+            let r_sum = i32::from(r0[off]) + i32::from(r1[off]);
+            let g_sum = i32::from(r0[off + 1]) + i32::from(r1[off + 1]);
+            let b_sum = i32::from(r0[off + 2]) + i32::from(r1[off + 2]);
+            u_row[even_uv_w] =
+                ((mu0 * r_sum + mu1 * g_sum + mu2 * b_sum + (m.rgb_to_u[3] << 1) + (1 << YUV_FIX))
+                    >> (YUV_FIX + 1))
+                    .clamp(uv_min, uv_max) as u8;
+            v_row[even_uv_w] =
+                ((mv0 * r_sum + mv1 * g_sum + mv2 * b_sum + (m.rgb_to_v[3] << 1) + (1 << YUV_FIX))
+                    >> (YUV_FIX + 1))
+                    .clamp(uv_min, uv_max) as u8;
+        }
+    }
+}
+
 fn convert_to_yuv420_fast(
     src: &[u8],
     width: u32,
@@ -246,6 +409,18 @@ fn convert_to_yuv420_fast(
     bpp: usize,
     m: &YuvMatrix,
 ) -> Result<Yuv420Frame> {
+    convert_to_yuv420_fast_with_level(src, width, height, stride, bpp, m, SimdLevel::detect())
+}
+
+fn convert_to_yuv420_fast_with_level(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    bpp: usize,
+    m: &YuvMatrix,
+    level: SimdLevel,
+) -> Result<Yuv420Frame> {
     m.validate()?;
     validate_rgb_input(src, width, height, stride, bpp)?;
     let w = width as usize;
@@ -253,6 +428,16 @@ fn convert_to_yuv420_fast(
     let uv_w = w.div_ceil(2);
     let uv_h = h.div_ceil(2);
     let mut frame = Yuv420Frame::new(width, height)?;
+    if m.fits_i32() {
+        let matrix = *m;
+        dispatch_fast_ctx_with_level(
+            level,
+            (src, &mut frame),
+            |(s, f)| convert_to_yuv420_fast_i32_inner(s, f, w, h, stride, bpp, matrix),
+            |(s, f)| convert_to_yuv420_fast_i32_inner(s, f, w, h, stride, bpp, matrix),
+        );
+        return Ok(frame);
+    }
 
     let (my0, my1, my2, my3) = (
         i64::from(m.rgb_to_y[0]),
@@ -315,24 +500,25 @@ fn convert_to_yuv420_fast(
         let u_row = &mut frame.u[cy * uv_w..cy * uv_w + uv_w];
         let v_row = &mut frame.v[cy * uv_w..cy * uv_w + uv_w];
 
+        let uv_half = 1i64 << (YUV_FIX + 1);
+        let uv_shift = YUV_FIX + 2;
         if bpp == 3 {
             for ((u_dst, v_dst), (c0, c1)) in u_row[..even_uv_w]
                 .iter_mut()
                 .zip(v_row[..even_uv_w].iter_mut())
                 .zip(r0.chunks_exact(6).zip(r1.chunks_exact(6)))
             {
-                let r_avg =
-                    (i64::from(c0[0]) + i64::from(c0[3]) + i64::from(c1[0]) + i64::from(c1[3]) + 2)
-                        >> 2;
-                let g_avg =
-                    (i64::from(c0[1]) + i64::from(c0[4]) + i64::from(c1[1]) + i64::from(c1[4]) + 2)
-                        >> 2;
-                let b_avg =
-                    (i64::from(c0[2]) + i64::from(c0[5]) + i64::from(c1[2]) + i64::from(c1[5]) + 2)
-                        >> 2;
-                *u_dst = ((mu0 * r_avg + mu1 * g_avg + mu2 * b_avg + mu3 + yuv_half) >> YUV_FIX)
+                let r_sum =
+                    i64::from(c0[0]) + i64::from(c0[3]) + i64::from(c1[0]) + i64::from(c1[3]);
+                let g_sum =
+                    i64::from(c0[1]) + i64::from(c0[4]) + i64::from(c1[1]) + i64::from(c1[4]);
+                let b_sum =
+                    i64::from(c0[2]) + i64::from(c0[5]) + i64::from(c1[2]) + i64::from(c1[5]);
+                *u_dst = ((mu0 * r_sum + mu1 * g_sum + mu2 * b_sum + (mu3 << 2) + uv_half)
+                    >> uv_shift)
                     .clamp(uv_min, uv_max) as u8;
-                *v_dst = ((mv0 * r_avg + mv1 * g_avg + mv2 * b_avg + mv3 + yuv_half) >> YUV_FIX)
+                *v_dst = ((mv0 * r_sum + mv1 * g_sum + mv2 * b_sum + (mv3 << 2) + uv_half)
+                    >> uv_shift)
                     .clamp(uv_min, uv_max) as u8;
             }
         } else {
@@ -341,32 +527,33 @@ fn convert_to_yuv420_fast(
                 .zip(v_row[..even_uv_w].iter_mut())
                 .zip(r0.chunks_exact(8).zip(r1.chunks_exact(8)))
             {
-                let r_avg =
-                    (i64::from(c0[0]) + i64::from(c0[4]) + i64::from(c1[0]) + i64::from(c1[4]) + 2)
-                        >> 2;
-                let g_avg =
-                    (i64::from(c0[1]) + i64::from(c0[5]) + i64::from(c1[1]) + i64::from(c1[5]) + 2)
-                        >> 2;
-                let b_avg =
-                    (i64::from(c0[2]) + i64::from(c0[6]) + i64::from(c1[2]) + i64::from(c1[6]) + 2)
-                        >> 2;
-                *u_dst = ((mu0 * r_avg + mu1 * g_avg + mu2 * b_avg + mu3 + yuv_half) >> YUV_FIX)
+                let r_sum =
+                    i64::from(c0[0]) + i64::from(c0[4]) + i64::from(c1[0]) + i64::from(c1[4]);
+                let g_sum =
+                    i64::from(c0[1]) + i64::from(c0[5]) + i64::from(c1[1]) + i64::from(c1[5]);
+                let b_sum =
+                    i64::from(c0[2]) + i64::from(c0[6]) + i64::from(c1[2]) + i64::from(c1[6]);
+                *u_dst = ((mu0 * r_sum + mu1 * g_sum + mu2 * b_sum + (mu3 << 2) + uv_half)
+                    >> uv_shift)
                     .clamp(uv_min, uv_max) as u8;
-                *v_dst = ((mv0 * r_avg + mv1 * g_avg + mv2 * b_avg + mv3 + yuv_half) >> YUV_FIX)
+                *v_dst = ((mv0 * r_sum + mv1 * g_sum + mv2 * b_sum + (mv3 << 2) + uv_half)
+                    >> uv_shift)
                     .clamp(uv_min, uv_max) as u8;
             }
         }
         if odd_tail != 0 {
             let off = (w - 1) * bpp;
-            let r_avg = (i64::from(r0[off]) + i64::from(r1[off]) + 1) >> 1;
-            let g_avg = (i64::from(r0[off + 1]) + i64::from(r1[off + 1]) + 1) >> 1;
-            let b_avg = (i64::from(r0[off + 2]) + i64::from(r1[off + 2]) + 1) >> 1;
-            u_row[even_uv_w] = ((mu0 * r_avg + mu1 * g_avg + mu2 * b_avg + mu3 + yuv_half)
-                >> YUV_FIX)
-                .clamp(uv_min, uv_max) as u8;
-            v_row[even_uv_w] = ((mv0 * r_avg + mv1 * g_avg + mv2 * b_avg + mv3 + yuv_half)
-                >> YUV_FIX)
-                .clamp(uv_min, uv_max) as u8;
+            let r_sum = i64::from(r0[off]) + i64::from(r1[off]);
+            let g_sum = i64::from(r0[off + 1]) + i64::from(r1[off + 1]);
+            let b_sum = i64::from(r0[off + 2]) + i64::from(r1[off + 2]);
+            u_row[even_uv_w] =
+                ((mu0 * r_sum + mu1 * g_sum + mu2 * b_sum + (mu3 << 1) + (1i64 << YUV_FIX))
+                    >> (YUV_FIX + 1))
+                    .clamp(uv_min, uv_max) as u8;
+            v_row[even_uv_w] =
+                ((mv0 * r_sum + mv1 * g_sum + mv2 * b_sum + (mv3 << 1) + (1i64 << YUV_FIX))
+                    >> (YUV_FIX + 1))
+                    .clamp(uv_min, uv_max) as u8;
         }
     }
     Ok(frame)
@@ -1048,4 +1235,73 @@ fn yuv420_to_packed(
         );
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_yuv420_scalar_and_i64_fallback_match() {
+        let rgb: Vec<u8> = (0..17 * 15 * 3).map(|i| ((i * 37) & 0xFF) as u8).collect();
+        let rgba: Vec<u8> = rgb
+            .chunks_exact(3)
+            .flat_map(|c| [c[0], c[1], c[2], 200])
+            .collect();
+        let y_avx = convert_to_yuv420_fast_with_level(
+            &rgb,
+            17,
+            15,
+            17 * 3,
+            3,
+            &YuvMatrix::WEBP,
+            SimdLevel::Avx2,
+        )
+        .unwrap();
+        let y_sc = convert_to_yuv420_fast_with_level(
+            &rgb,
+            17,
+            15,
+            17 * 3,
+            3,
+            &YuvMatrix::WEBP,
+            SimdLevel::Scalar,
+        )
+        .unwrap();
+        assert_eq!(y_avx, y_sc);
+        let y_rgba = convert_to_yuv420_fast_with_level(
+            &rgba,
+            17,
+            15,
+            17 * 4,
+            4,
+            &YuvMatrix::WEBP,
+            SimdLevel::Scalar,
+        )
+        .unwrap();
+        let y_rgba_avx = convert_to_yuv420_fast_with_level(
+            &rgba,
+            17,
+            15,
+            17 * 4,
+            4,
+            &YuvMatrix::WEBP,
+            SimdLevel::Avx2,
+        )
+        .unwrap();
+        assert_eq!(y_avx, y_rgba_avx);
+        assert_eq!(y_avx, y_rgba);
+        let big = YuvMatrix {
+            rgb_to_y: [2_000_000, 2_000_000, 2_000_000, 0],
+            rgb_to_u: [16_839, -33_059, 6_420, 128 << 16],
+            rgb_to_v: [28_800, -24_116, -4_684, 128 << 16],
+            y_min: 0,
+            y_max: 255,
+            uv_min: 0,
+            uv_max: 255,
+        };
+        let y_big3 = convert_to_yuv420_fast(&rgb, 17, 15, 17 * 3, 3, &big).unwrap();
+        let y_big4 = convert_to_yuv420_fast(&rgba, 17, 15, 17 * 4, 4, &big).unwrap();
+        assert_eq!(y_big3, y_big4);
+    }
 }

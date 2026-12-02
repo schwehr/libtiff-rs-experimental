@@ -1028,3 +1028,241 @@ fn test_round2_multimegabyte_all_levels_oracle() {
 
     unsafe { free_decomp(c_dec) };
 }
+
+#[test]
+fn test_round3_dynamic_to_stored_multiblock_bitbuf_parity() {
+    use deflate_rs::deflate::{
+        BitWriter, BlockEmitScratch, BlockSpec, emit_deflate_block, encode_literal,
+    };
+    use deflate_rs::huffman::{NUM_ACTIVE_DIST_SYMS, NUM_ACTIVE_LITLEN_SYMS};
+    use deflate_rs::inflate::InflateEngine;
+
+    let zlib = open_system_zlib();
+    let c_zlib_inflate = zlib.as_ref().map(|z| {
+        let zlib_version: FnVersion = *unsafe { z.symbol("zlibVersion").unwrap() };
+        let c_inflate_init2: FnInflateInit2 = *unsafe { z.symbol("inflateInit2_").unwrap() };
+        let c_inflate: FnInflate = *unsafe { z.symbol("inflate").unwrap() };
+        let c_inflate_end: FnInflateEnd = *unsafe { z.symbol("inflateEnd").unwrap() };
+        let ver_ptr = unsafe { zlib_version() };
+        (c_inflate_init2, c_inflate, c_inflate_end, ver_ptr)
+    });
+
+    let c_decode_raw = |stream: &[u8], expected_len: usize| -> Vec<u8> {
+        let &(init2, inf, end, ver_ptr) = c_zlib_inflate.as_ref().unwrap();
+        let mut strm = ZStream::default();
+        assert_eq!(
+            unsafe { init2(&raw mut strm, -15, ver_ptr, size_of::<ZStream>() as c_int) },
+            Z_OK
+        );
+        let mut out = vec![0u8; expected_len.max(1) + 64];
+        strm.next_in = stream.as_ptr();
+        strm.avail_in = stream.len() as c_uint;
+        strm.next_out = out.as_mut_ptr();
+        strm.avail_out = out.len() as c_uint;
+        assert_eq!(unsafe { inf(&raw mut strm, Z_FINISH) }, Z_STREAM_END);
+        let total = strm.total_out as usize;
+        assert_eq!(unsafe { end(&raw mut strm) }, Z_OK);
+        out.truncate(total);
+        out
+    };
+
+    let emit_dyn_block = |bw: &mut BitWriter, payload: &[u8]| {
+        let mut tokens = Vec::with_capacity(payload.len());
+        let mut ll_freq = [0u32; NUM_ACTIVE_LITLEN_SYMS];
+        let d_freq = [0u32; NUM_ACTIVE_DIST_SYMS];
+        for &b in payload {
+            tokens.push(encode_literal(b));
+            ll_freq[usize::from(b)] += 1;
+        }
+        // Force a dynamic Huffman block when payload has >= 12 distinct symbols or non-empty skewed symbols,
+        // or write an explicit minimal dynamic block for very small payloads (`n_a == 0..=15`) where
+        // stored/fixed would normally be preferred.
+        if payload.len() >= 128 {
+            let mut scratch = BlockEmitScratch::new();
+            emit_deflate_block(
+                bw,
+                BlockSpec {
+                    raw_bytes: payload,
+                    tokens: &tokens,
+                    litlen_freq: &ll_freq,
+                    dist_freq: &d_freq,
+                    force_fixed: false,
+                    bfinal: false,
+                },
+                &mut scratch,
+            );
+        } else {
+            // Minimal valid dynamic block (`BFINAL=0, BTYPE=10`), HLIT=257 (257 codes), HDIST=1, HCLEN=4:
+            // Code-length alphabet: CL_ORDER[0..4] = [16, 17, 18, 0] with lengths [2, 2, 2, 2]? No:
+            // Use CL symbols 17 (zero repeat 3..10), 18 (zero repeat 11..138), and literal lengths 1/2:
+            // Even simpler: CL lengths for [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]:
+            // Put non-zero CL lengths for symbols 18, 0, 2, 1 so we can encode 256=len1, 'A'=len1 (or 256=len2, 'A'=len2, 'B'=len2, 'C'=len2).
+            // Here: symbols {0, 1, 2, 18} each have code length 2 (Kraft sum = 4 * 1/4 = 1 exact).
+            // CL_ORDER[0..18]: index of 0 is 3, index of 2 is 15, index of 1 is 17, index of 18 is 2 -> HCLEN = 18 (14 + 4).
+            bw.write_bits(0b100, 3); // BFINAL=0, BTYPE=2
+            bw.write_bits(0, 5); // HLIT = 257
+            bw.write_bits(0, 5); // HDIST = 1
+            bw.write_bits(18 - 4, 4); // HCLEN = 18
+            let mut cl_lens = [0u8; 19];
+            cl_lens[0] = 2;
+            cl_lens[1] = 2;
+            cl_lens[2] = 2;
+            cl_lens[18] = 2;
+            let mut cl_codes = [0u16; 19];
+            deflate_rs::huffman::build_canonical_codes(&cl_lens, &mut cl_codes);
+            for &sym in &deflate_rs::huffman::CL_ORDER[..18] {
+                bw.write_bits(u32::from(cl_lens[sym]), 3);
+            }
+            // Literal/length lengths: 0..65 (65 zeros -> cl 18 rep 65-11=54), 'A'(65)=len 2,
+            // 66..256 (190 zeros -> cl 18 rep 138-11=127 + cl 18 rep 52-11=41), EOB(256)=len 1?
+            // Wait: Kraft sum with 'A'=2 (1/4) and EOB=1 (1/2) is 3/4 (incomplete). Add 'B'(66)=2 so Kraft=1/4+1/4+1/2=1 exact!
+            bw.write_bits(u32::from(cl_codes[18]), 2);
+            bw.write_bits(65 - 11, 7);
+            bw.write_bits(u32::from(cl_codes[2]), 2); // 'A' (65): len 2
+            bw.write_bits(u32::from(cl_codes[2]), 2); // 'B' (66): len 2
+            bw.write_bits(u32::from(cl_codes[18]), 2);
+            bw.write_bits(138 - 11, 7);
+            bw.write_bits(u32::from(cl_codes[18]), 2);
+            bw.write_bits(189 - 138 - 11, 7);
+            bw.write_bits(u32::from(cl_codes[1]), 2); // EOB (256): len 1
+            bw.write_bits(u32::from(cl_codes[0]), 2); // dist[0]: len 0
+            let mut ll_lens = [0u8; 257];
+            ll_lens[65] = 2;
+            ll_lens[66] = 2;
+            ll_lens[256] = 1;
+            let mut ll_codes = [0u16; 257];
+            deflate_rs::huffman::build_canonical_codes(&ll_lens, &mut ll_codes);
+            for &b in payload {
+                let s = if b == b'B' { 66 } else { 65 };
+                bw.write_bits(u32::from(ll_codes[s]), 2);
+            }
+            bw.write_bits(u32::from(ll_codes[256]), 1);
+        }
+    };
+
+    let mut ld = LibdeflateDecompressor::new();
+    let mut inf_eng = InflateEngine::new(15).unwrap();
+
+    // Test matrix: `dynamic (n_a bytes) -> stored (0-byte Z_SYNC_FLUSH or non-empty) -> stored/fixed/dynamic -> stored (BFINAL=1)`
+    // across tight (`out.len() == expected.len()`) and 2048 B buffers, hitting both `bits == 0` and `bits > 0` in `btype == 0`.
+    let mut scratch = BlockEmitScratch::new();
+    for &n_a in &[0usize, 1, 3, 7, 16, 600] {
+        let mut p1 = Vec::with_capacity(n_a);
+        for k in 0..n_a {
+            p1.push(if n_a >= 128 {
+                b'a' + ((k * 7 + (k >> 3)) % 20) as u8
+            } else {
+                b'A' + (k & 1) as u8
+            });
+        }
+        for &stored_payload in &[&b""[..], &b"XYZ"[..], &b"0123456789ABCDEF"[..]] {
+            for b3_type in [0u8, 1, 2] {
+                let mut bw = BitWriter::new();
+                let mut expected = Vec::new();
+
+                emit_dyn_block(&mut bw, &p1);
+                expected.extend_from_slice(&p1);
+
+                bw.write_stored_block(stored_payload, false);
+                expected.extend_from_slice(stored_payload);
+
+                let b3_payload = b"MIDDLE_BLOCK_XYZ_0123456789_PAYLOAD";
+                match b3_type {
+                    0 => {
+                        bw.write_stored_block(b3_payload, false);
+                    }
+                    1 => {
+                        let mut tokens = Vec::with_capacity(b3_payload.len());
+                        let mut ll_f = [0u32; NUM_ACTIVE_LITLEN_SYMS];
+                        let d_f = [0u32; NUM_ACTIVE_DIST_SYMS];
+                        for &b in b3_payload {
+                            tokens.push(encode_literal(b));
+                            ll_f[usize::from(b)] += 1;
+                        }
+                        emit_deflate_block(
+                            &mut bw,
+                            BlockSpec {
+                                raw_bytes: b3_payload,
+                                tokens: &tokens,
+                                litlen_freq: &ll_f,
+                                dist_freq: &d_f,
+                                force_fixed: true,
+                                bfinal: false,
+                            },
+                            &mut scratch,
+                        );
+                    }
+                    _ => emit_dyn_block(&mut bw, b"AABBABAABBAABB"),
+                }
+                if b3_type == 2 {
+                    expected.extend_from_slice(b"AABBABAABBAABB");
+                } else {
+                    expected.extend_from_slice(b3_payload);
+                }
+
+                let final_tail = b"END!";
+                bw.write_stored_block(final_tail, true);
+                expected.extend_from_slice(final_tail);
+                bw.align_to_byte();
+                let raw_stream = bw.buf;
+
+                // InflateEngine oracle
+                inf_eng.reset();
+                let mut inf_out = vec![0u8; expected.len().max(2048)];
+                let (used, written, done) = inf_eng.decompress(&raw_stream, &mut inf_out).unwrap();
+                assert!(done);
+                assert_eq!(used, raw_stream.len());
+                assert_eq!(&inf_out[..written], expected.as_slice());
+
+                // System zlib oracle
+                if c_zlib_inflate.is_some() {
+                    assert_eq!(c_decode_raw(&raw_stream, expected.len()), expected);
+                }
+
+                // LibdeflateDecompressor on tight buffer and 2048 B buffer
+                let mut tight = vec![0u8; expected.len()];
+                let res_tight = ld.deflate_decompress_ex(&raw_stream, &mut tight).unwrap();
+                assert_eq!(res_tight.bytes_read, raw_stream.len());
+                assert_eq!(res_tight.bytes_written, expected.len());
+                assert_eq!(tight, expected);
+
+                let mut wide = vec![0u8; 2048];
+                let res_wide = ld.deflate_decompress_ex(&raw_stream, &mut wide).unwrap();
+                assert_eq!(res_wide.bytes_read, raw_stream.len());
+                assert_eq!(res_wide.bytes_written, expected.len());
+                assert_eq!(&wide[..expected.len()], expected.as_slice());
+            }
+        }
+    }
+
+    // Also verify streaming ZlibEncoder `dynamic -> Flush::Sync (0-byte stored) -> stored (L0) -> Finish`
+    // decoded by `LibdeflateDecompressor` vs `InflateEngine` vs system `zlib`.
+    let mut enc =
+        ZlibEncoder::with_options(6, deflate_rs::WrapperFormat::Raw, 15, Strategy::Default)
+            .unwrap();
+    let seg1: Vec<u8> = (0u8..180)
+        .map(|i| b'a' + (i.wrapping_mul(5) % 19))
+        .collect();
+    let seg2 = b"STORED_AFTER_SYNC_FLUSH";
+    let mut zstream = Vec::new();
+    let mut tmp = vec![0u8; 4096];
+    let p = enc.compress(&seg1, &mut tmp, Flush::Sync).unwrap();
+    zstream.extend_from_slice(&tmp[..p.produced]);
+    let p = enc.deflate_params(0, Strategy::Default, &mut tmp).unwrap();
+    zstream.extend_from_slice(&tmp[..p.produced]);
+    let p = enc.compress(seg2, &mut tmp, Flush::Finish).unwrap();
+    assert_eq!(p.status, StreamStatus::StreamEnd);
+    zstream.extend_from_slice(&tmp[..p.produced]);
+
+    let mut expected_z = seg1.clone();
+    expected_z.extend_from_slice(seg2);
+    if c_zlib_inflate.is_some() {
+        assert_eq!(c_decode_raw(&zstream, expected_z.len()), expected_z);
+    }
+    let mut out_z = vec![0u8; expected_z.len()];
+    assert_eq!(
+        ld.deflate_decompress(&zstream, &mut out_z).unwrap(),
+        expected_z.len()
+    );
+    assert_eq!(out_z, expected_z);
+}

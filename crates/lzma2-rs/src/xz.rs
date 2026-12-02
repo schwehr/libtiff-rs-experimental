@@ -1439,22 +1439,25 @@ impl XzDecoder {
                     self.check_hasher.update(&output[..step.produced]);
                 }
             }
-            let comp_exhausted = if let XzDecState::BlockData {
-                header, comp_bytes, ..
-            } = &self.state
-            {
-                header
-                    .compressed_size
-                    .is_some_and(|expected| *comp_bytes >= expected)
-            } else {
-                false
-            };
-            if step.status == StreamStatus::Continue
-                && (step.produced >= output.len()
-                    || (step.consumed >= input.len()
-                        && (step.consumed > 0 || step.produced > 0 || !comp_exhausted)))
-            {
-                return Ok(step);
+            if step.status == StreamStatus::Continue {
+                if step.produced >= output.len() {
+                    return Ok(step);
+                }
+                if step.consumed >= input.len() {
+                    let comp_exhausted = if let XzDecState::BlockData {
+                        header, comp_bytes, ..
+                    } = &self.state
+                    {
+                        header
+                            .compressed_size
+                            .is_some_and(|expected| *comp_bytes >= expected)
+                    } else {
+                        false
+                    };
+                    if step.consumed > 0 || step.produced > 0 || !comp_exhausted {
+                        return Ok(step);
+                    }
+                }
             }
             return self.finish_block_data_step(input, output, action, step);
         }
@@ -1466,25 +1469,43 @@ impl XzDecoder {
 
     #[cold]
     #[inline(never)]
+    fn map_output_limit_err(
+        max_output_size: Option<usize>,
+        total_out: usize,
+        header: &BlockHeader,
+        block_uncomp_bytes: u64,
+    ) -> LzmaError {
+        let block_start_out =
+            total_out.saturating_sub(usize::try_from(block_uncomp_bytes).unwrap_or(usize::MAX));
+        let decl_tighter = header.uncompressed_size.is_some_and(|u| {
+            max_output_size
+                .map(|m| m.saturating_sub(block_start_out))
+                .is_none_or(|rem| u < rem as u64)
+        });
+        if decl_tighter {
+            return LzmaError::CorruptData("XZ block uncompressed_size exceeded");
+        }
+        LzmaError::OutputLimitExceeded {
+            max: max_output_size.expect("OutputLimitExceeded implies max_output_size"),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
     fn map_block_data_err(&self, err: LzmaError) -> LzmaError {
         if matches!(err, LzmaError::OutputLimitExceeded { .. })
-            && let XzDecState::BlockData { header, .. } = &self.state
+            && let XzDecState::BlockData {
+                header,
+                uncomp_bytes,
+                ..
+            } = &self.state
         {
-            let decl_tighter = header.uncompressed_size.is_some_and(|u| {
-                self.options
-                    .max_output_size
-                    .map(|m| m.saturating_sub(self.total_out))
-                    .is_none_or(|rem| u < rem as u64)
-            });
-            if decl_tighter {
-                return LzmaError::CorruptData("XZ block uncompressed_size exceeded");
-            }
-            return LzmaError::OutputLimitExceeded {
-                max: self
-                    .options
-                    .max_output_size
-                    .expect("OutputLimitExceeded implies max_output_size"),
-            };
+            return Self::map_output_limit_err(
+                self.options.max_output_size,
+                self.total_out,
+                header,
+                *uncomp_bytes,
+            );
         }
         err
     }
@@ -1574,23 +1595,12 @@ impl XzDecoder {
                 ) {
                     Ok(s) => s,
                     Err(LzmaError::OutputLimitExceeded { .. }) => {
-                        let decl_tighter = header.uncompressed_size.is_some_and(|u| {
-                            self.options
-                                .max_output_size
-                                .map(|m| m.saturating_sub(self.total_out))
-                                .is_none_or(|rem| u < rem as u64)
-                        });
-                        if decl_tighter {
-                            return Err(LzmaError::CorruptData(
-                                "XZ block uncompressed_size exceeded",
-                            ));
-                        }
-                        return Err(LzmaError::OutputLimitExceeded {
-                            max: self
-                                .options
-                                .max_output_size
-                                .expect("OutputLimitExceeded implies max_output_size"),
-                        });
+                        return Err(Self::map_output_limit_err(
+                            self.options.max_output_size,
+                            self.total_out,
+                            header,
+                            *uncomp_bytes,
+                        ));
                     }
                     Err(e) => return Err(e),
                 };
@@ -2477,5 +2487,93 @@ mod tests {
     #[test]
     fn test_check_hasher_none_nonzero() {
         CheckHasher::for_check_id(0).update_nonzero(&[]);
+    }
+
+    #[test]
+    fn test_coverage_xz_header_and_error_edges() {
+        // 1. Hand-crafted single-block header with Delta-only filter + CRC32.
+        let hdr = encode_stream_header(CheckType::None);
+        let mut bh_raw = [0u8; 12];
+        bh_raw[0] = 0x02; // 12-byte block header
+        bh_raw[1] = 0x00; // flags: 1 filter, no sizes
+        bh_raw[2] = 0x03; // Delta filter ID
+        bh_raw[3] = 0x01; // props size 1
+        bh_raw[4] = 0x00; // delta dist 1
+        let bh_crc = crc32_ieee(0, &bh_raw[..8]).to_le_bytes();
+        bh_raw[8..12].copy_from_slice(&bh_crc);
+        let mut xz_delta_only = hdr.to_vec();
+        xz_delta_only.extend_from_slice(&bh_raw);
+        xz_delta_only.extend_from_slice(&[0x00; 16]);
+        assert!(decompress_with_options(&xz_delta_only, &XzDecodeOptions::default()).is_err());
+
+        // 2. Streaming XzDecoder uncompressed_size exceeded in decompress_slow AND decompress_inner,
+        // plus BlockData transition out to BlockPadding inside decompress_slow.
+        let payload = vec![b'X'; 64];
+        let lzma2_payload =
+            crate::lzma2::encode_to_vec(&payload, crate::LzmaOptions::from_preset(0).unwrap())
+                .unwrap();
+        let bh_small = BlockHeader {
+            header_size: 12,
+            compressed_size: Some(lzma2_payload.len() as u64),
+            uncompressed_size: Some(8),
+            filters: vec![FilterConfig::Lzma2 { dict_size: 4096 }],
+        }
+        .encode_bytes()
+        .unwrap();
+        let mut xz_small = hdr.to_vec();
+        xz_small.extend_from_slice(&bh_small);
+        xz_small.extend_from_slice(&lzma2_payload);
+
+        // One-shot into small-header streaming decoder hits decompress_inner uncompressed_size exceeded.
+        let mut xd_inner = XzDecoder::new();
+        let mut out_big = [0u8; 128];
+        assert_eq!(
+            xd_inner.decompress(&xz_small, &mut out_big, StreamAction::Finish),
+            Err(LzmaError::CorruptData(
+                "XZ block uncompressed_size exceeded"
+            ))
+        );
+
+        // Two-step streaming decoder hits BlockData -> decompress_slow uncompressed_size exceeded & !comp_exhausted.
+        let mut xd_slow = XzDecoder::new();
+        let split = hdr.len() + bh_small.len() + 1;
+        let s1 = xd_slow
+            .decompress(&xz_small[..split], &mut out_big, StreamAction::Run)
+            .unwrap();
+        assert_eq!(s1.status, StreamStatus::Continue);
+        // Empty Run while inside BlockData with !comp_exhausted exercises decompress_slow edge.
+        let s_empty = xd_slow
+            .decompress(&[], &mut out_big, StreamAction::Run)
+            .unwrap();
+        assert_eq!(s_empty.status, StreamStatus::Continue);
+        assert_eq!(
+            xd_slow.decompress(&xz_small[split..], &mut out_big, StreamAction::Finish),
+            Err(LzmaError::CorruptData(
+                "XZ block uncompressed_size exceeded"
+            ))
+        );
+
+        // Two-step valid streaming XZ where second Finish completes block inside decompress_slow -> BlockPadding.
+        let valid_xz = compress_with_options(
+            &payload,
+            &XzEncodeOptions::from_preset(0, CheckType::None).unwrap(),
+        )
+        .unwrap();
+        let mut xd_ok = XzDecoder::new();
+        let mut out_ok = vec![0u8; 128];
+        let st1 = xd_ok
+            .decompress(&valid_xz[..28], &mut out_ok, StreamAction::Run)
+            .unwrap();
+        let mut total = st1.produced;
+        let st2 = xd_ok
+            .decompress(
+                &valid_xz[st1.consumed..],
+                &mut out_ok[total..],
+                StreamAction::Finish,
+            )
+            .unwrap();
+        total += st2.produced;
+        assert_eq!(st2.status, StreamStatus::StreamEnd);
+        assert_eq!(&out_ok[..total], &payload[..]);
     }
 }

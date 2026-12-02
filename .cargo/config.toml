@@ -1,0 +1,18 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+# Route Linux linking through `scripts/versioned_cc.sh` so default `libtiff-cabi`
+# and `libgeotiff-cabi` cdylib builds automatically apply their GNU `--version-script`
+# symbol maps unless `LIBTIFF_AUTO_VERSION_SCRIPT=0` is set.
+
+[target.x86_64-unknown-linux-gnu]
+linker = "scripts/versioned_cc.sh"
+
+[target.aarch64-unknown-linux-gnu]
+linker = "scripts/versioned_cc.sh"
+
+[target.x86_64-unknown-linux-musl]
+linker = "scripts/versioned_cc.sh"
+
+[target.aarch64-unknown-linux-musl]
+linker = "scripts/versioned_cc.sh"

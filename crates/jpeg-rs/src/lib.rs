@@ -25,14 +25,15 @@ pub use color::{
     ColorSpace, Subsampling, pack_planes_to_raw_mcu, raw_mcu_buffer_len, unpack_raw_mcu_to_planes,
 };
 pub use decode::{
-    DecodeOptions, DecodedImage, DecodedRawMcu, DecodedRawPlanar, ImageHeader, SampleBuffer,
-    decode, decode_header, decode_raw_mcu, decode_raw_planar, decode_with_options,
-    decode_with_tables, decode_with_tables_bytes,
+    DecodeOptions, DecodeWorkspace, DecodedImage, DecodedImageView, DecodedRawMcu,
+    DecodedRawPlanar, ImageHeader, SampleBuffer, decode, decode_header, decode_raw_mcu,
+    decode_raw_planar, decode_with_options, decode_with_tables, decode_with_tables_bytes,
+    decode_with_workspace_view,
 };
 pub use encode::{
-    EncodeConfig, EncodingMode, encode_raw_mcu_u8, encode_raw_mcu_u16, encode_raw_planar_u8,
-    encode_raw_planar_u16, encode_tables_only, encode_u8, encode_u16, encode_with_tables_u8,
-    encode_with_tables_u16,
+    EncodeConfig, EncodeWorkspace, EncodingMode, encode_raw_mcu_u8, encode_raw_mcu_u16,
+    encode_raw_planar_u8, encode_raw_planar_u16, encode_tables_only, encode_u8, encode_u16,
+    encode_with_tables_u8, encode_with_tables_u16, encode_with_tables_workspace_u8_into,
 };
 pub use error::{JpegError, Result};
 pub use huffman::optimize_huffman_table;

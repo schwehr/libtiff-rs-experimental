@@ -5,8 +5,7 @@
 
 use crate::error::Error;
 use crate::fse::{
-    BitReaderRev, FseCTable, FseTable, compress_2state, decompress_2state, normalize_counts_into,
-    write_ncount_header,
+    BitReaderRev, FseCTable, FseTable, compress_2state, normalize_counts_into, write_ncount_header,
 };
 
 /// Maximum Huffman code bit length allowed by RFC 8878 (`11`).
@@ -36,13 +35,16 @@ pub enum LiteralsKind {
 pub struct HuffmanTable {
     table_log: u8,
     min_bits: u8,
-    dual_ready: bool,
-    /// Packed `(u16::from(nb_bits) << 8) | u16::from(symbol)` entries (`len == 1 << HUF_MAX_BITS`).
+    dual_bits: u8,
+    num_syms: usize,
+    /// Packed `(u16::from(symbol) << 8) | u16::from(nb_bits)` entries (`len == 1 << HUF_MAX_BITS`).
     entries: Vec<u16>,
     /// Active symbols in canonical `entries` order: `(span << 16) | (bits << 8) | sym`.
     syms: Vec<u32>,
-    /// 11-bit 2-symbol decode table (`s1 | (s2 << 8) | (total_bits << 16) | (nb_syms << 30)`).
+    /// 11-bit or 12-bit 2-symbol decode table (`s1 | (s2 << 8) | (total_bits << 16) | (nb_syms << 30)`).
     dual: Vec<u32>,
+    /// Reusable scratch buffer for `prepare_dual` (`len <= 1024`).
+    dual_tmpl: Vec<u32>,
 }
 
 impl PartialEq for HuffmanTable {
@@ -53,40 +55,140 @@ impl PartialEq for HuffmanTable {
 
 impl Eq for HuffmanTable {}
 
+#[derive(Clone, Copy)]
+enum TailDual<'a> {
+    None,
+    D11(&'a [u32; 2048]),
+    D12(&'a [u32; 4096]),
+}
+
 #[allow(clippy::inline_always)]
 #[inline(always)]
-fn decode_stream_fast_entries(
+fn decode_stream_dual_prefix<const SHIFT_R: u32, const LEN: usize>(
+    dual: &[u32; LEN],
+    bytes: &[u8],
+    max_off: usize,
+    c: &mut u64,
+    bc: &mut u32,
+    ptr: &mut usize,
+    dst: &mut [u8],
+) -> usize {
+    let mut i = 0usize;
+    let mut lc = *c;
+    let mut lbc = *bc;
+    let mut lptr = *ptr;
+    while i + 8 <= dst.len() && lptr >= 8 {
+        let consume = ((lbc >> 3) as usize).min(lptr);
+        lptr -= consume;
+        lbc -= (consume as u32) << 3;
+        let off = lptr.min(max_off);
+        lc = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+        let mut wc = lc << (lbc & 63);
+        for _ in 0..4 {
+            let e = dual[(wc >> SHIFT_R) as usize];
+            let bits = (e >> 16) & 15;
+            wc <<= bits;
+            lbc += bits;
+            dst[i..i + 2].copy_from_slice(&(e as u16).to_le_bytes());
+            i += 2 - (((e >> 30) as usize) & 1);
+        }
+    }
+    *c = lc;
+    *bc = lbc;
+    *ptr = lptr;
+    i
+}
+
+#[allow(clippy::inline_always, clippy::too_many_arguments)]
+#[inline(always)]
+fn decode_2_dual_streams<const SHIFT_R: u32, const LEN: usize>(
+    dual: &[u32; LEN],
+    bytes_a: &[u8],
+    bytes_b: &[u8],
+    ca: &mut u64,
+    bca: &mut u32,
+    ptra: &mut usize,
+    cb: &mut u64,
+    bcb: &mut u32,
+    ptrb: &mut usize,
+    dsta: &mut [u8],
+    dstb: &mut [u8],
+) -> (usize, usize) {
+    if bytes_a.len() < 8 || bytes_b.len() < 8 {
+        return (0, 0);
+    }
+    let max_a = bytes_a.len() - 8;
+    let max_b = bytes_b.len() - 8;
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    let mut lca = *ca;
+    let mut lbca = *bca;
+    let mut lpa = *ptra;
+    let mut lcb = *cb;
+    let mut lbcb = *bcb;
+    let mut lpb = *ptrb;
+    let lima = dsta.len();
+    let limb = dstb.len();
+    while ia + 8 <= lima && ib + 8 <= limb && lpa >= 8 && lpb >= 8 {
+        let ca_cons = ((lbca >> 3) as usize).min(lpa);
+        let cb_cons = ((lbcb >> 3) as usize).min(lpb);
+        lpa -= ca_cons;
+        lpb -= cb_cons;
+        lbca -= (ca_cons as u32) << 3;
+        lbcb -= (cb_cons as u32) << 3;
+        let off_a = lpa.min(max_a);
+        let off_b = lpb.min(max_b);
+        lca = u64::from_le_bytes(bytes_a[off_a..off_a + 8].try_into().unwrap());
+        lcb = u64::from_le_bytes(bytes_b[off_b..off_b + 8].try_into().unwrap());
+        let mut wca = lca << (lbca & 63);
+        let mut wcb = lcb << (lbcb & 63);
+        for _ in 0..4 {
+            let ea = dual[(wca >> SHIFT_R) as usize];
+            let eb = dual[(wcb >> SHIFT_R) as usize];
+            let ba = (ea >> 16) & 15;
+            let bb = (eb >> 16) & 15;
+            wca <<= ba;
+            wcb <<= bb;
+            lbca += ba;
+            lbcb += bb;
+            dsta[ia..ia + 2].copy_from_slice(&(ea as u16).to_le_bytes());
+            dstb[ib..ib + 2].copy_from_slice(&(eb as u16).to_le_bytes());
+            ia += 2 - (((ea >> 30) as usize) & 1);
+            ib += 2 - (((eb >> 30) as usize) & 1);
+        }
+    }
+    *ca = lca;
+    *bca = lbca;
+    *ptra = lpa;
+    *cb = lcb;
+    *bcb = lbcb;
+    *ptrb = lpb;
+    (ia, ib)
+}
+
+#[allow(clippy::inline_always, clippy::too_many_arguments)]
+#[inline(always)]
+fn decode_stream_from_parts(
     entries: &[u16; 2048],
-    dual_opt: Option<&[u32; 2048]>,
-    reader: &mut BitReaderRev<'_>,
+    dual_opt: TailDual<'_>,
+    mut c: u64,
+    mut bc: u32,
+    mut ptr: usize,
+    bytes: &[u8],
     dst: &mut [u8],
 ) -> Result<(), Error> {
     let mut i = 0usize;
-    let (mut c, mut bc, mut ptr, bytes) = reader.raw_parts();
     if bytes.len() >= 8 {
         let max_off = bytes.len() - 8;
-        if let Some(dual) = dual_opt {
-            while i + 8 <= dst.len() && ptr >= 8 {
-                let consume = ((bc >> 3) as usize).min(ptr);
-                ptr -= consume;
-                bc -= (consume as u32) << 3;
-                let off = ptr.min(max_off);
-                c = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
-                let mut wc = c << (bc & 63);
-                let mut word = 0u64;
-                let mut sh = 0u32;
-                for _ in 0..4 {
-                    let e = dual[(wc >> 53) as usize];
-                    let bits = (e >> 16) & 15;
-                    wc <<= bits;
-                    bc += bits;
-                    word |= u64::from(e as u16) << sh;
-                    sh += (e >> 30) << 3;
-                }
-                dst[i..i + 8].copy_from_slice(&word.to_le_bytes());
-                i += (sh >> 3) as usize;
-            }
-        }
+        i = match dual_opt {
+            TailDual::None => 0,
+            TailDual::D11(dual) => decode_stream_dual_prefix::<53, 2048>(
+                dual, bytes, max_off, &mut c, &mut bc, &mut ptr, dst,
+            ),
+            TailDual::D12(dual) => decode_stream_dual_prefix::<52, 4096>(
+                dual, bytes, max_off, &mut c, &mut bc, &mut ptr, dst,
+            ),
+        };
         while i + 4 <= dst.len() && ptr >= 8 {
             let consume = ((bc >> 3) as usize).min(ptr);
             ptr -= consume;
@@ -95,53 +197,115 @@ fn decode_stream_fast_entries(
             c = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
             let mut wc = c << (bc & 63);
             let e0 = entries[(wc >> 53) as usize];
-            let l0 = u32::from(e0 >> 8);
-            wc <<= l0;
+            let l0 = u32::from(e0 & 0xFF);
+            wc = wc.wrapping_shl(l0);
             let e1 = entries[(wc >> 53) as usize];
-            let l1 = u32::from(e1 >> 8);
-            wc <<= l1;
+            let l1 = u32::from(e1 & 0xFF);
+            wc = wc.wrapping_shl(l1);
             let e2 = entries[(wc >> 53) as usize];
-            let l2 = u32::from(e2 >> 8);
-            wc <<= l2;
+            let l2 = u32::from(e2 & 0xFF);
+            wc = wc.wrapping_shl(l2);
             let e3 = entries[(wc >> 53) as usize];
-            let l3 = u32::from(e3 >> 8);
+            let l3 = u32::from(e3 & 0xFF);
             bc += l0 + l1 + l2 + l3;
-            let w32 = u32::from(e0 as u8)
-                | (u32::from(e1 as u8) << 8)
-                | (u32::from(e2 as u8) << 16)
-                | (u32::from(e3 as u8) << 24);
+            let w32 = u32::from(e0 >> 8)
+                | u32::from(e1 & 0xFF00)
+                | (u32::from(e2 >> 8) << 16)
+                | (u32::from(e3 & 0xFF00) << 16);
             dst[i..i + 4].copy_from_slice(&w32.to_le_bytes());
             i += 4;
         }
-        reader.set_raw_parts(c, bc, ptr);
     }
+    let limit = if bytes.len() >= 8 {
+        64u32
+    } else {
+        (bytes.len() as u32) * 8
+    };
     for slot in &mut dst[i..] {
-        let (code, avail) = reader.peek_padded(HUF_MAX_BITS);
-        let e = entries[(code as usize) & 2047];
-        let len = (e >> 8) as u8;
+        let mut avail = limit.saturating_sub(bc);
+        if avail < u32::from(HUF_MAX_BITS) && ptr > 0 && bc >= 8 {
+            let step = ptr.min((bc >> 3) as usize);
+            ptr -= step;
+            bc -= (step as u32) << 3;
+            c = u64::from_le_bytes(bytes[ptr..ptr + 8].try_into().unwrap());
+            avail = limit.saturating_sub(bc);
+        }
+        if avail == 0 {
+            return Err(Error::Corruption("Huffman stream truncated mid-symbol"));
+        }
+        let e = entries[(c.wrapping_shl(bc) >> 53) as usize];
+        let len = u32::from(e & 0xFF);
         if len > avail {
             return Err(Error::Corruption("Huffman stream truncated mid-symbol"));
         }
-        reader.consume(len);
-        *slot = e as u8;
+        bc += len;
+        *slot = (e >> 8) as u8;
     }
-    if !reader.is_empty() {
+    if ptr != 0 || bc < limit {
         return Err(Error::Corruption("trailing bits in Huffman 1-stream"));
     }
     Ok(())
 }
 
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn decode_stream_fast_entries(
+    entries: &[u16; 2048],
+    dual_opt: TailDual<'_>,
+    reader: &mut BitReaderRev<'_>,
+    dst: &mut [u8],
+) -> Result<(), Error> {
+    let (c, bc, ptr, bytes) = reader.raw_parts();
+    decode_stream_from_parts(entries, dual_opt, c, bc, ptr, bytes, dst)
+}
+
 impl HuffmanTable {
+    /// Minimum decoded code bit length across all symbols in this table.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn min_bits(&self) -> u8 {
+        self.min_bits
+    }
+
+    pub(crate) fn should_use_dual_for(&self, regen_size: usize) -> bool {
+        if self.min_bits <= 2 {
+            return regen_size >= 1024;
+        }
+        if self.min_bits > 5 || regen_size < 4096 {
+            return false;
+        }
+        let mut mass5 = 0u32;
+        let mut mass6 = 0u32;
+        for &s in self.syms[..self.num_syms.min(self.syms.len())].iter().rev() {
+            let b = (s >> 8) & 0xFF;
+            if b > 6 {
+                break;
+            }
+            let sp = s >> 16;
+            mass6 += sp;
+            if b <= 5 {
+                mass5 += sp;
+            }
+        }
+        if self.min_bits <= 4 {
+            mass5 >= 896 || mass6 >= 1152 || (regen_size >= 8192 && mass6 >= 896)
+        } else {
+            mass6 >= 1024 || (regen_size >= 12 * 1024 && mass6 >= 768)
+        }
+    }
+
     /// Creates an empty placeholder Huffman table for workspace reuse.
     #[must_use]
     pub fn empty() -> Self {
         Self {
             table_log: 0,
             min_bits: HUF_MAX_BITS,
-            dual_ready: false,
+            dual_bits: 0,
+            num_syms: 0,
             entries: Vec::new(),
             syms: Vec::new(),
             dual: Vec::new(),
+            dual_tmpl: Vec::new(),
         }
     }
 
@@ -192,108 +356,308 @@ impl HuffmanTable {
         table_log: u8,
         max_w: u8,
     ) {
-        let scale = HUF_MAX_BITS - table_log;
-        let mut rank_start = [0usize; 13];
-        let mut sym_pos = [0usize; 13];
-        let mut next_idx = 0usize;
-        let mut total_syms = 0usize;
-        for w in 1..=usize::from(table_log) {
-            rank_start[w] = next_idx;
-            sym_pos[w] = total_syms;
-            next_idx += (rank_counts[w] as usize) << (w - 1 + usize::from(scale));
-            total_syms += rank_counts[w] as usize;
-        }
+        self.reset_from_ranks_at(
+            tiff_simd::SimdLevel::detect(),
+            weights,
+            rank_counts,
+            table_log,
+            max_w,
+        );
+    }
 
+    pub(crate) fn reset_from_ranks_at(
+        &mut self,
+        level: tiff_simd::SimdLevel,
+        weights: &[u8],
+        rank_counts: &[u32; 13],
+        table_log: u8,
+        max_w: u8,
+    ) {
         self.table_log = table_log;
         self.min_bits = table_log + 1 - max_w;
-        self.dual_ready = false;
+        self.dual_bits = 0;
         let full_size = 1usize << HUF_MAX_BITS;
         if self.entries.len() != full_size {
             self.entries.resize(full_size, 0);
         }
-        self.syms.resize(total_syms, 0);
+        if self.syms.len() < 256 {
+            self.syms.resize(256, 0);
+        }
         let entries: &mut [u16; 2048] = self.entries.as_mut_slice().try_into().unwrap();
-        let shift_base = usize::from(scale);
+        let syms_buf = &mut self.syms[..];
+        self.num_syms = crate::dispatch_v3!(
+            level,
+            (entries, syms_buf, weights, rank_counts, table_log),
+            |(entries, syms_buf, weights, rank_counts, table_log)| {
+                Self::reset_from_ranks_core(entries, syms_buf, weights, rank_counts, table_log)
+            }
+        );
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn reset_from_ranks_core(
+        entries: &mut [u16; 2048],
+        syms_buf: &mut [u32],
+        weights: &[u8],
+        rank_counts: &[u32; 13],
+        table_log: u8,
+    ) -> usize {
+        let shift_base = usize::from(HUF_MAX_BITS - table_log);
+        let mut sp = [0usize; 13];
+        let mut total_syms = 0usize;
+        for w in 1..=usize::from(table_log) {
+            sp[w] = total_syms;
+            total_syms += rank_counts[w] as usize;
+        }
         let log_plus_1 = table_log + 1;
         for (sym, &w) in weights.iter().enumerate() {
             if w == 0 {
                 continue;
             }
             let wu = usize::from(w);
-            let span = 1usize << (wu - 1 + shift_base);
-            let start = rank_start[wu];
-            rank_start[wu] = start + span;
-            let bits = log_plus_1 - w;
-            let packed = (u16::from(bits) << 8) | u16::from(sym as u8);
-            if span == 1 {
-                entries[start] = packed;
-            } else {
-                for d in &mut entries[start..start + span] {
-                    *d = packed;
+            let si = sp[wu];
+            sp[wu] = si + 1;
+            let span = (1u32 << (wu + shift_base)) >> 1;
+            let bits = u32::from(log_plus_1 - w);
+            syms_buf[si] = (span << 16) | (bits << 8) | u32::from(sym as u8);
+        }
+        Self::fill_entries_from_ranks_core(
+            entries,
+            &syms_buf[..total_syms],
+            rank_counts,
+            table_log,
+            shift_base,
+        );
+        total_syms
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn fill_entries_from_ranks_core(
+        entries: &mut [u16; 2048],
+        syms: &[u32],
+        rank_counts: &[u32; 13],
+        table_log: u8,
+        shift_base: usize,
+    ) {
+        #[allow(clippy::inline_always)]
+        #[inline(always)]
+        fn pack_entry(s: u32) -> u16 {
+            (((s & 0xFF) << 8) | ((s >> 8) & 0xFF)) as u16
+        }
+        let mut idx = 0usize;
+        let mut s_start = 0usize;
+        for (w, &rc) in rank_counts
+            .iter()
+            .enumerate()
+            .take(usize::from(table_log) + 1)
+            .skip(1)
+        {
+            let cnt = rc as usize;
+            if cnt == 0 {
+                continue;
+            }
+            let span = 1usize << (w - 1 + shift_base);
+            let syms_slice = &syms[s_start..s_start + cnt];
+            s_start += cnt;
+            match span {
+                1 => {
+                    for (d, &s) in entries[idx..idx + cnt].iter_mut().zip(syms_slice) {
+                        *d = pack_entry(s);
+                    }
+                }
+                2 => {
+                    let (chunks, _) = entries[idx..idx + cnt * 2].as_chunks_mut::<2>();
+                    for (d, &s) in chunks.iter_mut().zip(syms_slice) {
+                        *d = [pack_entry(s); 2];
+                    }
+                }
+                4 => {
+                    let (chunks, _) = entries[idx..idx + cnt * 4].as_chunks_mut::<4>();
+                    for (d, &s) in chunks.iter_mut().zip(syms_slice) {
+                        *d = [pack_entry(s); 4];
+                    }
+                }
+                8 => {
+                    let (chunks, _) = entries[idx..idx + cnt * 8].as_chunks_mut::<8>();
+                    for (d, &s) in chunks.iter_mut().zip(syms_slice) {
+                        *d = [pack_entry(s); 8];
+                    }
+                }
+                _ => {
+                    let mut p = idx;
+                    for &s in syms_slice {
+                        let pat = [pack_entry(s); 16];
+                        let (chunks, _) = entries[p..p + span].as_chunks_mut::<16>();
+                        for ch in chunks {
+                            *ch = pat;
+                        }
+                        p += span;
+                    }
                 }
             }
-            let si = sym_pos[wu];
-            sym_pos[wu] = si + 1;
-            self.syms[si] = ((span as u32) << 16) | u32::from(packed);
+            idx += cnt * span;
         }
     }
 
-    /// Lazily builds the 11-bit 2-symbol decode table for large multi-stream blocks.
+    /// Lazily builds the 11-bit (`min_bits <= 1`) or 12-bit (`2 <= min_bits <= 6`)
+    /// 2-symbol decode table.
     pub(crate) fn prepare_dual(&mut self) {
-        if self.dual_ready || self.entries.len() != (1usize << HUF_MAX_BITS) {
+        self.prepare_dual_at(tiff_simd::SimdLevel::detect());
+    }
+
+    pub(crate) fn prepare_dual_at(&mut self, level: tiff_simd::SimdLevel) {
+        if self.dual_bits != 0
+            || self.entries.len() != (1usize << HUF_MAX_BITS)
+            || self.min_bits > 6
+        {
             return;
         }
-        const DUAL_SIZE: usize = 1usize << 11;
-        if self.dual.len() != DUAL_SIZE {
-            self.dual.resize(DUAL_SIZE, 0);
+        if self.min_bits <= 2 {
+            const DUAL_SIZE: usize = 1usize << 11;
+            if self.dual.len() < DUAL_SIZE {
+                self.dual.resize(DUAL_SIZE, 0);
+            }
+            let max_span1 = 1usize << (11usize.saturating_sub(usize::from(self.min_bits)));
+            if self.dual_tmpl.len() < max_span1 {
+                self.dual_tmpl.resize(max_span1, 0);
+            }
+            let dual: &mut [u32; 2048] = (&mut self.dual[..DUAL_SIZE]).try_into().unwrap();
+            let tmpl = &mut self.dual_tmpl[..max_span1];
+            let max_l1 = 11u32.saturating_sub(u32::from(self.min_bits));
+            let syms = &self.syms[..self.num_syms];
+            crate::dispatch_v3!(level, (dual, tmpl, max_l1, syms), |(
+                dual,
+                tmpl,
+                max_l1,
+                syms,
+            )| {
+                Self::prepare_dual_core::<0, 2048>(dual, tmpl, max_l1, syms);
+            });
+            self.dual_bits = 11;
+        } else {
+            const DUAL4K_SIZE: usize = 1usize << 12;
+            if self.dual.len() < DUAL4K_SIZE {
+                self.dual.resize(DUAL4K_SIZE, 0);
+            }
+            let max_l1 = 12u32.saturating_sub(u32::from(self.min_bits));
+            let max_span1 = 1usize << max_l1;
+            if self.dual_tmpl.len() < max_span1 {
+                self.dual_tmpl.resize(max_span1, 0);
+            }
+            let dual: &mut [u32; 4096] = (&mut self.dual[..DUAL4K_SIZE]).try_into().unwrap();
+            let tmpl = &mut self.dual_tmpl[..max_span1];
+            let syms = &self.syms[..self.num_syms];
+            crate::dispatch_v3!(level, (dual, tmpl, max_l1, syms), |(
+                dual,
+                tmpl,
+                max_l1,
+                syms,
+            )| {
+                Self::prepare_dual_core::<1, 4096>(dual, tmpl, max_l1, syms);
+            });
+            self.dual_bits = 12;
         }
-        let dual: &mut [u32; 2048] = self.dual.as_mut_slice().try_into().unwrap();
-        let max_l1 = 11u32.saturating_sub(u32::from(self.min_bits));
-        let mut tmpl = [0u32; 1024];
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn prepare_dual_core<const SHIFT: u8, const LEN: usize>(
+        dual: &mut [u32; LEN],
+        tmpl: &mut [u32],
+        max_l1: u32,
+        syms: &[u32],
+    ) {
+        #[inline(always)]
+        #[allow(clippy::inline_always)]
+        fn fill_fast(dst: &mut [u32], val: u32) {
+            match dst.len() {
+                1 => dst[0] = val,
+                2 => {
+                    dst[0] = val;
+                    dst[1] = val;
+                }
+                4 => dst.copy_from_slice(&[val; 4]),
+                8 => dst.copy_from_slice(&[val; 8]),
+                _ => {
+                    let pat = [val; 16];
+                    if dst.len() >= 16 && dst.len().is_multiple_of(16) {
+                        let (chunks, _) = dst.as_chunks_mut::<16>();
+                        for ch in chunks {
+                            *ch = pat;
+                        }
+                    } else {
+                        dst.fill(val);
+                    }
+                }
+            }
+        }
+
+        let bits_total = 11 + u32::from(SHIFT);
+        let shift = usize::from(SHIFT);
         let mut cur_l1 = 0u32;
         let mut idx1 = 0usize;
-        for &p1 in &self.syms {
-            let span1 = (p1 >> 16) as usize;
+        for &p1 in syms {
+            let span1 = ((p1 >> 16) as usize) << shift;
             let l1 = (p1 >> 8) & 0xFF;
             let s1 = p1 & 0xFF;
             if l1 > max_l1 {
                 let one = s1 | (l1 << 16) | (1 << 30);
-                for d in &mut dual[idx1..idx1 + span1] {
-                    *d = one;
-                }
+                fill_fast(&mut dual[idx1..idx1 + span1], one);
             } else {
                 if l1 != cur_l1 {
                     cur_l1 = l1;
-                    let l1_rem = 11 - l1;
+                    let l1_rem = bits_total - l1;
                     let mut end2 = span1;
-                    for &p2 in self.syms.iter().rev() {
+                    for &p2 in syms.iter().rev() {
                         let l2 = (p2 >> 8) & 0xFF;
                         if l2 > l1_rem {
                             break;
                         }
-                        let span2 = ((p2 >> 16) as usize) >> l1;
+                        let span2 = (((p2 >> 16) as usize) << shift) >> l1;
                         let s2 = p2 & 0xFF;
                         let two = (2 << 30) | (s2 << 8) | ((l1 + l2) << 16);
                         let start2 = end2 - span2;
-                        for d in &mut tmpl[start2..end2] {
-                            *d = two;
-                        }
+                        fill_fast(&mut tmpl[start2..end2], two);
                         end2 = start2;
                     }
                     if end2 > 0 {
                         let one_t = (1 << 30) | (l1 << 16);
-                        for d in &mut tmpl[..end2] {
-                            *d = one_t;
-                        }
+                        fill_fast(&mut tmpl[..end2], one_t);
                     }
                 }
-                for (d, &t) in dual[idx1..idx1 + span1].iter_mut().zip(&tmpl[..span1]) {
-                    *d = t | s1;
+                match span1 {
+                    1 => dual[idx1] = tmpl[0] | s1,
+                    2 => {
+                        dual[idx1] = tmpl[0] | s1;
+                        dual[idx1 + 1] = tmpl[1] | s1;
+                    }
+                    4 => {
+                        for (d, &t) in dual[idx1..idx1 + 4].iter_mut().zip(&tmpl[..4]) {
+                            *d = t | s1;
+                        }
+                    }
+                    8 => {
+                        let d: &mut [u32; 8] = (&mut dual[idx1..idx1 + 8]).try_into().unwrap();
+                        let t: &[u32; 8] = (&tmpl[..8]).try_into().unwrap();
+                        for i in 0..8 {
+                            d[i] = t[i] | s1;
+                        }
+                    }
+                    _ => {
+                        let (d_chunks, _) = dual[idx1..idx1 + span1].as_chunks_mut::<16>();
+                        let (t_chunks, _) = tmpl[..span1].as_chunks::<16>();
+                        for (dc, tc) in d_chunks.iter_mut().zip(t_chunks) {
+                            for i in 0..16 {
+                                dc[i] = tc[i] | s1;
+                            }
+                        }
+                    }
                 }
             }
             idx1 += span1;
         }
-        self.dual_ready = true;
     }
 
     /// Constructs a canonical Zstandard Huffman decoding table from `weights`
@@ -312,13 +676,40 @@ impl HuffmanTable {
         fse_scratch: &mut FseTable,
         weights_scratch: &mut Vec<u8>,
     ) -> Result<usize, Error> {
+        self.decode_description_into_at(
+            tiff_simd::SimdLevel::detect(),
+            src,
+            fse_scratch,
+            weights_scratch,
+        )
+    }
+
+    pub(crate) fn decode_description_fast(&mut self, src: &[u8]) -> Result<usize, Error> {
+        self.decode_description_inner(tiff_simd::SimdLevel::detect(), src, None)
+    }
+
+    pub(crate) fn decode_description_into_at(
+        &mut self,
+        level: tiff_simd::SimdLevel,
+        src: &[u8],
+        _fse_scratch: &mut FseTable,
+        weights_scratch: &mut Vec<u8>,
+    ) -> Result<usize, Error> {
+        weights_scratch.clear();
+        self.decode_description_inner(level, src, Some(weights_scratch))
+    }
+
+    fn decode_description_inner(
+        &mut self,
+        level: tiff_simd::SimdLevel,
+        src: &[u8],
+        weights_out: Option<&mut Vec<u8>>,
+    ) -> Result<usize, Error> {
         if src.is_empty() {
             return Err(Error::UnexpectedEof);
         }
         let header_byte = src[0];
-        weights_scratch.clear();
-
-        let consumed: usize = if header_byte < 128 {
+        if header_byte < 128 {
             let fse_size = usize::from(header_byte);
             if fse_size < 2 || src.len() < 1 + fse_size {
                 return Err(if src.len() < 1 + fse_size {
@@ -327,47 +718,111 @@ impl HuffmanTable {
                     Error::Corruption("Huffman FSE weight size < 2")
                 });
             }
-            let fse_slice = &src[1..=fse_size];
-            let hdr_bytes = fse_scratch.decode_header_into(fse_slice, 12, 6)?;
-            if hdr_bytes >= fse_slice.len() {
-                return Err(Error::Corruption("empty FSE weight bitstream"));
-            }
-            decompress_2state(&fse_slice[hdr_bytes..], fse_scratch, 255, weights_scratch)?;
-            1 + fse_size
         } else {
             let num_weights = usize::from(header_byte) - 127;
             let num_bytes = num_weights.div_ceil(2);
             if src.len() < 1 + num_bytes {
                 return Err(Error::UnexpectedEof);
             }
-            weights_scratch.resize(num_weights, 0);
-            let pairs = num_weights >> 1;
+        }
+        let (consumed, total_syms, table_log, max_w) = tiff_simd::dispatch_fast_ctx_with_level(
+            level,
+            (
+                header_byte,
+                src,
+                weights_out,
+                &mut self.entries,
+                &mut self.syms,
+            ),
+            |(header_byte, src, weights_out, entries_vec, syms_vec)| {
+                Self::decode_description_core(header_byte, src, weights_out, entries_vec, syms_vec)
+            },
+            |(header_byte, src, weights_out, entries_vec, syms_vec)| {
+                Self::decode_description_scalar(
+                    header_byte,
+                    src,
+                    weights_out,
+                    entries_vec,
+                    syms_vec,
+                )
+            },
+        )?;
+        self.table_log = table_log;
+        self.min_bits = table_log + 1 - max_w;
+        self.dual_bits = 0;
+        self.num_syms = total_syms;
+        Ok(consumed)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_description_scalar(
+        header_byte: u8,
+        src: &[u8],
+        weights_out: Option<&mut Vec<u8>>,
+        entries_vec: &mut Vec<u16>,
+        syms_vec: &mut Vec<u32>,
+    ) -> Result<(usize, usize, u8, u8), Error> {
+        Self::decode_description_core(header_byte, src, weights_out, entries_vec, syms_vec)
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn decode_description_core(
+        header_byte: u8,
+        src: &[u8],
+        weights_out: Option<&mut Vec<u8>>,
+        entries_vec: &mut Vec<u16>,
+        syms_vec: &mut Vec<u32>,
+    ) -> Result<(usize, usize, u8, u8), Error> {
+        let mut weights_buf = [0u8; 256];
+        let (consumed, num_weights) = if header_byte < 128 {
+            let fse_size = usize::from(header_byte);
+            let fse_slice = &src[1..=fse_size];
+            let mut norm = [0i16; 16];
+            let (hdr_bytes, norm_len, fse_tlog) =
+                crate::fse::decode_ncount_core_prezeroed(fse_slice, 12, 6, &mut norm)?;
+            if hdr_bytes >= fse_slice.len() {
+                return Err(Error::Corruption("empty FSE weight bitstream"));
+            }
+            let nw = crate::fse::decompress_2state_normalized_small_to_array(
+                &fse_slice[hdr_bytes..],
+                &norm[..norm_len],
+                fse_tlog,
+                &mut weights_buf,
+            )?;
+            (1 + fse_size, nw)
+        } else {
+            let nw = usize::from(header_byte) - 127;
+            let num_bytes = nw.div_ceil(2);
+            let pairs = nw >> 1;
             for p in 0..pairs {
                 let b = src[1 + p];
-                weights_scratch[p * 2] = b >> 4;
-                weights_scratch[p * 2 + 1] = b & 0x0F;
+                weights_buf[p * 2] = b >> 4;
+                weights_buf[p * 2 + 1] = b & 0x0F;
             }
-            if (num_weights & 1) != 0 {
-                weights_scratch[num_weights - 1] = src[1 + pairs] >> 4;
+            if (nw & 1) != 0 {
+                weights_buf[nw - 1] = src[1 + pairs] >> 4;
             }
-            1 + num_bytes
+            (1 + num_bytes, nw)
         };
 
-        if weights_scratch.len() > 255 {
-            return Err(Error::Corruption("invalid Huffman symbol count"));
+        let mut bad_w = 0u8;
+        let mut rank_counts = [0u32; 13];
+        for &w in &weights_buf[..num_weights] {
+            bad_w |= u8::from(w > HUF_MAX_BITS);
+            rank_counts[usize::from(w.min(12))] += 1;
+        }
+        if bad_w != 0 {
+            return Err(Error::Corruption("Huffman weight exceeds max 11"));
         }
         let mut partial_sum: u32 = 0;
-        let mut rank_counts = [0u32; 13];
         let mut max_w = 0u8;
-        for &w in weights_scratch.iter() {
-            if w > HUF_MAX_BITS {
-                return Err(Error::Corruption("Huffman weight exceeds max 11"));
+        for (w, &cnt) in rank_counts.iter().enumerate().skip(1).take(11) {
+            if cnt != 0 {
+                partial_sum = partial_sum.saturating_add(cnt << (w - 1));
+                max_w = w as u8;
             }
-            max_w = max_w.max(w);
-            if w > 0 {
-                partial_sum = partial_sum.saturating_add(1u32 << (w - 1));
-            }
-            rank_counts[usize::from(w)] += 1;
         }
         if partial_sum == 0 {
             return Err(Error::Corruption("all Huffman weights are zero"));
@@ -379,7 +834,7 @@ impl HuffmanTable {
         }
         let total_power = 1u32 << table_log;
         let leftover = total_power - partial_sum;
-        if !leftover.is_power_of_two() {
+        if leftover == 0 || !leftover.is_power_of_two() {
             return Err(Error::Corruption(
                 "incomplete Huffman weight sum (remaining not power of 2)",
             ));
@@ -390,12 +845,30 @@ impl HuffmanTable {
                 "invalid Huffman tree without max-depth symbol",
             ));
         }
-        weights_scratch.push(last_weight);
+        weights_buf[num_weights] = last_weight;
+        if let Some(wout) = weights_out {
+            wout.extend_from_slice(&weights_buf[..=num_weights]);
+        }
         rank_counts[usize::from(last_weight)] += 1;
         max_w = max_w.max(last_weight);
 
-        self.reset_from_ranks(weights_scratch, &rank_counts, table_log, max_w);
-        Ok(consumed)
+        let full_size = 1usize << HUF_MAX_BITS;
+        if entries_vec.len() != full_size {
+            entries_vec.resize(full_size, 0);
+        }
+        if syms_vec.len() < 256 {
+            syms_vec.resize(256, 0);
+        }
+        let entries: &mut [u16; 2048] = entries_vec.as_mut_slice().try_into().unwrap();
+        let syms_buf = &mut syms_vec[..];
+        let total_syms = Self::reset_from_ranks_core(
+            entries,
+            syms_buf,
+            &weights_buf[..=num_weights],
+            &rank_counts,
+            table_log,
+        );
+        Ok((consumed, total_syms, table_log, max_w))
     }
 
     /// Decodes a `Huffman_Tree_Description` from `src`, returning `(table, bytes_consumed)`.
@@ -419,10 +892,18 @@ impl HuffmanTable {
             .as_slice()
             .try_into()
             .map_err(|_| Error::Corruption("uninitialized Huffman table"))?;
-        let dual_opt = if self.dual_ready {
-            <&[u32; 2048]>::try_from(self.dual.as_slice()).ok()
+        let dual_opt = if self.dual_bits == 11 {
+            self.dual
+                .get(..2048)
+                .and_then(|s| <&[u32; 2048]>::try_from(s).ok())
+                .map_or(TailDual::None, TailDual::D11)
+        } else if self.dual_bits == 12 {
+            self.dual
+                .get(..4096)
+                .and_then(|s| <&[u32; 4096]>::try_from(s).ok())
+                .map_or(TailDual::None, TailDual::D12)
         } else {
-            None
+            TailDual::None
         };
         decode_stream_fast_entries(entries, dual_opt, reader, dst)
     }
@@ -519,88 +1000,73 @@ impl HuffmanTable {
             .as_slice()
             .try_into()
             .map_err(|_| Error::Corruption("uninitialized Huffman table"))?;
-        let dual_opt = if self.dual_ready {
-            <&[u32; 2048]>::try_from(self.dual.as_slice()).ok()
+        let dual_opt = if self.dual_bits == 11 {
+            self.dual
+                .get(..2048)
+                .and_then(|s| <&[u32; 2048]>::try_from(s).ok())
         } else {
             None
         };
 
+        let mut readers = [r0, r1, r2, r3];
         if expected_len <= 131_072
-            && r0.ptr() >= 8
-            && r1.ptr() >= 8
-            && r2.ptr() >= 8
-            && r3.ptr() >= 8
+            && readers[0].ptr() >= 8
+            && readers[1].ptr() >= 8
+            && readers[2].ptr() >= 8
+            && readers[3].ptr() >= 8
         {
             let starts = [0usize, s1, s12, s123];
-            if seg_3 >= 10
+            if seg_3 >= 8
                 && let Some(dual) = dual_opt
-                && let Some((buf_arr, _)) = dst.split_first_chunk_mut::<131_074>()
             {
-                return tiff_simd::dispatch_fast_ctx_with_level(
+                return decode_4x2_and_tail_core::<53, 5, 10, 7, 2, 2048>(
                     level,
-                    (
-                        level,
-                        body,
-                        starts,
-                        seg_012,
-                        expected_len,
-                        entries,
-                        dual,
-                        [r0, r1, r2, r3],
-                        buf_arr,
-                    ),
-                    |(level, body, starts, seg_012, expected_len, entries, dual, rs, buf_arr)| {
-                        decode_4x2_and_tail_core(
-                            level,
-                            body,
-                            starts,
-                            seg_012,
-                            expected_len,
-                            entries,
-                            dual,
-                            rs,
-                            buf_arr,
-                        )
-                    },
-                    |(level, body, starts, seg_012, expected_len, entries, dual, rs, buf_arr)| {
-                        decode_4x2_and_tail_scalar(
-                            level,
-                            body,
-                            starts,
-                            seg_012,
-                            expected_len,
-                            entries,
-                            dual,
-                            rs,
-                            buf_arr,
-                        )
-                    },
+                    body,
+                    starts,
+                    seg_012,
+                    expected_len,
+                    entries,
+                    dual,
+                    TailDual::D11(dual),
+                    &mut readers,
+                    dst,
+                );
+            } else if seg_3 >= 8
+                && self.dual_bits == 12
+                && let Some(dual) = self
+                    .dual
+                    .get(..4096)
+                    .and_then(|s| <&[u32; 4096]>::try_from(s).ok())
+            {
+                return decode_4x2_and_tail_core::<52, 4, 8, 6, 2, 4096>(
+                    level,
+                    body,
+                    starts,
+                    seg_012,
+                    expected_len,
+                    entries,
+                    dual,
+                    TailDual::D12(dual),
+                    &mut readers,
+                    dst,
                 );
             } else if seg_3 >= 4 {
-                return tiff_simd::dispatch_fast_ctx_with_level(
+                return decode_4x1_and_tail_core(
                     level,
-                    (
-                        level,
-                        body,
-                        starts,
-                        seg_012,
-                        entries,
-                        [r0, r1, r2, r3],
-                        &mut dst[..expected_len],
-                    ),
-                    |(level, body, starts, seg_012, entries, rs, dst)| {
-                        decode_4x1_and_tail_core(level, body, starts, seg_012, entries, rs, dst)
-                    },
-                    |(level, body, starts, seg_012, entries, rs, dst)| {
-                        decode_4x1_and_tail_scalar(level, body, starts, seg_012, entries, rs, dst)
-                    },
+                    body,
+                    starts,
+                    seg_012,
+                    expected_len,
+                    entries,
+                    &mut readers,
+                    dst,
                 );
             }
         }
 
         tiff_simd::dispatch_fast_ctx_with_level(
             level,
-            (seg_012, entries, [r0, r1, r2, r3], &mut dst[..expected_len]),
+            (seg_012, entries, &mut readers, &mut dst[..expected_len]),
             |(seg_012, entries, rs, dst)| decode_4_short_core(seg_012, entries, rs, dst),
             |(seg_012, entries, rs, dst)| decode_4_short_scalar(seg_012, entries, rs, dst),
         )
@@ -634,30 +1100,92 @@ impl HuffmanTable {
 fn decode_4_tails_slice(
     level: tiff_simd::SimdLevel,
     entries: &[u16; 2048],
-    dual_opt: Option<&[u32; 2048]>,
+    dual_opt: TailDual<'_>,
     readers: &mut [BitReaderRev<'_>; 4],
     ops: [usize; 4],
     seg_012: usize,
     dst: &mut [u8],
 ) -> Result<(), Error> {
+    let end0 = seg_012;
+    let end1 = seg_012 * 2;
+    let end2 = seg_012 * 3;
+    if matches!(dual_opt, TailDual::None) {
+        let (d0, rem) = dst.split_at_mut(seg_012);
+        let (d1, rem) = rem.split_at_mut(seg_012);
+        let (d2, d3) = rem.split_at_mut(seg_012);
+        let dsts = [
+            &mut d0[ops[0]..],
+            &mut d1[ops[1] - end0..],
+            &mut d2[ops[2] - end1..],
+            &mut d3[ops[3] - end2..],
+        ];
+        for (r, d) in readers.iter_mut().zip(dsts) {
+            decode_stream_fast_entries(entries, TailDual::None, r, d)?;
+        }
+        return Ok(());
+    }
     crate::dispatch_v3!(
         level,
-        (entries, dual_opt, readers, ops, seg_012, dst),
-        |(entries, dual_opt, readers, ops, seg_012, dst)| {
-            let end0 = seg_012;
-            let end1 = seg_012 * 2;
-            let end2 = seg_012 * 3;
+        (
+            entries, dual_opt, readers, ops, seg_012, end0, end1, end2, dst
+        ),
+        |(entries, dual_opt, readers, ops, seg_012, end0, end1, end2, dst)| {
             let (d0, rem) = dst.split_at_mut(seg_012);
             let (d1, rem) = rem.split_at_mut(seg_012);
             let (d2, d3) = rem.split_at_mut(seg_012);
-            let dsts = [
+            let mut dsts: [&mut [u8]; 4] = [
                 &mut d0[ops[0]..],
                 &mut d1[ops[1] - end0..],
                 &mut d2[ops[2] - end1..],
                 &mut d3[ops[3] - end2..],
             ];
-            for (r, d) in readers.iter_mut().zip(dsts.into_iter()) {
-                decode_stream_fast_entries(entries, dual_opt, r, d)?;
+            let mut offs = [0usize; 4];
+            if !matches!(dual_opt, TailDual::None) {
+                for _ in 0..3 {
+                    let mut a = 4usize;
+                    let mut b = 4usize;
+                    for i in 0..4 {
+                        if dsts[i].len() - offs[i] >= 16 && readers[i].ptr() >= 8 {
+                            if a == 4 {
+                                a = i;
+                            } else {
+                                b = i;
+                                break;
+                            }
+                        }
+                    }
+                    if b == 4 {
+                        break;
+                    }
+                    let (ra, rb) = {
+                        let (left, right) = readers.split_at_mut(b);
+                        (&mut left[a], &mut right[0])
+                    };
+                    let (da, db) = {
+                        let (left, right) = dsts.split_at_mut(b);
+                        (&mut left[a][offs[a]..], &mut right[0][offs[b]..])
+                    };
+                    let (mut ca, mut bca, mut pa, ba) = ra.raw_parts();
+                    let (mut cb, mut bcb, mut pb, bb) = rb.raw_parts();
+                    let (ia, ib) = match dual_opt {
+                        TailDual::D11(dual) => decode_2_dual_streams::<53, 2048>(
+                            dual, ba, bb, &mut ca, &mut bca, &mut pa, &mut cb, &mut bcb, &mut pb,
+                            da, db,
+                        ),
+                        TailDual::D12(dual) => decode_2_dual_streams::<52, 4096>(
+                            dual, ba, bb, &mut ca, &mut bca, &mut pa, &mut cb, &mut bcb, &mut pb,
+                            da, db,
+                        ),
+                        TailDual::None => (0, 0),
+                    };
+                    ra.set_raw_parts(ca, bca, pa);
+                    rb.set_raw_parts(cb, bcb, pb);
+                    offs[a] += ia;
+                    offs[b] += ib;
+                }
+            }
+            for ((r, d), off) in readers.iter_mut().zip(dsts).zip(offs) {
+                decode_stream_fast_entries(entries, dual_opt, r, &mut d[off..])?;
             }
             Ok(())
         }
@@ -669,7 +1197,7 @@ fn decode_4_tails_slice(
 fn decode_4_short_scalar(
     seg_012: usize,
     entries: &[u16; 2048],
-    readers: [BitReaderRev<'_>; 4],
+    readers: &mut [BitReaderRev<'_>; 4],
     dst: &mut [u8],
 ) -> Result<(), Error> {
     decode_4_short_core(seg_012, entries, readers, dst)
@@ -680,60 +1208,37 @@ fn decode_4_short_scalar(
 fn decode_4_short_core(
     seg_012: usize,
     entries: &[u16; 2048],
-    mut readers: [BitReaderRev<'_>; 4],
+    readers: &mut [BitReaderRev<'_>; 4],
     dst: &mut [u8],
 ) -> Result<(), Error> {
     let (d0, rem) = dst.split_at_mut(seg_012);
     let (d1, rem) = rem.split_at_mut(seg_012);
     let (d2, d3) = rem.split_at_mut(seg_012);
-    for (r, d) in readers
-        .iter_mut()
-        .zip([d0, d1, d2, d3].into_iter())
-    {
-        decode_stream_fast_entries(entries, None, r, d)?;
+    for (r, d) in readers.iter_mut().zip([d0, d1, d2, d3]) {
+        decode_stream_fast_entries(entries, TailDual::None, r, d)?;
     }
     Ok(())
 }
 
-#[cold]
-#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn decode_4x2_and_tail_scalar(
+fn decode_4x2_and_tail_core<
+    const SHIFT_R: u32,
+    const STEPS: usize,
+    const MIN_OUT: usize,
+    const MAX_B: usize,
+    const SLACK_B: usize,
+    const LEN: usize,
+>(
     level: tiff_simd::SimdLevel,
     body: &[u8],
     starts: [usize; 4],
     seg_012: usize,
     expected_len: usize,
     entries: &[u16; 2048],
-    dual: &[u32; 2048],
-    readers: [BitReaderRev<'_>; 4],
-    dst: &mut [u8; 131_074],
-) -> Result<(), Error> {
-    decode_4x2_and_tail_core(
-        level,
-        body,
-        starts,
-        seg_012,
-        expected_len,
-        entries,
-        dual,
-        readers,
-        dst,
-    )
-}
-
-#[allow(clippy::too_many_arguments, clippy::inline_always)]
-#[inline(always)]
-fn decode_4x2_and_tail_core(
-    level: tiff_simd::SimdLevel,
-    body: &[u8],
-    starts: [usize; 4],
-    seg_012: usize,
-    expected_len: usize,
-    entries: &[u16; 2048],
-    dual: &[u32; 2048],
-    mut readers: [BitReaderRev<'_>; 4],
-    dst: &mut [u8; 131_074],
+    dual: &[u32; LEN],
+    tail_dual: TailDual<'_>,
+    readers: &mut [BitReaderRev<'_>; 4],
+    dst: &mut [u8],
 ) -> Result<(), Error> {
     let end0 = seg_012;
     let end1 = seg_012 * 2;
@@ -746,7 +1251,8 @@ fn decode_4x2_and_tail_core(
     let mut cs = [c0, c1, c2, c3];
     let mut bcs = [bc0, bc1, bc2, bc3];
     let mut poss = [p0, starts[1] + p1, starts[2] + p2, starts[3] + p3];
-    decode_4x2_buf_inner(
+    decode_4x2_buf_core::<SHIFT_R, STEPS, MIN_OUT, MAX_B, SLACK_B, LEN>(
+        level,
         body,
         starts,
         &mut poss,
@@ -764,41 +1270,25 @@ fn decode_4x2_and_tail_core(
     decode_4_tails_slice(
         level,
         entries,
-        Some(dual),
-        &mut readers,
+        tail_dual,
+        readers,
         ops,
         seg_012,
         &mut dst[..expected_len],
     )
 }
 
-#[cold]
-#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn decode_4x1_and_tail_scalar(
-    level: tiff_simd::SimdLevel,
-    body: &[u8],
-    starts: [usize; 4],
-    seg_012: usize,
-    entries: &[u16; 2048],
-    readers: [BitReaderRev<'_>; 4],
-    dst: &mut [u8],
-) -> Result<(), Error> {
-    decode_4x1_and_tail_core(level, body, starts, seg_012, entries, readers, dst)
-}
-
-#[allow(clippy::too_many_arguments, clippy::inline_always)]
-#[inline(always)]
 fn decode_4x1_and_tail_core(
     level: tiff_simd::SimdLevel,
     body: &[u8],
     starts: [usize; 4],
     seg_012: usize,
+    expected_len: usize,
     entries: &[u16; 2048],
-    mut readers: [BitReaderRev<'_>; 4],
+    readers: &mut [BitReaderRev<'_>; 4],
     dst: &mut [u8],
 ) -> Result<(), Error> {
-    let expected_len = dst.len();
     let end0 = seg_012;
     let end1 = seg_012 * 2;
     let end2 = seg_012 * 3;
@@ -809,13 +1299,9 @@ fn decode_4x1_and_tail_core(
     let (c3, bc3, p3, _) = readers[3].raw_parts();
     let mut cs = [c0, c1, c2, c3];
     let mut bcs = [bc0, bc1, bc2, bc3];
-    let mut poss = [
-        p0,
-        starts[1] + p1,
-        starts[2] + p2,
-        starts[3] + p3,
-    ];
-    decode_4x1_buf_inner(
+    let mut poss = [p0, starts[1] + p1, starts[2] + p2, starts[3] + p3];
+    decode_4x1_buf_at(
+        level,
         body,
         starts,
         &mut poss,
@@ -830,100 +1316,521 @@ fn decode_4x1_and_tail_core(
     readers[1].set_raw_parts(cs[1], bcs[1], poss[1] - starts[1]);
     readers[2].set_raw_parts(cs[2], bcs[2], poss[2] - starts[2]);
     readers[3].set_raw_parts(cs[3], bcs[3], poss[3] - starts[3]);
-    decode_4_tails_slice(level, entries, None, &mut readers, ops, seg_012, dst)
+    decode_4_tails_slice(
+        level,
+        entries,
+        TailDual::None,
+        readers,
+        ops,
+        seg_012,
+        &mut dst[..expected_len],
+    )
 }
 
 #[allow(clippy::too_many_arguments, clippy::inline_always)]
 #[inline(always)]
-fn decode_4x2_iters(
-    body: &[u8],
-    states: &mut [u64; 4],
-    buf: &mut [u8; 131_074],
-    dual: &[u32; 2048],
+fn decode_4x2_buf_fixed<const SHIFT_R: u32, const STEPS: usize, const LEN: usize>(
+    body_w: &[u8],
+    s_states: &mut [u64; 4],
+    out: &mut [u8; 131_076],
+    dual: &[u32; LEN],
     iters: usize,
 ) {
-    if body.len() < 8 {
+    let Some(max_off) = body_w.len().checked_sub(8) else {
         return;
-    }
-    let [mut s0, mut s1, mut s2, mut s3] = *states;
-
-    macro_rules! refill {
-        ($s:ident) => {{
-            let adv_b = (($s >> 3) as u32) & 7;
-            $s = ($s & !0x3FF8u64).wrapping_sub(u64::from(adv_b) << 32);
-            let off = ($s >> 32) as usize;
-            let bytes8: [u8; 8] = body
-                .get(off..off + 8)
-                .and_then(|s| s.try_into().ok())
-                .unwrap_or([0; 8]);
-            u64::from_le_bytes(bytes8).wrapping_shl($s as u32)
+    };
+    let [mut st0, mut st1, mut st2, mut st3] = *s_states;
+    macro_rules! refill1 {
+        ($s:ident, $oob:expr) => {{
+            let adv = (($s as usize) >> 3) & 7;
+            let off = (($s >> 32) as u32).wrapping_sub(adv as u32) as usize;
+            if off > max_off {
+                core::hint::cold_path();
+                $oob
+            }
+            let chunk: [u8; 8] = body_w[off..off + 8].try_into().unwrap();
+            $s = ($s.wrapping_sub((adv as u64) << 32)) & !0x38u64;
+            u64::from_le_bytes(chunk).wrapping_shl($s as u32)
         }};
     }
-    macro_rules! dual_step {
+    macro_rules! dstep_loaded {
         ($s:ident, $c:ident) => {{
-            let e = dual[($c >> 53) as usize];
-            let k = (($s >> 14) & 0x1_FFFF) as usize;
-            buf[k..k + 2].copy_from_slice(&(e as u16).to_le_bytes());
-            let adv = u64::from(e >> 16);
-            $s += adv;
-            $c = $c.wrapping_shl(adv as u32);
+            let e = dual[($c >> SHIFT_R) as usize];
+            let k = (($s >> 14) as usize) & 0x1_FFFF;
+            out[k..k + 2].copy_from_slice(&(e as u16).to_le_bytes());
+            let adv = e >> 16;
+            $c = $c.wrapping_shl(adv);
+            $s = $s.wrapping_add(u64::from(adv));
         }};
     }
-    macro_rules! dual_last {
+    macro_rules! step1_loaded {
+        ($c:ident, $s:ident) => {{
+            let e = dual[($c >> SHIFT_R) as usize];
+            let inc = e >> 16;
+            let k = (($s >> 14) as usize) & 0x1_FFFF;
+            out[k..k + 2].copy_from_slice(&(e as u16).to_le_bytes());
+            $c = $c.wrapping_shl(inc);
+            $s = $s.wrapping_add(u64::from(inc));
+        }};
+    }
+    macro_rules! step1_last {
+        ($c:ident, $s:ident) => {{
+            let e = dual[($c >> SHIFT_R) as usize];
+            let k = (($s >> 14) as usize) & 0x1_FFFF;
+            out[k..k + 2].copy_from_slice(&(e as u16).to_le_bytes());
+            $s = $s.wrapping_add(u64::from(e >> 16));
+        }};
+    }
+    macro_rules! pair_steps {
+        ($sa:ident, $sb:ident, $oob:expr) => {{
+            let mut ca = refill1!($sa, $oob);
+            let mut cb = refill1!($sb, $oob);
+            if STEPS == 2 {
+                dstep_loaded!($sa, ca);
+                dstep_loaded!($sb, cb);
+                step1_last!(ca, $sa);
+                step1_last!(cb, $sb);
+            } else {
+                step1_loaded!(ca, $sa);
+                step1_loaded!(cb, $sb);
+                step1_loaded!(ca, $sa);
+                step1_loaded!(cb, $sb);
+                step1_loaded!(ca, $sa);
+                step1_loaded!(cb, $sb);
+                step1_loaded!(ca, $sa);
+                step1_loaded!(cb, $sb);
+                step1_last!(ca, $sa);
+                step1_last!(cb, $sb);
+            }
+        }};
+    }
+    macro_rules! dstep_last {
         ($s:ident, $c:ident) => {{
-            let e = dual[($c >> 53) as usize];
-            let k = (($s >> 14) & 0x1_FFFF) as usize;
-            buf[k..k + 2].copy_from_slice(&(e as u16).to_le_bytes());
-            $s += u64::from(e >> 16);
+            let e = dual[($c >> SHIFT_R) as usize];
+            let k = (($s >> 14) as usize) & 0x1_FFFF;
+            out[k..k + 2].copy_from_slice(&(e as u16).to_le_bytes());
+            $s = $s.wrapping_add(u64::from(e >> 16));
         }};
     }
-
-    for _ in 0..iters {
-        let mut c0 = refill!(s0);
-        let mut c1 = refill!(s1);
-        let mut c2 = refill!(s2);
-        let mut c3 = refill!(s3);
-        dual_step!(s0, c0);
-        dual_step!(s1, c1);
-        dual_step!(s2, c2);
-        dual_step!(s3, c3);
-        dual_step!(s0, c0);
-        dual_step!(s1, c1);
-        dual_step!(s2, c2);
-        dual_step!(s3, c3);
-        dual_step!(s0, c0);
-        dual_step!(s1, c1);
-        dual_step!(s2, c2);
-        dual_step!(s3, c3);
-        dual_step!(s0, c0);
-        dual_step!(s1, c1);
-        dual_step!(s2, c2);
-        dual_step!(s3, c3);
-        dual_last!(s0, c0);
-        dual_last!(s1, c1);
-        dual_last!(s2, c2);
-        dual_last!(s3, c3);
+    'done: {
+        if STEPS == 4 {
+            for _ in 0..iters {
+                let mut c0 = refill1!(st0, break 'done);
+                let mut c1 = refill1!(st1, break 'done);
+                let mut c2 = refill1!(st2, break 'done);
+                let mut c3 = refill1!(st3, break 'done);
+                dstep_loaded!(st0, c0);
+                dstep_loaded!(st1, c1);
+                dstep_loaded!(st2, c2);
+                dstep_loaded!(st3, c3);
+                dstep_loaded!(st0, c0);
+                dstep_loaded!(st1, c1);
+                dstep_loaded!(st2, c2);
+                dstep_loaded!(st3, c3);
+                dstep_loaded!(st0, c0);
+                dstep_loaded!(st1, c1);
+                dstep_loaded!(st2, c2);
+                dstep_loaded!(st3, c3);
+                dstep_last!(st0, c0);
+                dstep_last!(st1, c1);
+                dstep_last!(st2, c2);
+                dstep_last!(st3, c3);
+            }
+        } else if STEPS == 5 {
+            for _ in 0..iters {
+                let mut c0 = refill1!(st0, break 'done);
+                let mut c1 = refill1!(st1, break 'done);
+                let mut c2 = refill1!(st2, break 'done);
+                let mut c3 = refill1!(st3, break 'done);
+                dstep_loaded!(st0, c0);
+                dstep_loaded!(st1, c1);
+                dstep_loaded!(st2, c2);
+                dstep_loaded!(st3, c3);
+                dstep_loaded!(st0, c0);
+                dstep_loaded!(st1, c1);
+                dstep_loaded!(st2, c2);
+                dstep_loaded!(st3, c3);
+                dstep_loaded!(st0, c0);
+                dstep_loaded!(st1, c1);
+                dstep_loaded!(st2, c2);
+                dstep_loaded!(st3, c3);
+                dstep_loaded!(st0, c0);
+                dstep_loaded!(st1, c1);
+                dstep_loaded!(st2, c2);
+                dstep_loaded!(st3, c3);
+                dstep_last!(st0, c0);
+                dstep_last!(st1, c1);
+                dstep_last!(st2, c2);
+                dstep_last!(st3, c3);
+            }
+        } else {
+            for _ in 0..iters {
+                pair_steps!(st0, st1, break 'done);
+                pair_steps!(st2, st3, break 'done);
+            }
+        }
     }
-    *states = [s0, s1, s2, s3];
+    *s_states = [st0, st1, st2, st3];
 }
 
+#[allow(clippy::too_many_arguments, clippy::inline_always)]
+#[inline(always)]
+fn decode_4x2_buf_slice<const SHIFT_R: u32, const STEPS: usize, const LEN: usize>(
+    body8: &[u8],
+    s_states: &mut [u64; 4],
+    buf: &mut [u8],
+    end3: usize,
+    dual: &[u32; LEN],
+    iters: usize,
+) {
+    let Some(max_off) = body8.len().checked_sub(8) else {
+        return;
+    };
+    if end3 < 2 || end3 > buf.len() {
+        return;
+    }
+    let out = &mut buf[..end3];
+    let max_out = out.len() - 2;
+    let [mut st0, mut st1, mut st2, mut st3] = *s_states;
+    macro_rules! refill1 {
+        ($s:ident, $oob:expr) => {{
+            let adv = (($s as usize) >> 3) & 7;
+            let off = (($s >> 32) as u32).wrapping_sub(adv as u32) as usize;
+            if off > max_off {
+                core::hint::cold_path();
+                $oob
+            }
+            let chunk: [u8; 8] = body8[off..off + 8].try_into().unwrap();
+            $s = ($s.wrapping_sub((adv as u64) << 32)) & !0x38u64;
+            u64::from_le_bytes(chunk).wrapping_shl($s as u32)
+        }};
+    }
+    macro_rules! dstep {
+        ($s:ident, $c:ident, $oob:expr) => {{
+            let e = dual[($c >> SHIFT_R) as usize];
+            let k = (($s >> 14) as usize) & 0x1_FFFF;
+            if k > max_out {
+                core::hint::cold_path();
+                $oob
+            }
+            out[k..k + 2].copy_from_slice(&(e as u16).to_le_bytes());
+            let adv = e >> 16;
+            $s = $s.wrapping_add(u64::from(adv));
+            $c = $c.wrapping_shl(adv);
+        }};
+    }
+    macro_rules! step1_loaded {
+        ($s:ident, $c:ident, $oob:expr) => {{
+            let e = dual[($c >> SHIFT_R) as usize];
+            let inc = e >> 16;
+            let k = (($s >> 14) as usize) & 0x1_FFFF;
+            if k > max_out {
+                core::hint::cold_path();
+                $oob
+            }
+            out[k..k + 2].copy_from_slice(&(e as u16).to_le_bytes());
+            $c = $c.wrapping_shl(inc);
+            $s = $s.wrapping_add(u64::from(inc));
+        }};
+    }
+    macro_rules! step1_last {
+        ($s:ident, $c:ident, $oob:expr) => {{
+            let e = dual[($c >> SHIFT_R) as usize];
+            let k = (($s >> 14) as usize) & 0x1_FFFF;
+            if k > max_out {
+                core::hint::cold_path();
+                $oob
+            }
+            out[k..k + 2].copy_from_slice(&(e as u16).to_le_bytes());
+            $s = $s.wrapping_add(u64::from(e >> 16));
+        }};
+    }
+    macro_rules! pair_steps {
+        ($sa:ident, $sb:ident, $oob:expr) => {{
+            let mut ca = refill1!($sa, $oob);
+            let mut cb = refill1!($sb, $oob);
+            step1_loaded!($sa, ca, $oob);
+            step1_loaded!($sb, cb, $oob);
+            if STEPS > 2 {
+                step1_loaded!($sa, ca, $oob);
+                step1_loaded!($sb, cb, $oob);
+                step1_loaded!($sa, ca, $oob);
+                step1_loaded!($sb, cb, $oob);
+            }
+            if STEPS > 4 {
+                step1_loaded!($sa, ca, $oob);
+                step1_loaded!($sb, cb, $oob);
+            }
+            step1_last!($sa, ca, $oob);
+            step1_last!($sb, cb, $oob);
+        }};
+    }
+    'done: {
+        if STEPS == 4 {
+            for _ in 0..iters {
+                let mut c0 = refill1!(st0, break 'done);
+                let mut c1 = refill1!(st1, break 'done);
+                let mut c2 = refill1!(st2, break 'done);
+                let mut c3 = refill1!(st3, break 'done);
+                dstep!(st0, c0, break 'done);
+                dstep!(st1, c1, break 'done);
+                dstep!(st2, c2, break 'done);
+                dstep!(st3, c3, break 'done);
+                dstep!(st0, c0, break 'done);
+                dstep!(st1, c1, break 'done);
+                dstep!(st2, c2, break 'done);
+                dstep!(st3, c3, break 'done);
+                dstep!(st0, c0, break 'done);
+                dstep!(st1, c1, break 'done);
+                dstep!(st2, c2, break 'done);
+                dstep!(st3, c3, break 'done);
+                step1_last!(st0, c0, break 'done);
+                step1_last!(st1, c1, break 'done);
+                step1_last!(st2, c2, break 'done);
+                step1_last!(st3, c3, break 'done);
+            }
+        } else if STEPS == 5 {
+            for _ in 0..iters {
+                let mut c0 = refill1!(st0, break 'done);
+                let mut c1 = refill1!(st1, break 'done);
+                let mut c2 = refill1!(st2, break 'done);
+                let mut c3 = refill1!(st3, break 'done);
+                dstep!(st0, c0, break 'done);
+                dstep!(st1, c1, break 'done);
+                dstep!(st2, c2, break 'done);
+                dstep!(st3, c3, break 'done);
+                dstep!(st0, c0, break 'done);
+                dstep!(st1, c1, break 'done);
+                dstep!(st2, c2, break 'done);
+                dstep!(st3, c3, break 'done);
+                dstep!(st0, c0, break 'done);
+                dstep!(st1, c1, break 'done);
+                dstep!(st2, c2, break 'done);
+                dstep!(st3, c3, break 'done);
+                dstep!(st0, c0, break 'done);
+                dstep!(st1, c1, break 'done);
+                dstep!(st2, c2, break 'done);
+                dstep!(st3, c3, break 'done);
+                step1_last!(st0, c0, break 'done);
+                step1_last!(st1, c1, break 'done);
+                step1_last!(st2, c2, break 'done);
+                step1_last!(st3, c3, break 'done);
+            }
+        } else {
+            for _ in 0..iters {
+                pair_steps!(st0, st1, break 'done);
+                pair_steps!(st2, st3, break 'done);
+            }
+        }
+    }
+    *s_states = [st0, st1, st2, st3];
+}
+
+#[allow(clippy::too_many_arguments, clippy::inline_always)]
+#[inline(always)]
+fn decode_4x2_loop_body<
+    const SHIFT_R: u32,
+    const STEPS: usize,
+    const MIN_OUT: usize,
+    const MAX_B: usize,
+    const SLACK_B: usize,
+    const LEN: usize,
+>(
+    body_trim: &[u8],
+    max_off: usize,
+    starts: [usize; 4],
+    s_states: &mut [u64; 4],
+    buf: &mut [u8],
+    ends: [usize; 4],
+    dual: &[u32; LEN],
+) {
+    let [s0, s1, s2, s3] = starts;
+    let [end0, end1, end2, end3] = ends;
+    if let Some(buf131k) = buf.first_chunk_mut::<131_076>() {
+        loop {
+            let op0 = ((s_states[0] >> 14) & 0x3_FFFF) as usize;
+            let op1 = ((s_states[1] >> 14) & 0x3_FFFF) as usize;
+            let op2 = ((s_states[2] >> 14) & 0x3_FFFF) as usize;
+            let op3 = ((s_states[3] >> 14) & 0x3_FFFF) as usize;
+            if op0 > end0 || op1 > end1 || op2 > end2 || op3 > end3 {
+                break;
+            }
+            let min_out = (end0 - op0).min(end1 - op1).min(end2 - op2).min(end3 - op3);
+            let q0 = (s_states[0] >> 32) as usize;
+            let q1 = (s_states[1] >> 32) as usize;
+            let q2 = (s_states[2] >> 32) as usize;
+            let q3 = (s_states[3] >> 32) as usize;
+            let min_in = q0
+                .saturating_sub(s0)
+                .min(q1.saturating_sub(s1))
+                .min(q2.saturating_sub(s2))
+                .min(q3.saturating_sub(s3));
+            if min_out < MIN_OUT
+                || min_in < MAX_B + SLACK_B
+                || q0 > max_off
+                || q1 > max_off
+                || q2 > max_off
+                || q3 > max_off
+            {
+                break;
+            }
+            let iters = (min_out / MIN_OUT).min((min_in - SLACK_B) / MAX_B);
+            if iters == 0 {
+                break;
+            }
+            decode_4x2_buf_fixed::<SHIFT_R, STEPS, LEN>(body_trim, s_states, buf131k, dual, iters);
+        }
+    } else {
+        loop {
+            let op0 = ((s_states[0] >> 14) & 0x3_FFFF) as usize;
+            let op1 = ((s_states[1] >> 14) & 0x3_FFFF) as usize;
+            let op2 = ((s_states[2] >> 14) & 0x3_FFFF) as usize;
+            let op3 = ((s_states[3] >> 14) & 0x3_FFFF) as usize;
+            if op0 > end0 || op1 > end1 || op2 > end2 || op3 > end3 {
+                break;
+            }
+            let min_out = (end0 - op0).min(end1 - op1).min(end2 - op2).min(end3 - op3);
+            let q0 = (s_states[0] >> 32) as usize;
+            let q1 = (s_states[1] >> 32) as usize;
+            let q2 = (s_states[2] >> 32) as usize;
+            let q3 = (s_states[3] >> 32) as usize;
+            let min_in = q0
+                .saturating_sub(s0)
+                .min(q1.saturating_sub(s1))
+                .min(q2.saturating_sub(s2))
+                .min(q3.saturating_sub(s3));
+            if min_out < MIN_OUT
+                || min_in < MAX_B + SLACK_B
+                || q0 > max_off
+                || q1 > max_off
+                || q2 > max_off
+                || q3 > max_off
+            {
+                break;
+            }
+            let iters = (min_out / MIN_OUT).min((min_in - SLACK_B) / MAX_B);
+            if iters == 0 {
+                break;
+            }
+            decode_4x2_buf_slice::<SHIFT_R, STEPS, LEN>(
+                body_trim, s_states, buf, end3, dual, iters,
+            );
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn decode_4x2_loop_scalar<
+    const SHIFT_R: u32,
+    const STEPS: usize,
+    const MIN_OUT: usize,
+    const MAX_B: usize,
+    const SLACK_B: usize,
+    const LEN: usize,
+>(
+    body_trim: &[u8],
+    max_off: usize,
+    starts: [usize; 4],
+    s_states: &mut [u64; 4],
+    buf: &mut [u8],
+    ends: [usize; 4],
+    dual: &[u32; LEN],
+) {
+    decode_4x2_loop_body::<SHIFT_R, STEPS, MIN_OUT, MAX_B, SLACK_B, LEN>(
+        body_trim, max_off, starts, s_states, buf, ends, dual,
+    );
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn decode_4x2_loop_at<
+    const SHIFT_R: u32,
+    const STEPS: usize,
+    const MIN_OUT: usize,
+    const MAX_B: usize,
+    const SLACK_B: usize,
+    const LEN: usize,
+>(
+    level: tiff_simd::SimdLevel,
+    body_trim: &[u8],
+    max_off: usize,
+    starts: [usize; 4],
+    s_states: &mut [u64; 4],
+    buf: &mut [u8],
+    ends: [usize; 4],
+    dual: &[u32; LEN],
+) {
+    tiff_simd::dispatch_fast_ctx_with_level(
+        level,
+        (body_trim, max_off, starts, s_states, buf, ends, dual),
+        |(body_trim, max_off, starts, s_states, buf, ends, dual)| {
+            decode_4x2_loop_body::<SHIFT_R, STEPS, MIN_OUT, MAX_B, SLACK_B, LEN>(
+                body_trim, max_off, starts, s_states, buf, ends, dual,
+            );
+        },
+        |(body_trim, max_off, starts, s_states, buf, ends, dual)| {
+            decode_4x2_loop_scalar::<SHIFT_R, STEPS, MIN_OUT, MAX_B, SLACK_B, LEN>(
+                body_trim, max_off, starts, s_states, buf, ends, dual,
+            );
+        },
+    );
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments, clippy::inline_always)]
 #[inline(always)]
 fn decode_4x2_buf_inner(
     body: &[u8],
     starts: [usize; 4],
     poss: &mut [usize; 4],
-    buf: &mut [u8; 131_074],
+    buf: &mut [u8],
     ops: &mut [usize; 4],
     ends: [usize; 4],
     dual: &[u32; 2048],
     cs: &mut [u64; 4],
     bcs: &mut [u32; 4],
 ) {
+    decode_4x2_buf_core::<53, 5, 10, 7, 1, 2048>(
+        tiff_simd::SimdLevel::detect(),
+        body,
+        starts,
+        poss,
+        buf,
+        ops,
+        ends,
+        dual,
+        cs,
+        bcs,
+    );
+}
+
+#[allow(clippy::too_many_arguments, clippy::inline_always)]
+#[inline(always)]
+fn decode_4x2_buf_core<
+    const SHIFT_R: u32,
+    const STEPS: usize,
+    const MIN_OUT: usize,
+    const MAX_B: usize,
+    const SLACK_B: usize,
+    const LEN: usize,
+>(
+    level: tiff_simd::SimdLevel,
+    body: &[u8],
+    starts: [usize; 4],
+    poss: &mut [usize; 4],
+    buf: &mut [u8],
+    ops: &mut [usize; 4],
+    ends: [usize; 4],
+    dual: &[u32; LEN],
+    cs: &mut [u64; 4],
+    bcs: &mut [u32; 4],
+) {
     let [s0, s1, s2, s3] = starts;
     let [p0, p1, p2, p3] = *poss;
-    let [end0, end1, end2, end3] = ends;
-    if body.len() < 8
+    let [_, _, _, end3] = ends;
+    if !(8..=262_152).contains(&body.len())
         || p0 + 8 > body.len()
         || p1 + 8 > body.len()
         || p2 + 8 > body.len()
@@ -932,157 +1839,334 @@ fn decode_4x2_buf_inner(
         || p1 < s1
         || p2 < s2
         || p3 < s3
+        || end3 < 2
+        || end3 > buf.len()
         || end3 > 131_072
     {
         return;
     }
     let bmax = p0.max(p1).max(p2).max(p3) + 8;
-    let Some(body_trim) = body.get(..bmax) else {
+    let body_trim = &body[..bmax];
+    let Some(max_off) = body_trim.len().checked_sub(8) else {
         return;
     };
-    if body_trim.len() < 8 || body_trim.len() > 262_152 {
-        return;
-    }
-    let mut states = [
+    let mut s_states = [
         ((p0 as u64) << 32) | ((ops[0] as u64) << 14) | u64::from(bcs[0] & 63),
         ((p1 as u64) << 32) | ((ops[1] as u64) << 14) | u64::from(bcs[1] & 63),
         ((p2 as u64) << 32) | ((ops[2] as u64) << 14) | u64::from(bcs[2] & 63),
         ((p3 as u64) << 32) | ((ops[3] as u64) << 14) | u64::from(bcs[3] & 63),
     ];
 
-    loop {
-        let op0 = ((states[0] >> 14) & 0x3_FFFF) as usize;
-        let op1 = ((states[1] >> 14) & 0x3_FFFF) as usize;
-        let op2 = ((states[2] >> 14) & 0x3_FFFF) as usize;
-        let op3 = ((states[3] >> 14) & 0x3_FFFF) as usize;
-        if op0 > end0 || op1 > end1 || op2 > end2 || op3 > end3 {
-            break;
-        }
-        let min_out = (end0 - op0).min(end1 - op1).min(end2 - op2).min(end3 - op3);
-        let q0 = (states[0] >> 32) as usize;
-        let q1 = (states[1] >> 32) as usize;
-        let q2 = (states[2] >> 32) as usize;
-        let q3 = (states[3] >> 32) as usize;
-        if q0 < s0 || q1 < s1 || q2 < s2 || q3 < s3 {
-            break;
-        }
-        let min_in = (q0 - s0).min(q1 - s1).min(q2 - s2).min(q3 - s3);
-        if min_out < 10 || min_in < 8 {
-            break;
-        }
-        let iters = (min_out / 10).min((min_in - 1) / 7);
-        if iters == 0 {
-            break;
-        }
-        decode_4x2_iters(body_trim, &mut states, buf, dual, iters);
-    }
+    decode_4x2_loop_at::<SHIFT_R, STEPS, MIN_OUT, MAX_B, SLACK_B, LEN>(
+        level,
+        body_trim,
+        max_off,
+        starts,
+        &mut s_states,
+        buf,
+        ends,
+        dual,
+    );
 
-    let p0_out = (states[0] >> 32) as usize;
-    let p1_out = (states[1] >> 32) as usize;
-    let p2_out = (states[2] >> 32) as usize;
-    let p3_out = (states[3] >> 32) as usize;
+    let p0_out = (s_states[0] >> 32) as usize;
+    let p1_out = (s_states[1] >> 32) as usize;
+    let p2_out = (s_states[2] >> 32) as usize;
+    let p3_out = (s_states[3] >> 32) as usize;
     *poss = [p0_out, p1_out, p2_out, p3_out];
     *ops = [
-        ((states[0] >> 14) & 0x3_FFFF) as usize,
-        ((states[1] >> 14) & 0x3_FFFF) as usize,
-        ((states[2] >> 14) & 0x3_FFFF) as usize,
-        ((states[3] >> 14) & 0x3_FFFF) as usize,
+        ((s_states[0] >> 14) & 0x3_FFFF) as usize,
+        ((s_states[1] >> 14) & 0x3_FFFF) as usize,
+        ((s_states[2] >> 14) & 0x3_FFFF) as usize,
+        ((s_states[3] >> 14) & 0x3_FFFF) as usize,
     ];
     *cs = [
         body_trim
             .get(p0_out..p0_out + 8)
             .and_then(|s| s.try_into().ok())
-            .map(u64::from_le_bytes)
-            .unwrap_or(0),
+            .map_or(0, u64::from_le_bytes),
         body_trim
             .get(p1_out..p1_out + 8)
             .and_then(|s| s.try_into().ok())
-            .map(u64::from_le_bytes)
-            .unwrap_or(0),
+            .map_or(0, u64::from_le_bytes),
         body_trim
             .get(p2_out..p2_out + 8)
             .and_then(|s| s.try_into().ok())
-            .map(u64::from_le_bytes)
-            .unwrap_or(0),
+            .map_or(0, u64::from_le_bytes),
         body_trim
             .get(p3_out..p3_out + 8)
             .and_then(|s| s.try_into().ok())
-            .map(u64::from_le_bytes)
-            .unwrap_or(0),
+            .map_or(0, u64::from_le_bytes),
     ];
     *bcs = [
-        (states[0] as u32) & 63,
-        (states[1] as u32) & 63,
-        (states[2] as u32) & 63,
-        (states[3] as u32) & 63,
+        (s_states[0] as u32) & 63,
+        (s_states[1] as u32) & 63,
+        (s_states[2] as u32) & 63,
+        (s_states[3] as u32) & 63,
     ];
 }
 
 #[allow(clippy::too_many_arguments, clippy::inline_always)]
 #[inline(always)]
-fn decode_4x1_iters(
-    body: &[u8],
+fn decode_4x1_loop_core(
+    body_trim: &[u8],
+    max_off: usize,
+    starts: [usize; 4],
     states: &mut [u64; 4],
     dst: &mut [u8],
+    ends: [usize; 4],
     entries: &[u16; 2048],
-    iters: usize,
 ) {
-    if body.len() < 8 || dst.len() < 4 || dst.len() > 131_072 {
-        return;
-    }
-    let [mut s0, mut s1, mut s2, mut s3] = *states;
-
-    macro_rules! refill1 {
-        ($s:ident) => {{
-            $s = $s.wrapping_sub(($s & 0x38) << 29) & !0x3FF8u64;
-            let off = (($s >> 32) as usize).min(body.len() - 8);
-            u64::from_le_bytes(body[off..off + 8].try_into().unwrap()).wrapping_shl($s as u32)
-        }};
-    }
-    macro_rules! step1_4 {
-        ($s:ident, $c:ident) => {{
-            let e0 = entries[($c >> 53) as usize];
-            let m0 = u64::from(e0 >> 8);
-            $s += m0;
-            $c = $c.wrapping_shl(m0 as u32);
-            let mut w = u32::from(e0 as u8);
-
-            let e1 = entries[($c >> 53) as usize];
-            let m1 = u64::from(e1 >> 8);
-            $s += m1;
-            $c = $c.wrapping_shl(m1 as u32);
-            w |= u32::from(e1 as u8) << 8;
-
-            let e2 = entries[($c >> 53) as usize];
-            let m2 = u64::from(e2 >> 8);
-            $s += m2;
-            $c = $c.wrapping_shl(m2 as u32);
-            w |= u32::from(e2 as u8) << 16;
-
-            let e3 = entries[($c >> 53) as usize];
-            $s += u64::from(e3 >> 8);
-            w |= u32::from(e3 as u8) << 24;
-
-            let k = ((($s >> 14) & 0x3_FFFF) as usize).min(dst.len() - 4);
-            dst[k..k + 4].copy_from_slice(&w.to_le_bytes());
-            $s += 4 << 14;
-        }};
-    }
-
-    for _ in 0..iters {
-        let mut c0 = refill1!(s0);
-        let mut c1 = refill1!(s1);
-        step1_4!(s0, c0);
-        step1_4!(s1, c1);
-
-        let mut c2 = refill1!(s2);
-        let mut c3 = refill1!(s3);
-        step1_4!(s2, c2);
-        step1_4!(s3, c3);
-    }
-    *states = [s0, s1, s2, s3];
+    decode_4x1_5step_slice(body_trim, max_off, starts, states, dst, ends, entries);
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn decode_4x1_loop_scalar(
+    body_trim: &[u8],
+    max_off: usize,
+    starts: [usize; 4],
+    states: &mut [u64; 4],
+    dst: &mut [u8],
+    ends: [usize; 4],
+    entries: &[u16; 2048],
+) {
+    decode_4x1_loop_core(body_trim, max_off, starts, states, dst, ends, entries);
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn decode_4x1_loop_at(
+    level: tiff_simd::SimdLevel,
+    body_trim: &[u8],
+    max_off: usize,
+    starts: [usize; 4],
+    states: &mut [u64; 4],
+    dst: &mut [u8],
+    ends: [usize; 4],
+    entries: &[u16; 2048],
+) {
+    tiff_simd::dispatch_fast_ctx_with_level(
+        level,
+        (body_trim, max_off, starts, states, dst, ends, entries),
+        |(body_trim, max_off, starts, states, dst, ends, entries)| {
+            decode_4x1_loop_core(body_trim, max_off, starts, states, dst, ends, entries);
+        },
+        |(body_trim, max_off, starts, states, dst, ends, entries)| {
+            decode_4x1_loop_scalar(body_trim, max_off, starts, states, dst, ends, entries);
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments, clippy::inline_always)]
+#[inline(always)]
+fn decode_4x1_5step_slice(
+    body_w: &[u8],
+    _max_off: usize,
+    starts: [usize; 4],
+    states: &mut [u64; 4],
+    dst: &mut [u8],
+    ends: [usize; 4],
+    entries: &[u16; 2048],
+) {
+    let [s0_start, s1_start, s2_start, s3_start] = starts;
+    let [end0, end1, end2, end3] = ends;
+    let Some(max_off) = body_w.len().checked_sub(8) else {
+        return;
+    };
+    let mut pos0 = ((states[0] >> 14) & 0x3_FFFF) as usize;
+    let mut pos1 = ((states[1] >> 14) & 0x3_FFFF) as usize;
+    let mut pos2 = ((states[2] >> 14) & 0x3_FFFF) as usize;
+    let mut pos3 = ((states[3] >> 14) & 0x3_FFFF) as usize;
+    if end3 < 5
+        || end3 > dst.len()
+        || end0 > end1
+        || end1 > end2
+        || end2 > end3
+        || pos0 > end0
+        || pos1 < end0
+        || pos1 > end1
+        || pos2 < end1
+        || pos2 > end2
+        || pos3 < end2
+        || pos3 > end3
+    {
+        return;
+    }
+    pos1 -= end0;
+    pos2 -= end1;
+    pos3 -= end2;
+    let (out0, rest) = dst[..end3].split_at_mut(end0);
+    let (out1, rest) = rest.split_at_mut(end1 - end0);
+    let (out2, out3) = rest.split_at_mut(end2 - end1);
+    let mut st0 = (states[0] & 63) | (states[0] & !0xFFFF_FFFFu64);
+    let mut st1 = (states[1] & 63) | (states[1] & !0xFFFF_FFFFu64);
+    let mut st2 = (states[2] & 63) | (states[2] & !0xFFFF_FFFFu64);
+    let mut st3 = (states[3] & 63) | (states[3] & !0xFFFF_FFFFu64);
+    loop {
+        let min_out = (out0.len() - pos0)
+            .min(out1.len() - pos1)
+            .min(out2.len() - pos2)
+            .min(out3.len() - pos3);
+        let p0 = (st0 >> 32) as usize;
+        let p1 = (st1 >> 32) as usize;
+        let p2 = (st2 >> 32) as usize;
+        let p3 = (st3 >> 32) as usize;
+        let min_in = p0
+            .saturating_sub(s0_start)
+            .min(p1.saturating_sub(s1_start))
+            .min(p2.saturating_sub(s2_start))
+            .min(p3.saturating_sub(s3_start));
+        if min_out < 5 || min_in < 8 || p0 > max_off || p1 > max_off || p2 > max_off || p3 > max_off
+        {
+            break;
+        }
+        let iters = (min_out / 5).min((min_in - 1) / 7);
+        let n_bytes = iters * 5;
+        let (Some(sl0), Some(sl1), Some(sl2), Some(sl3)) = (
+            out0.get_mut(pos0..pos0 + n_bytes),
+            out1.get_mut(pos1..pos1 + n_bytes),
+            out2.get_mut(pos2..pos2 + n_bytes),
+            out3.get_mut(pos3..pos3 + n_bytes),
+        ) else {
+            break;
+        };
+        let (c0, _) = sl0.as_chunks_mut::<5>();
+        let (c1, _) = sl1.as_chunks_mut::<5>();
+        let (c2, _) = sl2.as_chunks_mut::<5>();
+        let (c3, _) = sl3.as_chunks_mut::<5>();
+        let mut done_bytes = n_bytes;
+        for (step_idx, (((ch0, ch1), ch2), ch3)) in c0
+            .iter_mut()
+            .zip(c1.iter_mut())
+            .zip(c2.iter_mut())
+            .zip(c3.iter_mut())
+            .enumerate()
+        {
+            macro_rules! refill1 {
+                ($st:ident) => {{
+                    let adv = (($st as usize) >> 3) & 7;
+                    let off = (($st >> 32) as usize).wrapping_sub(adv);
+                    if off > max_off {
+                        core::hint::cold_path();
+                        done_bytes = step_idx * 5;
+                        break;
+                    }
+                    $st = $st.wrapping_sub((adv as u64) << 32) & !0x38u64;
+                    u64::from_le_bytes(body_w[off..off + 8].try_into().unwrap())
+                        .wrapping_shl($st as u32)
+                }};
+            }
+            let mut r0 = refill1!(st0);
+            let mut r1 = refill1!(st1);
+            let mut r2 = refill1!(st2);
+            let mut r3 = refill1!(st3);
+
+            let e0 = entries[(r0 >> 53) as usize];
+            let e1 = entries[(r1 >> 53) as usize];
+            let e2 = entries[(r2 >> 53) as usize];
+            let e3 = entries[(r3 >> 53) as usize];
+            r0 = r0.wrapping_shl(u32::from(e0));
+            r1 = r1.wrapping_shl(u32::from(e1));
+            r2 = r2.wrapping_shl(u32::from(e2));
+            r3 = r3.wrapping_shl(u32::from(e3));
+            let mut w0 = u64::from(e0 >> 8);
+            let mut w1 = u64::from(e1 >> 8);
+            let mut w2 = u64::from(e2 >> 8);
+            let mut w3 = u64::from(e3 >> 8);
+            st0 = st0.wrapping_add(u64::from(e0 as u8));
+            st1 = st1.wrapping_add(u64::from(e1 as u8));
+            st2 = st2.wrapping_add(u64::from(e2 as u8));
+            st3 = st3.wrapping_add(u64::from(e3 as u8));
+
+            let e0 = entries[(r0 >> 53) as usize];
+            let e1 = entries[(r1 >> 53) as usize];
+            let e2 = entries[(r2 >> 53) as usize];
+            let e3 = entries[(r3 >> 53) as usize];
+            r0 = r0.wrapping_shl(u32::from(e0));
+            r1 = r1.wrapping_shl(u32::from(e1));
+            r2 = r2.wrapping_shl(u32::from(e2));
+            r3 = r3.wrapping_shl(u32::from(e3));
+            w0 |= u64::from(e0 & 0xFF00);
+            w1 |= u64::from(e1 & 0xFF00);
+            w2 |= u64::from(e2 & 0xFF00);
+            w3 |= u64::from(e3 & 0xFF00);
+            st0 = st0.wrapping_add(u64::from(e0 as u8));
+            st1 = st1.wrapping_add(u64::from(e1 as u8));
+            st2 = st2.wrapping_add(u64::from(e2 as u8));
+            st3 = st3.wrapping_add(u64::from(e3 as u8));
+
+            let e0 = entries[(r0 >> 53) as usize];
+            let e1 = entries[(r1 >> 53) as usize];
+            let e2 = entries[(r2 >> 53) as usize];
+            let e3 = entries[(r3 >> 53) as usize];
+            r0 = r0.wrapping_shl(u32::from(e0));
+            r1 = r1.wrapping_shl(u32::from(e1));
+            r2 = r2.wrapping_shl(u32::from(e2));
+            r3 = r3.wrapping_shl(u32::from(e3));
+            w0 |= u64::from(e0 & 0xFF00) << 8;
+            w1 |= u64::from(e1 & 0xFF00) << 8;
+            w2 |= u64::from(e2 & 0xFF00) << 8;
+            w3 |= u64::from(e3 & 0xFF00) << 8;
+            st0 = st0.wrapping_add(u64::from(e0 as u8));
+            st1 = st1.wrapping_add(u64::from(e1 as u8));
+            st2 = st2.wrapping_add(u64::from(e2 as u8));
+            st3 = st3.wrapping_add(u64::from(e3 as u8));
+
+            let e0 = entries[(r0 >> 53) as usize];
+            let e1 = entries[(r1 >> 53) as usize];
+            let e2 = entries[(r2 >> 53) as usize];
+            let e3 = entries[(r3 >> 53) as usize];
+            r0 = r0.wrapping_shl(u32::from(e0));
+            r1 = r1.wrapping_shl(u32::from(e1));
+            r2 = r2.wrapping_shl(u32::from(e2));
+            r3 = r3.wrapping_shl(u32::from(e3));
+            w0 |= u64::from(e0 & 0xFF00) << 16;
+            w1 |= u64::from(e1 & 0xFF00) << 16;
+            w2 |= u64::from(e2 & 0xFF00) << 16;
+            w3 |= u64::from(e3 & 0xFF00) << 16;
+            st0 = st0.wrapping_add(u64::from(e0 as u8));
+            st1 = st1.wrapping_add(u64::from(e1 as u8));
+            st2 = st2.wrapping_add(u64::from(e2 as u8));
+            st3 = st3.wrapping_add(u64::from(e3 as u8));
+
+            let e0 = entries[(r0 >> 53) as usize];
+            let e1 = entries[(r1 >> 53) as usize];
+            let e2 = entries[(r2 >> 53) as usize];
+            let e3 = entries[(r3 >> 53) as usize];
+            w0 |= u64::from(e0 & 0xFF00) << 24;
+            w1 |= u64::from(e1 & 0xFF00) << 24;
+            w2 |= u64::from(e2 & 0xFF00) << 24;
+            w3 |= u64::from(e3 & 0xFF00) << 24;
+            st0 = st0.wrapping_add(u64::from(e0 as u8));
+            st1 = st1.wrapping_add(u64::from(e1 as u8));
+            st2 = st2.wrapping_add(u64::from(e2 as u8));
+            st3 = st3.wrapping_add(u64::from(e3 as u8));
+
+            ch0[..4].copy_from_slice(&(w0 as u32).to_le_bytes());
+            ch0[4] = (w0 >> 32) as u8;
+            ch1[..4].copy_from_slice(&(w1 as u32).to_le_bytes());
+            ch1[4] = (w1 >> 32) as u8;
+            ch2[..4].copy_from_slice(&(w2 as u32).to_le_bytes());
+            ch2[4] = (w2 >> 32) as u8;
+            ch3[..4].copy_from_slice(&(w3 as u32).to_le_bytes());
+            ch3[4] = (w3 >> 32) as u8;
+        }
+        pos0 += done_bytes;
+        pos1 += done_bytes;
+        pos2 += done_bytes;
+        pos3 += done_bytes;
+        if done_bytes < n_bytes {
+            break;
+        }
+    }
+    states[0] = (st0 & !0xFFFF_FFFFu64) | (st0 & 63) | ((pos0 as u64) << 14);
+    states[1] = (st1 & !0xFFFF_FFFFu64) | (st1 & 63) | (((end0 + pos1) as u64) << 14);
+    states[2] = (st2 & !0xFFFF_FFFFu64) | (st2 & 63) | (((end1 + pos2) as u64) << 14);
+    states[3] = (st3 & !0xFFFF_FFFFu64) | (st3 & 63) | (((end2 + pos3) as u64) << 14);
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments, clippy::inline_always)]
 #[inline(always)]
 fn decode_4x1_buf_inner(
@@ -1096,10 +2180,38 @@ fn decode_4x1_buf_inner(
     cs: &mut [u64; 4],
     bcs: &mut [u32; 4],
 ) {
+    decode_4x1_buf_at(
+        tiff_simd::SimdLevel::detect(),
+        body,
+        starts,
+        poss,
+        dst,
+        ops,
+        ends,
+        entries,
+        cs,
+        bcs,
+    );
+}
+
+#[allow(clippy::too_many_arguments, clippy::inline_always)]
+#[inline(always)]
+fn decode_4x1_buf_at(
+    level: tiff_simd::SimdLevel,
+    body: &[u8],
+    starts: [usize; 4],
+    poss: &mut [usize; 4],
+    dst: &mut [u8],
+    ops: &mut [usize; 4],
+    ends: [usize; 4],
+    entries: &[u16; 2048],
+    cs: &mut [u64; 4],
+    bcs: &mut [u32; 4],
+) {
     let [s0, s1, s2, s3] = starts;
     let [p0, p1, p2, p3] = *poss;
     let [end0, end1, end2, end3] = ends;
-    if body.len() < 8
+    if !(8..=262_152).contains(&body.len())
         || p0 + 8 > body.len()
         || p1 + 8 > body.len()
         || p2 + 8 > body.len()
@@ -1108,19 +2220,20 @@ fn decode_4x1_buf_inner(
         || p1 < s1
         || p2 < s2
         || p3 < s3
+        || end0 > end1
+        || end1 > end2
+        || end2 > end3
+        || end3 < 4
         || end3 > dst.len()
         || end3 > 131_072
     {
         return;
     }
     let bmax = p0.max(p1).max(p2).max(p3) + 8;
-    let Some(body_trim) = body.get(..bmax) else {
+    let body_trim = &body[..bmax];
+    let Some(max_off) = body_trim.len().checked_sub(8) else {
         return;
     };
-    if body_trim.len() < 8 || body_trim.len() > 262_152 {
-        return;
-    }
-    let dst = &mut dst[..end3];
     let mut states = [
         ((p0 as u64) << 32) | ((ops[0] as u64) << 14) | u64::from(bcs[0] & 63),
         ((p1 as u64) << 32) | ((ops[1] as u64) << 14) | u64::from(bcs[1] & 63),
@@ -1128,32 +2241,16 @@ fn decode_4x1_buf_inner(
         ((p3 as u64) << 32) | ((ops[3] as u64) << 14) | u64::from(bcs[3] & 63),
     ];
 
-    loop {
-        let op0 = ((states[0] >> 14) & 0x3_FFFF) as usize;
-        let op1 = ((states[1] >> 14) & 0x3_FFFF) as usize;
-        let op2 = ((states[2] >> 14) & 0x3_FFFF) as usize;
-        let op3 = ((states[3] >> 14) & 0x3_FFFF) as usize;
-        if op0 > end0 || op1 > end1 || op2 > end2 || op3 > end3 {
-            break;
-        }
-        let min_out = (end0 - op0).min(end1 - op1).min(end2 - op2).min(end3 - op3);
-        let q0 = (states[0] >> 32) as usize;
-        let q1 = (states[1] >> 32) as usize;
-        let q2 = (states[2] >> 32) as usize;
-        let q3 = (states[3] >> 32) as usize;
-        if q0 < s0 || q1 < s1 || q2 < s2 || q3 < s3 {
-            break;
-        }
-        let min_in = (q0 - s0).min(q1 - s1).min(q2 - s2).min(q3 - s3);
-        if min_out < 4 || min_in < 8 {
-            break;
-        }
-        let iters = (min_out >> 2).min((min_in - 2) / 6);
-        if iters == 0 {
-            break;
-        }
-        decode_4x1_iters(body_trim, &mut states, dst, entries, iters);
-    }
+    decode_4x1_loop_at(
+        level,
+        body_trim,
+        max_off,
+        starts,
+        &mut states,
+        dst,
+        ends,
+        entries,
+    );
 
     let p0_out = (states[0] >> 32) as usize;
     let p1_out = (states[1] >> 32) as usize;
@@ -1170,23 +2267,19 @@ fn decode_4x1_buf_inner(
         body_trim
             .get(p0_out..p0_out + 8)
             .and_then(|s| s.try_into().ok())
-            .map(u64::from_le_bytes)
-            .unwrap_or(0),
+            .map_or(0, u64::from_le_bytes),
         body_trim
             .get(p1_out..p1_out + 8)
             .and_then(|s| s.try_into().ok())
-            .map(u64::from_le_bytes)
-            .unwrap_or(0),
+            .map_or(0, u64::from_le_bytes),
         body_trim
             .get(p2_out..p2_out + 8)
             .and_then(|s| s.try_into().ok())
-            .map(u64::from_le_bytes)
-            .unwrap_or(0),
+            .map_or(0, u64::from_le_bytes),
         body_trim
             .get(p3_out..p3_out + 8)
             .and_then(|s| s.try_into().ok())
-            .map(u64::from_le_bytes)
-            .unwrap_or(0),
+            .map_or(0, u64::from_le_bytes),
     ];
     *bcs = [
         (states[0] as u32) & 63,
@@ -1467,29 +2560,32 @@ impl HuffmanCTable {
         let mut bit_count = 0u32;
         let mut idx = src.len();
 
-        while idx >= 4 {
+        while idx >= 5 {
             let end = idx;
-            let nchunks = (idx >> 2).min(360);
-            let nbytes = nchunks << 2;
+            let nchunks = (idx / 5).min(288);
+            let nbytes = nchunks * 5;
             idx -= nbytes;
-            for chunk_bytes in src[idx..end].rchunks_exact(4) {
-                let chunk = u32::from_le_bytes(chunk_bytes.try_into().unwrap());
-                let p0 = self.packed[((chunk >> 24) & 0xFF) as usize];
-                let p1 = self.packed[((chunk >> 16) & 0xFF) as usize];
-                let p2 = self.packed[((chunk >> 8) & 0xFF) as usize];
-                let p3 = self.packed[(chunk & 0xFF) as usize];
+            for chunk_bytes in src[idx..end].rchunks_exact(5) {
+                let p0 = self.packed[usize::from(chunk_bytes[4])];
+                let p1 = self.packed[usize::from(chunk_bytes[3])];
+                let p2 = self.packed[usize::from(chunk_bytes[2])];
+                let p3 = self.packed[usize::from(chunk_bytes[1])];
+                let p4 = self.packed[usize::from(chunk_bytes[0])];
                 let n0 = p0 >> 16;
                 let n1 = p1 >> 16;
                 let n2 = p2 >> 16;
                 let n3 = p3 >> 16;
+                let n4 = p4 >> 16;
                 let n01 = n0 + n1;
-                let n23 = n2 + n3;
-                let c0123 = u64::from(p0 & 0xFFFF)
+                let n012 = n01 + n2;
+                let n0123 = n012 + n3;
+                let c01234 = u64::from(p0 & 0xFFFF)
                     | (u64::from(p1 & 0xFFFF) << n0)
                     | (u64::from(p2 & 0xFFFF) << n01)
-                    | (u64::from(p3 & 0xFFFF) << (n01 + n2));
-                bit_buf |= c0123 << bit_count;
-                bit_count += n01 + n23;
+                    | (u64::from(p3 & 0xFFFF) << n012)
+                    | (u64::from(p4 & 0xFFFF) << n0123);
+                bit_buf |= c01234 << bit_count;
+                bit_count += n0123 + n4;
                 let wi = wp.min(2048);
                 local[wi..wi + 8].copy_from_slice(&bit_buf.to_le_bytes());
                 let nb = bit_count >> 3;
@@ -1536,6 +2632,128 @@ impl HuffmanCTable {
 
     #[allow(clippy::inline_always)]
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn compress_1_stream_tail(
+        &self,
+        src: &[u8],
+        mut idx: usize,
+        mut wp: usize,
+        mut bb: u64,
+        mut bc: u32,
+        dst: &mut [u8],
+        lim: usize,
+    ) -> usize {
+        while bc >= 8 {
+            if wp < dst.len() {
+                dst[wp] = (bb & 0xFF) as u8;
+            }
+            wp += 1;
+            bb >>= 8;
+            bc -= 8;
+        }
+        while idx >= 4 {
+            idx -= 4;
+            let chunk = u32::from_le_bytes(src[idx..idx + 4].try_into().unwrap());
+            let p0 = self.packed[((chunk >> 24) & 0xFF) as usize];
+            let p1 = self.packed[((chunk >> 16) & 0xFF) as usize];
+            let p2 = self.packed[((chunk >> 8) & 0xFF) as usize];
+            let p3 = self.packed[(chunk & 0xFF) as usize];
+            let n0 = p0 >> 16;
+            let n1 = p1 >> 16;
+            let n2 = p2 >> 16;
+            let n3 = p3 >> 16;
+            let n01 = n0 + n1;
+            let c0123 = u64::from(p0 & 0xFFFF)
+                | (u64::from(p1 & 0xFFFF) << n0)
+                | (u64::from(p2 & 0xFFFF) << n01)
+                | (u64::from(p3 & 0xFFFF) << (n01 + n2));
+            bb |= c0123 << bc;
+            bc += n01 + n2 + n3;
+            let wi = wp.min(lim);
+            dst[wi..wi + 8].copy_from_slice(&bb.to_le_bytes());
+            wp += (bc >> 3) as usize;
+            bb >>= bc & !7;
+            bc &= 7;
+        }
+        while idx > 0 {
+            idx -= 1;
+            let p = self.packed[usize::from(src[idx])];
+            let nb = p >> 16;
+            bb |= u64::from(p & 0xFFFF) << bc;
+            bc += nb;
+            let wi = wp.min(lim);
+            dst[wi..wi + 8].copy_from_slice(&bb.to_le_bytes());
+            wp += (bc >> 3) as usize;
+            bb >>= bc & !7;
+            bc &= 7;
+        }
+        bb |= 1u64 << bc;
+        bc += 1;
+        while bc > 0 {
+            if wp < dst.len() {
+                dst[wp] = (bb & 0xFF) as u8;
+            }
+            wp += 1;
+            bb >>= 8;
+            bc = bc.saturating_sub(8);
+        }
+        wp.min(dst.len())
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn compress_1_stream_4step(&self, src: &[u8], out: &mut [u8]) -> usize {
+        if src.is_empty() {
+            out[0] = 1;
+            return 1;
+        }
+        if out.len() < 8 {
+            return 0;
+        }
+        let lim = out.len() - 8;
+        let out = &mut out[..lim + 8];
+        let mut wp = 0usize;
+        let mut bb = 0u64;
+        let mut bc = 0u32;
+        let mut idx = src.len();
+        let quints = idx / 5;
+        if quints > 0 {
+            let nbytes = quints * 5;
+            idx -= nbytes;
+            let (chunks, _) = src[idx..idx + nbytes].as_chunks::<5>();
+            for ch in chunks.iter().rev() {
+                let p0 = self.packed[usize::from(ch[4])];
+                let p1 = self.packed[usize::from(ch[3])];
+                let p2 = self.packed[usize::from(ch[2])];
+                let p3 = self.packed[usize::from(ch[1])];
+                let p4 = self.packed[usize::from(ch[0])];
+                let n0 = p0 >> 16;
+                let n1 = p1 >> 16;
+                let n2 = p2 >> 16;
+                let n3 = p3 >> 16;
+                let n4 = p4 >> 16;
+                let n01 = n0 + n1;
+                let n012 = n01 + n2;
+                let n0123 = n012 + n3;
+                let c01234 = u64::from(p0 & 0xFFFF)
+                    | (u64::from(p1 & 0xFFFF) << n0)
+                    | (u64::from(p2 & 0xFFFF) << n01)
+                    | (u64::from(p3 & 0xFFFF) << n012)
+                    | (u64::from(p4 & 0xFFFF) << n0123);
+                bb |= c01234 << bc;
+                bc += n0123 + n4;
+                let wi = wp.min(lim);
+                out[wi..wi + 8].copy_from_slice(&bb.to_le_bytes());
+                wp += (bc >> 3) as usize;
+                bb >>= bc & !7;
+                bc &= 7;
+            }
+        }
+        self.compress_1_stream_tail(src, idx, wp, bb, bc, out, lim)
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn compress_2_streams_pair(
         &self,
         a: &[u8],
@@ -1543,139 +2761,13 @@ impl HuffmanCTable {
         out_a: &mut [u8],
         out_b: &mut [u8],
     ) -> (usize, usize) {
-        let mut wpa = 0usize;
-        let mut wpb = 0usize;
-        let mut bba = 0u64;
-        let mut bca = 0u32;
-        let mut bbb = 0u64;
-        let mut bcb = 0u32;
-        let mut ia = a.len();
-        let mut ib = b.len();
-        let lim_a = out_a.len().saturating_sub(8);
-        let lim_b = out_b.len().saturating_sub(8);
-
-        let pairs = ia.min(ib) >> 2;
-        if pairs > 0 {
-            let nbytes = pairs << 2;
-            ia -= nbytes;
-            ib -= nbytes;
-            let sa = &a[ia..ia + nbytes];
-            let sb = &b[ib..ib + nbytes];
-            for (ca, cb) in sa.rchunks_exact(4).zip(sb.rchunks_exact(4)) {
-                let va = u32::from_le_bytes(ca.try_into().unwrap());
-                let vb = u32::from_le_bytes(cb.try_into().unwrap());
-                let pa0 = self.packed[((va >> 24) & 0xFF) as usize];
-                let pa1 = self.packed[((va >> 16) & 0xFF) as usize];
-                let pa2 = self.packed[((va >> 8) & 0xFF) as usize];
-                let pa3 = self.packed[(va & 0xFF) as usize];
-                let pb0 = self.packed[((vb >> 24) & 0xFF) as usize];
-                let pb1 = self.packed[((vb >> 16) & 0xFF) as usize];
-                let pb2 = self.packed[((vb >> 8) & 0xFF) as usize];
-                let pb3 = self.packed[(vb & 0xFF) as usize];
-
-                let na0 = pa0 >> 16;
-                let na1 = pa1 >> 16;
-                let na2 = pa2 >> 16;
-                let na3 = pa3 >> 16;
-                let na01 = na0 + na1;
-                let nb0 = pb0 >> 16;
-                let nb1 = pb1 >> 16;
-                let nb2 = pb2 >> 16;
-                let nb3 = pb3 >> 16;
-                let nb01 = nb0 + nb1;
-
-                let ca0123 = u64::from(pa0 & 0xFFFF)
-                    | (u64::from(pa1 & 0xFFFF) << na0)
-                    | (u64::from(pa2 & 0xFFFF) << na01)
-                    | (u64::from(pa3 & 0xFFFF) << (na01 + na2));
-                let cb0123 = u64::from(pb0 & 0xFFFF)
-                    | (u64::from(pb1 & 0xFFFF) << nb0)
-                    | (u64::from(pb2 & 0xFFFF) << nb01)
-                    | (u64::from(pb3 & 0xFFFF) << (nb01 + nb2));
-
-                bba |= ca0123 << bca;
-                bbb |= cb0123 << bcb;
-                bca += na01 + na2 + na3;
-                bcb += nb01 + nb2 + nb3;
-                let wia = wpa.min(lim_a);
-                let wib = wpb.min(lim_b);
-                out_a[wia..wia + 8].copy_from_slice(&bba.to_le_bytes());
-                out_b[wib..wib + 8].copy_from_slice(&bbb.to_le_bytes());
-                wpa += (bca >> 3) as usize;
-                wpb += (bcb >> 3) as usize;
-                bba >>= bca & !7;
-                bbb >>= bcb & !7;
-                bca &= 7;
-                bcb &= 7;
-            }
-        }
-
-        let finish_stream =
-            |src: &[u8], mut idx: usize, mut wp: usize, mut bb: u64, mut bc: u32, dst: &mut [u8], lim: usize| -> usize {
-                while idx >= 4 {
-                    idx -= 4;
-                    let chunk = u32::from_le_bytes(src[idx..idx + 4].try_into().unwrap());
-                    let p0 = self.packed[((chunk >> 24) & 0xFF) as usize];
-                    let p1 = self.packed[((chunk >> 16) & 0xFF) as usize];
-                    let p2 = self.packed[((chunk >> 8) & 0xFF) as usize];
-                    let p3 = self.packed[(chunk & 0xFF) as usize];
-                    let n0 = p0 >> 16;
-                    let n1 = p1 >> 16;
-                    let n2 = p2 >> 16;
-                    let n3 = p3 >> 16;
-                    let n01 = n0 + n1;
-                    let c0123 = u64::from(p0 & 0xFFFF)
-                        | (u64::from(p1 & 0xFFFF) << n0)
-                        | (u64::from(p2 & 0xFFFF) << n01)
-                        | (u64::from(p3 & 0xFFFF) << (n01 + n2));
-                    bb |= c0123 << bc;
-                    bc += n01 + n2 + n3;
-                    let wi = wp.min(lim);
-                    dst[wi..wi + 8].copy_from_slice(&bb.to_le_bytes());
-                    wp += (bc >> 3) as usize;
-                    bb >>= bc & !7;
-                    bc &= 7;
-                }
-                while idx > 0 {
-                    idx -= 1;
-                    let p = self.packed[usize::from(src[idx])];
-                    let nb = p >> 16;
-                    bb |= u64::from(p & 0xFFFF) << bc;
-                    bc += nb;
-                    let wi = wp.min(lim);
-                    dst[wi..wi + 8].copy_from_slice(&bb.to_le_bytes());
-                    wp += (bc >> 3) as usize;
-                    bb >>= bc & !7;
-                    bc &= 7;
-                }
-                bb |= 1u64 << bc;
-                bc += 1;
-                while bc > 0 {
-                    if wp < dst.len() {
-                        dst[wp] = (bb & 0xFF) as u8;
-                    }
-                    wp += 1;
-                    bb >>= 8;
-                    bc = bc.saturating_sub(8);
-                }
-                wp.min(dst.len())
-            };
-
-        let len_a = if a.is_empty() {
-            out_a[0] = 1;
-            1
-        } else {
-            finish_stream(a, ia, wpa, bba, bca, out_a, lim_a)
-        };
-        let len_b = if b.is_empty() {
-            out_b[0] = 1;
-            1
-        } else {
-            finish_stream(b, ib, wpb, bbb, bcb, out_b, lim_b)
-        };
+        let len_a = self.compress_1_stream_4step(a, out_a);
+        let len_b = self.compress_1_stream_4step(b, out_b);
         (len_a, len_b)
     }
 
+    #[cfg(test)]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn compress_4_stream_at(
         &self,
@@ -1715,35 +2807,37 @@ impl HuffmanCTable {
         out: &mut Vec<u8>,
         scratch: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        if src.len() < 6 {
-            return Err(Error::Corruption("input too small for 4-stream Huffman"));
+        if src.len() >= 1024 {
+            let seg = src.len().div_ceil(4);
+            let stride = seg * 2 + 64;
+            let need = stride * 2;
+            if scratch.len() < need {
+                scratch.resize(need, 0);
+            }
+            let jump_pos = out.len();
+            out.resize(jump_pos + 6, 0);
+            let (buf0, buf1) = scratch[..need].split_at_mut(stride);
+            let (l0, l1) =
+                self.compress_2_streams_pair(&src[..seg], &src[seg..seg * 2], buf0, buf1);
+            out.extend_from_slice(&buf0[..l0]);
+            out.extend_from_slice(&buf1[..l1]);
+            let (l2, l3) =
+                self.compress_2_streams_pair(&src[seg * 2..seg * 3], &src[seg * 3..], buf0, buf1);
+            out.extend_from_slice(&buf0[..l2]);
+            out.extend_from_slice(&buf1[..l3]);
+            let j0 = u16::try_from(l0).map_err(|_| Error::InputTooLarge)?;
+            let j1 = u16::try_from(l1).map_err(|_| Error::InputTooLarge)?;
+            let j2 = u16::try_from(l2).map_err(|_| Error::InputTooLarge)?;
+            out[jump_pos..jump_pos + 2].copy_from_slice(&j0.to_le_bytes());
+            out[jump_pos + 2..jump_pos + 4].copy_from_slice(&j1.to_le_bytes());
+            out[jump_pos + 4..jump_pos + 6].copy_from_slice(&j2.to_le_bytes());
+            return Ok(());
         }
-        let seg = src.len().div_ceil(4);
-        let stride = seg * 2 + 16;
-        let need = stride * 2;
-        if scratch.len() < need {
-            scratch.resize(need, 0);
+        if scratch.len() < 2056 {
+            scratch.resize(2056, 0);
         }
-        let jump_pos = out.len();
-        out.resize(jump_pos + 6, 0);
-
-        let (s0_len, s1_len, s2_len, _s3_len) = self.compress_4_stream_at(
-            tiff_simd::SimdLevel::detect(),
-            src,
-            seg,
-            stride,
-            need,
-            out,
-            scratch,
-        );
-
-        let j0 = u16::try_from(s0_len).map_err(|_| Error::InputTooLarge)?;
-        let j1 = u16::try_from(s1_len).map_err(|_| Error::InputTooLarge)?;
-        let j2 = u16::try_from(s2_len).map_err(|_| Error::InputTooLarge)?;
-        out[jump_pos..jump_pos + 2].copy_from_slice(&j0.to_le_bytes());
-        out[jump_pos + 2..jump_pos + 4].copy_from_slice(&j1.to_le_bytes());
-        out[jump_pos + 4..jump_pos + 6].copy_from_slice(&j2.to_le_bytes());
-        Ok(())
+        let local: &mut [u8; 2056] = (&mut scratch[..2056]).try_into().unwrap();
+        self.compress_4_stream_with_buf(src, out, local)
     }
 
     pub(crate) fn compress_4_stream_with_buf(
@@ -1784,6 +2878,10 @@ impl HuffmanCTable {
 
     /// Encodes `src` (`src.len() >= 6`) as 4 streams with jump table directly into `out`.
     pub fn compress_4_stream(&self, src: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+        if src.len() >= 1024 {
+            let mut scratch = Vec::new();
+            return self.compress_4_stream_parallel(src, out, &mut scratch);
+        }
         let mut local = [0u8; 2056];
         self.compress_4_stream_with_buf(src, out, &mut local)
     }
@@ -1917,5 +3015,525 @@ pub fn write_compressed_literals_header(
         out.push(((v >> 16) & 0xFF) as u8);
         out.push(((v >> 24) & 0xFF) as u8);
         out.push(((v >> 32) & 0xFF) as u8);
+    }
+}
+
+#[cfg(test)]
+mod scalar_tests {
+    use super::*;
+
+    #[test]
+    fn huffman_scalar_paths_dual_4x2_and_compress4() {
+        // Dyadic symbol counts reaching weight=1..11 so table_log=11, min_bits=1 -> dual min_bits==1 branch.
+        let mut counts = [0u32; 256];
+        let mut w = 1u32;
+        for (i, slot) in counts.iter_mut().take(12).enumerate() {
+            *slot = w;
+            if i > 0 {
+                w <<= 1;
+            }
+        }
+        let ctable = HuffmanCTable::from_counts(&counts).unwrap();
+        let mut hdr = Vec::new();
+        ctable.write_description(&mut hdr);
+
+        let mut tbl_scalar = HuffmanTable::empty();
+        let mut fse_scratch = FseTable::empty();
+        let mut weights_scratch = Vec::new();
+        let used = tbl_scalar
+            .decode_description_into_at(
+                tiff_simd::SimdLevel::Scalar,
+                &hdr,
+                &mut fse_scratch,
+                &mut weights_scratch,
+            )
+            .unwrap();
+        assert_eq!(used, hdr.len());
+
+        let mut tbl_avx = HuffmanTable::empty();
+        tbl_avx
+            .decode_description_into_at(
+                tiff_simd::SimdLevel::detect(),
+                &hdr,
+                &mut fse_scratch,
+                &mut weights_scratch,
+            )
+            .unwrap();
+        assert_eq!(tbl_scalar, tbl_avx);
+
+        // Prepare dual under both Scalar and Avx2 + idempotent second call.
+        tbl_scalar.prepare_dual_at(tiff_simd::SimdLevel::Scalar);
+        tbl_scalar.prepare_dual_at(tiff_simd::SimdLevel::Scalar);
+        tbl_avx.prepare_dual_at(tiff_simd::SimdLevel::detect());
+
+        // Exercise reset_from_ranks_at under Scalar as well.
+        let mut tbl_ranks = HuffmanTable::empty();
+        let mut fake_weights = [0u8; 4];
+        fake_weights[0] = 2;
+        fake_weights[1] = 1;
+        fake_weights[2] = 1;
+        let mut ranks = [0u32; 13];
+        ranks[1] = 2;
+        ranks[2] = 1;
+        tbl_ranks.reset_from_ranks_at(tiff_simd::SimdLevel::Scalar, &fake_weights, &ranks, 2, 2);
+
+        // Compress + decompress 1-stream & 4-stream (including dual 4x2_scalar & >131K slice/padded).
+        let src: Vec<u8> = (0..1024).map(|i| (i % 12) as u8).collect();
+        let mut comp1 = Vec::new();
+        ctable.compress_1_stream(&src, &mut comp1);
+        let mut dec1 = vec![0u8; src.len()];
+        let mut br1_s = BitReaderRev::new(&comp1).unwrap();
+        tbl_scalar
+            .decode_1_stream_at(tiff_simd::SimdLevel::Scalar, &mut br1_s, &mut dec1)
+            .unwrap();
+        assert_eq!(dec1, src);
+        let mut dec1_fast = vec![0u8; src.len()];
+        let mut br1_a = BitReaderRev::new(&comp1).unwrap();
+        tbl_avx
+            .decode_1_stream_at(tiff_simd::SimdLevel::detect(), &mut br1_a, &mut dec1_fast)
+            .unwrap();
+        assert_eq!(dec1_fast, src);
+
+        // 4-stream compress under Scalar + 4-stream decompress under Scalar (dual 4x2_scalar).
+        let mut comp4_scalar = Vec::new();
+        let mut cscratch = vec![0u8; 4096];
+        let seg = src.len().div_ceil(4);
+        let stride = seg + 16;
+        let need = stride * 4;
+        let sizes = ctable.compress_4_stream_at(
+            tiff_simd::SimdLevel::Scalar,
+            &src,
+            seg,
+            stride,
+            need,
+            &mut comp4_scalar,
+            &mut cscratch,
+        );
+        assert!(sizes.0 > 0);
+        let mut comp4 = Vec::new();
+        ctable.compress_4_stream(&src, &mut comp4).unwrap();
+        let mut dec4 = vec![0u8; src.len()];
+        tbl_scalar
+            .decompress_4_stream_impl_at(tiff_simd::SimdLevel::Scalar, &comp4, src.len(), &mut dec4)
+            .unwrap();
+        assert_eq!(dec4, src);
+
+        // Small buffer (< 131_076) vs >= 131_076 padded buffer for 4x1 & DstTooSmall / corruption.
+        assert!(
+            tbl_scalar
+                .decompress_4_stream_impl_at(
+                    tiff_simd::SimdLevel::Scalar,
+                    &comp4,
+                    src.len(),
+                    &mut dec4[..src.len() - 1],
+                )
+                .is_err()
+        );
+        assert!(
+            tbl_scalar
+                .decompress_4_stream_impl_at(
+                    tiff_simd::SimdLevel::Scalar,
+                    &comp4[..5],
+                    src.len(),
+                    &mut dec4,
+                )
+                .is_err()
+        );
+        let mut huge_out = vec![0u8; 131_076];
+        let _ = tbl_avx.decompress_4_stream_impl_at(
+            tiff_simd::SimdLevel::Scalar,
+            &comp4,
+            src.len(),
+            &mut huge_out,
+        );
+        assert_eq!(huge_out[..src.len()], src);
+
+        // Tiny-segment 4-stream cases (seg == 0 -> segments 0..=2 empty, seg 3 non-empty).
+        let mut tiny4 = Vec::new();
+        let tsizes = ctable.compress_4_stream_at(
+            tiff_simd::SimdLevel::Scalar,
+            &src[..3],
+            0,
+            32,
+            128,
+            &mut tiny4,
+            &mut cscratch,
+        );
+        assert!(tsizes.3 > 0);
+
+        // Description decode error paths under Scalar.
+        assert!(
+            tbl_scalar
+                .decode_description_into_at(
+                    tiff_simd::SimdLevel::Scalar,
+                    &[],
+                    &mut fse_scratch,
+                    &mut weights_scratch,
+                )
+                .is_err()
+        );
+        assert!(
+            tbl_scalar
+                .decode_description_into_at(
+                    tiff_simd::SimdLevel::Scalar,
+                    &[1u8, 0],
+                    &mut fse_scratch,
+                    &mut weights_scratch,
+                )
+                .is_err()
+        );
+        assert!(
+            tbl_scalar
+                .decode_description_into_at(
+                    tiff_simd::SimdLevel::Scalar,
+                    &[5u8, 0],
+                    &mut fse_scratch,
+                    &mut weights_scratch,
+                )
+                .is_err()
+        );
+        assert!(
+            tbl_scalar
+                .decode_description_into_at(
+                    tiff_simd::SimdLevel::Scalar,
+                    &[128u8],
+                    &mut fse_scratch,
+                    &mut weights_scratch,
+                )
+                .is_err()
+        );
+
+        // Cover prepare_dual_at with table_log=11, min_bits=1 (huffman.rs:454).
+        let mut tbl_11 = HuffmanTable::empty();
+        let w11 = [11u8, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 1];
+        let r11 = [0u32, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0];
+        tbl_11.reset_from_ranks_at(tiff_simd::SimdLevel::Scalar, &w11, &r11, 11, 11);
+        tbl_11.prepare_dual_at(tiff_simd::SimdLevel::Scalar);
+
+        // Cover decode_4x2_buf_inner & decode_4x1_buf_inner early guards & iters==0 branches.
+        let body16 = [0xAAu8; 32];
+        let mut buf_vec = vec![0u8; 131_076];
+        let buf_huge: &mut [u8; 131_076] = buf_vec.as_mut_slice().try_into().unwrap();
+        let dual_z = [0u32; 2048];
+        let ents_z = [0u16; 2048];
+        let mut cs_z = [0u64; 4];
+        let mut bcs_z = [0u32; 4];
+        let mut poss_bad = [10usize, 10, 10, 10];
+        let mut ops_ok = [0usize, 100, 200, 300];
+        decode_4x2_buf_inner(
+            &body16[..4],
+            [0, 8, 16, 24],
+            &mut poss_bad,
+            buf_huge,
+            &mut ops_ok,
+            [100, 200, 300, 400],
+            &dual_z,
+            &mut cs_z,
+            &mut bcs_z,
+        );
+        let mut poss_iters0 = [1usize, 9, 17, 25];
+        decode_4x2_buf_inner(
+            &body16,
+            [0, 8, 16, 24],
+            &mut poss_iters0,
+            buf_huge,
+            &mut ops_ok,
+            [100, 200, 300, 400],
+            &dual_z,
+            &mut cs_z,
+            &mut bcs_z,
+        );
+        let mut ops_over = [101usize, 100, 200, 300];
+        decode_4x2_buf_inner(
+            &body16,
+            [0, 8, 16, 24],
+            &mut [8usize, 16, 24, 24],
+            buf_huge,
+            &mut ops_over,
+            [100, 200, 300, 400],
+            &dual_z,
+            &mut cs_z,
+            &mut bcs_z,
+        );
+        let mut poss_q_low = [0usize, 8, 16, 24];
+        decode_4x2_buf_inner(
+            &body16,
+            [0, 8, 16, 24],
+            &mut poss_q_low,
+            buf_huge,
+            &mut ops_ok,
+            [100, 200, 300, 400],
+            &dual_z,
+            &mut cs_z,
+            &mut bcs_z,
+        );
+
+        let mut dst_small = [0u8; 400];
+        decode_4x1_buf_inner(
+            &body16[..4],
+            [0, 8, 16, 24],
+            &mut poss_bad,
+            &mut dst_small,
+            &mut ops_ok,
+            [100, 200, 300, 400],
+            &ents_z,
+            &mut cs_z,
+            &mut bcs_z,
+        );
+        for d_buf in [&mut buf_huge[..], &mut dst_small[..]] {
+            let mut p0 = [1usize, 9, 17, 25];
+            let mut o0 = [0usize, 100, 200, 300];
+            decode_4x1_buf_inner(
+                &body16,
+                [0, 8, 16, 24],
+                &mut p0,
+                d_buf,
+                &mut o0,
+                [100, 200, 300, 400],
+                &ents_z,
+                &mut cs_z,
+                &mut bcs_z,
+            );
+            let mut oo = [101usize, 100, 200, 300];
+            decode_4x1_buf_inner(
+                &body16,
+                [0, 8, 16, 24],
+                &mut [8usize, 16, 24, 24],
+                d_buf,
+                &mut oo,
+                [100, 200, 300, 400],
+                &ents_z,
+                &mut cs_z,
+                &mut bcs_z,
+            );
+            let mut pq = [0usize, 8, 16, 24];
+            decode_4x1_buf_inner(
+                &body16,
+                [0, 8, 16, 24],
+                &mut pq,
+                d_buf,
+                &mut o0,
+                [100, 200, 300, 400],
+                &ents_z,
+                &mut cs_z,
+                &mut bcs_z,
+            );
+            let mut ps = [8usize, 16, 24, 24];
+            let mut oe = [99usize, 199, 299, 399];
+            decode_4x1_buf_inner(
+                &body16,
+                [0, 8, 16, 24],
+                &mut ps,
+                d_buf,
+                &mut oe,
+                [100, 200, 300, 400],
+                &ents_z,
+                &mut cs_z,
+                &mut bcs_z,
+            );
+
+            // Cover prepare_dual span1==1 (11-bit symbol), decode_description rank_counts[1]==0 error, and parallel len<6 error.
+            let mut h11 =
+                HuffmanTable::from_weights(&[11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 1]).unwrap();
+            h11.prepare_dual();
+            assert!(HuffmanTable::decode_description(&[129, 0x22]).is_err());
+            let hc = HuffmanCTable::from_counts(&{
+                let mut c = [0u32; 256];
+                c[0] = 4;
+                c[1] = 4;
+                c
+            })
+            .unwrap();
+            let mut p_out = Vec::new();
+            let mut p_scr = Vec::new();
+            assert!(
+                hc.compress_4_stream_parallel(&[0; 3], &mut p_out, &mut p_scr)
+                    .is_err()
+            );
+
+            let mut ht_empty = HuffmanTable::empty();
+            assert!(
+                ht_empty
+                    .decompress_1_stream_into(&[1], &mut [0u8; 1])
+                    .is_err()
+            );
+            assert!(
+                ht_empty
+                    .decompress_4_stream(&[1, 0, 1, 0, 1, 0, 1, 1, 1, 1], 4, &mut p_out)
+                    .is_err()
+            );
+            assert!(HuffmanTable::decode_description(&[4, 0xFF, 0xFF, 0xFF, 0xFF]).is_err());
+            let mut p_bad_tail = vec![9, 0, 9, 0, 9, 0];
+            for _ in 0..4 {
+                p_bad_tail
+                    .extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01]);
+            }
+            let ht2 = HuffmanTable::from_weights(&[1, 1]).unwrap();
+            let mut tail_out = Vec::new();
+            assert!(
+                ht2.decompress_4_stream(&p_bad_tail, 280, &mut tail_out)
+                    .is_err()
+            );
+            tail_out.resize(280, 0);
+            assert!(
+                ht2.decompress_4_stream_impl_at(
+                    tiff_simd::SimdLevel::Scalar,
+                    &p_bad_tail,
+                    280,
+                    &mut tail_out
+                )
+                .is_err()
+            );
+            ht_empty.reset_from_ranks_at(
+                tiff_simd::SimdLevel::Scalar,
+                &[1, 1],
+                &[0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                1,
+                1,
+            );
+            assert!(ht_empty.entries.len() == 2048);
+
+            // Cover min_bits == 6 (dual4k 12-bit 2-symbol table) under both Scalar and detect().
+            let mut c64 = [0u32; 256];
+            for slot in c64.iter_mut().take(64) {
+                *slot = 100;
+            }
+            let hc64 = HuffmanCTable::from_counts(&c64).unwrap();
+            let mut d64 = Vec::new();
+            assert!(hc64.write_description(&mut d64));
+            let (mut ht64, _) = HuffmanTable::decode_description(&d64).unwrap();
+            assert_eq!(ht64.min_bits(), 6);
+            ht64.prepare_dual_at(tiff_simd::SimdLevel::Scalar);
+            assert_eq!(ht64.dual_bits, 12);
+            let src64: Vec<u8> = (0..4096usize).map(|i| (i & 63) as u8).collect();
+            let mut c64_stream = Vec::new();
+            hc64.compress_4_stream(&src64, &mut c64_stream).unwrap();
+            let mut out64 = vec![0u8; 131_076];
+            ht64.decompress_4_stream_impl_at(
+                tiff_simd::SimdLevel::Scalar,
+                &c64_stream,
+                src64.len(),
+                &mut out64,
+            )
+            .unwrap();
+            assert_eq!(&out64[..src64.len()], &src64[..]);
+            let mut ht64_v3 = HuffmanTable::decode_description(&d64).unwrap().0;
+            ht64_v3.prepare_dual();
+            out64[..src64.len()].fill(0);
+            ht64_v3
+                .decompress_4_stream_padded(&c64_stream, src64.len(), &mut out64)
+                .unwrap();
+            assert_eq!(&out64[..src64.len()], &src64[..]);
+
+            // Cover min_bits 3..=6 + STEPS=4/5/2 in decode_4x2_buf_slice (<131_076), decode_4x1_5step_slice,
+            // decode_stream_fast with dual_bits==12 (901-904), TailDual::D12 (1175-1186), and 1-stream tail.
+            for nsym in [8usize, 16, 32, 64, 160] {
+                let mut cs = [0u32; 256];
+                for (idx, slot) in cs.iter_mut().take(nsym).enumerate() {
+                    *slot = if nsym == 160 {
+                        100 + (idx as u32 & 7)
+                    } else {
+                        100
+                    };
+                }
+                let hc_n = HuffmanCTable::from_counts(&cs).unwrap();
+                let mut d_n = Vec::new();
+                assert!(hc_n.write_description(&mut d_n));
+                let (ht_raw, _) = HuffmanTable::decode_description(&d_n).unwrap();
+                let (mut ht_dual, _) = HuffmanTable::decode_description(&d_n).unwrap();
+                let _ = ht_raw.should_use_dual_for(128);
+                let _ = ht_raw.should_use_dual_for(4096);
+                let _ = ht_raw.should_use_dual_for(65536);
+                ht_dual.prepare_dual_at(tiff_simd::SimdLevel::Scalar);
+                ht_dual.prepare_dual_at(tiff_simd::SimdLevel::detect());
+
+                let src_n: Vec<u8> = (0..4096usize).map(|i| (i % nsym) as u8).collect();
+                let mut c1_n = Vec::new();
+                hc_n.compress_1_stream(&src_n, &mut c1_n);
+                let mut c4_n = Vec::new();
+                hc_n.compress_4_stream(&src_n, &mut c4_n).unwrap();
+                for lvl in [tiff_simd::SimdLevel::detect(), tiff_simd::SimdLevel::Scalar] {
+                    let mut d1 = vec![0u8; src_n.len()];
+                    let mut br1 = BitReaderRev::new(&c1_n).unwrap();
+                    ht_dual.decode_1_stream_at(lvl, &mut br1, &mut d1).unwrap();
+                    assert_eq!(d1, src_n);
+
+                    for tbl_ref in [&ht_raw, &ht_dual] {
+                        let mut d4 = vec![0u8; src_n.len()];
+                        tbl_ref
+                            .decompress_4_stream_impl_at(lvl, &c4_n, src_n.len(), &mut d4)
+                            .unwrap();
+                        assert_eq!(d4, src_n);
+                    }
+                }
+                // Short 4-stream (20..28B) + short 1-stream tail (1..=8B).
+                for len_s in [1usize, 3, 7, 8, 20, 28, 36] {
+                    let mut s1 = Vec::new();
+                    hc_n.compress_1_stream(&src_n[..len_s], &mut s1);
+                    let mut d1s = vec![0u8; len_s];
+                    let mut brs = BitReaderRev::new(&s1).unwrap();
+                    ht_dual
+                        .decode_1_stream_at(tiff_simd::SimdLevel::Scalar, &mut brs, &mut d1s)
+                        .unwrap();
+                    assert_eq!(d1s, src_n[..len_s]);
+                    if len_s >= 4 {
+                        let mut s4 = Vec::new();
+                        hc_n.compress_4_stream(&src_n[..len_s], &mut s4).unwrap();
+                        let mut d4s = vec![0u8; len_s];
+                        ht_dual
+                            .decompress_4_stream_impl_at(
+                                tiff_simd::SimdLevel::Scalar,
+                                &s4,
+                                len_s,
+                                &mut d4s,
+                            )
+                            .unwrap();
+                        assert_eq!(d4s, src_n[..len_s]);
+                    }
+                }
+            }
+
+            // 11-bit Huffman (max_bits=11, STEPS=2) on <131_076 + >64KB stream overflow error.
+            let mut c11 = [0u32; 256];
+            for (i, slot) in c11.iter_mut().enumerate().take(12usize) {
+                *slot = 1u32 << i.min(10);
+            }
+            c11[0] = 1;
+            c11[1] = 1;
+            let hc11 = HuffmanCTable::from_counts(&c11).unwrap();
+            let mut d11 = Vec::new();
+            assert!(hc11.write_description(&mut d11));
+            let (ht11_raw, _) = HuffmanTable::decode_description(&d11).unwrap();
+            let (mut ht11_dual, _) = HuffmanTable::decode_description(&d11).unwrap();
+            ht11_dual.prepare_dual();
+            let src11: Vec<u8> = (0..4096usize)
+                .map(|i| if i % 16 == 0 { 0 } else { ((i % 11) + 1) as u8 })
+                .collect();
+            let mut c4_11 = Vec::new();
+            hc11.compress_4_stream(&src11, &mut c4_11).unwrap();
+            for lvl in [tiff_simd::SimdLevel::detect(), tiff_simd::SimdLevel::Scalar] {
+                for t in [&ht11_raw, &ht11_dual] {
+                    let mut out_s = vec![0u8; src11.len()];
+                    t.decompress_4_stream_impl_at(lvl, &c4_11, src11.len(), &mut out_s)
+                        .unwrap();
+                    assert_eq!(out_s, src11);
+                    let mut out_h = vec![0u8; 131_076];
+                    t.decompress_4_stream_padded(&c4_11, src11.len(), &mut out_h)
+                        .unwrap();
+                    assert_eq!(&out_h[..src11.len()], &src11[..]);
+                }
+            }
+            let ovf_11 = vec![0u8; 4 * 50_000];
+            let mut ovf_out = Vec::new();
+            let mut ovf_scr = Vec::new();
+            assert!(hc11.compress_4_stream(&ovf_11, &mut ovf_out).is_err());
+            assert!(
+                hc11.compress_4_stream_parallel(&ovf_11, &mut ovf_out, &mut ovf_scr)
+                    .is_err()
+            );
+            let mut lit_hdr_4k = Vec::new();
+            write_raw_or_rle_literals_header(&mut lit_hdr_4k, false, 4096);
+            write_raw_or_rle_literals_header(&mut lit_hdr_4k, true, 4096);
+        }
     }
 }

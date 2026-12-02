@@ -19,7 +19,9 @@ pub trait VaArgSource {
     /// Caller must ensure the underlying variadic argument list holds a compatible scalar slot.
     #[inline]
     unsafe fn next_u32(&mut self) -> u32 {
-        (unsafe { self.next_i32() }).cast_unsigned()
+        // SAFETY: Caller guarantees the variadic argument list holds a compatible 32-bit slot.
+        let val = unsafe { self.next_i32() };
+        val.cast_unsigned()
     }
 
     /// Read a C `int64_t` / `long long` (or 64-bit `long`).
@@ -34,7 +36,9 @@ pub trait VaArgSource {
     /// Caller must ensure the underlying variadic argument list holds a compatible 64-bit slot.
     #[inline]
     unsafe fn next_u64(&mut self) -> u64 {
-        (unsafe { self.next_i64() }).cast_unsigned()
+        // SAFETY: Caller guarantees the variadic argument list holds a compatible 64-bit slot.
+        let val = unsafe { self.next_i64() };
+        val.cast_unsigned()
     }
 
     /// Read a C `double` (or default-promoted `float`).
@@ -49,7 +53,9 @@ pub trait VaArgSource {
     /// Caller must ensure the underlying variadic argument list holds a pointer-sized slot.
     #[inline]
     unsafe fn next_usize(&mut self) -> usize {
-        (unsafe { self.next_u64() }) as usize
+        // SAFETY: Caller guarantees the variadic argument list holds a pointer-sized slot.
+        let val = unsafe { self.next_u64() };
+        val as usize
     }
 
     /// Read an arbitrary C pointer (`void*` / `const char*` / typed output pointer).
@@ -58,7 +64,9 @@ pub trait VaArgSource {
     /// Caller must ensure the underlying variadic argument list holds a pointer slot.
     #[inline]
     unsafe fn next_ptr(&mut self) -> *const c_void {
-        (unsafe { self.next_usize() }) as *const c_void
+        // SAFETY: Caller guarantees the variadic argument list holds a pointer slot.
+        let addr = unsafe { self.next_usize() };
+        addr as *const c_void
     }
 }
 
@@ -111,23 +119,26 @@ impl SysVVaList {
 impl VaArgSource for SysVVaList {
     #[inline]
     unsafe fn next_i32(&mut self) -> i32 {
-        // SAFETY: Reading only 4 bytes avoids undefined upper 32 bits in SysV 8-byte stack slots.
+        // SAFETY: Caller guarantees the next GP variadic slot holds a promoted `int`.
         let slot = unsafe { self.next_gp_slot() };
+        // SAFETY: Reading only 4 bytes avoids undefined upper 32 bits in SysV 8-byte stack slots.
         unsafe { slot.cast::<i32>().read_unaligned() }
     }
 
     #[inline]
     unsafe fn next_i64(&mut self) -> i64 {
-        // SAFETY: `next_gp_slot` returns an 8-byte slot in `reg_save_area` or `overflow_arg_area`.
+        // SAFETY: Caller guarantees the next GP variadic slot holds a 64-bit integer.
         let slot = unsafe { self.next_gp_slot() };
+        // SAFETY: `next_gp_slot` returns an 8-byte slot in `reg_save_area` or `overflow_arg_area`.
         unsafe { slot.cast::<i64>().read_unaligned() }
     }
 
     #[inline]
     #[allow(clippy::cast_precision_loss)]
     unsafe fn next_f64(&mut self) -> f64 {
-        // SAFETY: `next_fp_slot` returns an 8-byte double value in XMM save slot or overflow area.
+        // SAFETY: Caller guarantees the next FP variadic slot holds an `f64`.
         let slot = unsafe { self.next_fp_slot() };
+        // SAFETY: `next_fp_slot` returns an 8-byte double value in XMM save slot or overflow area.
         unsafe { slot.cast::<f64>().read_unaligned() }
     }
 }
@@ -185,23 +196,26 @@ impl Aapcs64VaList {
 impl VaArgSource for Aapcs64VaList {
     #[inline]
     unsafe fn next_i32(&mut self) -> i32 {
-        // SAFETY: Reading 4 bytes ignores indeterminate upper bits on stack slots.
+        // SAFETY: Caller guarantees the next GP variadic slot holds a promoted `int`.
         let slot = unsafe { self.next_gp_slot() };
+        // SAFETY: Reading 4 bytes ignores indeterminate upper bits on stack slots.
         unsafe { slot.cast::<i32>().read_unaligned() }
     }
 
     #[inline]
     unsafe fn next_i64(&mut self) -> i64 {
-        // SAFETY: `next_gp_slot` points to an 8-byte slot.
+        // SAFETY: Caller guarantees the next GP variadic slot holds a 64-bit integer.
         let slot = unsafe { self.next_gp_slot() };
+        // SAFETY: `next_gp_slot` points to an 8-byte slot.
         unsafe { slot.cast::<i64>().read_unaligned() }
     }
 
     #[inline]
     #[allow(clippy::cast_precision_loss)]
     unsafe fn next_f64(&mut self) -> f64 {
-        // SAFETY: `next_vr_slot` points to the low 8 bytes of a 16-byte SIMD save slot or stack slot.
+        // SAFETY: Caller guarantees the next VR variadic slot holds an `f64`.
         let slot = unsafe { self.next_vr_slot() };
+        // SAFETY: `next_vr_slot` points to the low 8 bytes of a 16-byte SIMD save slot or stack slot.
         unsafe { slot.cast::<f64>().read_unaligned() }
     }
 }
@@ -227,23 +241,26 @@ impl FlatStackVaList {
 impl VaArgSource for FlatStackVaList {
     #[inline]
     unsafe fn next_i32(&mut self) -> i32 {
-        // SAFETY: Read low 32 bits of the 8-byte slot to avoid uninitialized upper bits.
+        // SAFETY: Caller guarantees the next flat-stack variadic slot holds a promoted `int`.
         let slot = unsafe { self.advance() };
+        // SAFETY: Read low 32 bits of the 8-byte slot to avoid uninitialized upper bits.
         unsafe { slot.cast::<i32>().read_unaligned() }
     }
 
     #[inline]
     unsafe fn next_i64(&mut self) -> i64 {
-        // SAFETY: `advance` points to an 8-byte slot.
+        // SAFETY: Caller guarantees the next flat-stack variadic slot holds a 64-bit integer.
         let slot = unsafe { self.advance() };
+        // SAFETY: `advance` points to an 8-byte slot.
         unsafe { slot.cast::<i64>().read_unaligned() }
     }
 
     #[inline]
     #[allow(clippy::cast_precision_loss)]
     unsafe fn next_f64(&mut self) -> f64 {
-        // SAFETY: `advance` points to an 8-byte IEEE f64 slot.
+        // SAFETY: Caller guarantees the next flat-stack variadic slot holds an `f64`.
         let slot = unsafe { self.advance() };
+        // SAFETY: `advance` points to an 8-byte IEEE f64 slot.
         unsafe { slot.cast::<f64>().read_unaligned() }
     }
 }

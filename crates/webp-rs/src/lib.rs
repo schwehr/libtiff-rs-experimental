@@ -22,13 +22,9 @@ pub use error::{Result, WebpError};
 use riff::{DemuxedWebp, ImagePayload, MuxOptions, demux_webp, mux_vp8, mux_vp8l};
 use sharpyuv::{SharpYuvConfig, rgba_to_yuv420_sharp};
 use vp8::{
-    AlphaFilter, Vp8EncodeConfig, decode_alph, encode_alph, encode_vp8_rgb, encode_vp8_yuv,
-    parse_vp8_header,
+    AlphaFilter, Vp8EncodeConfig, encode_alph, encode_vp8_rgb, encode_vp8_yuv, parse_vp8_header,
 };
-use vp8l::{
-    Vp8lEncodeConfig, decode_vp8l_rgb_with_limit, decode_vp8l_rgba_with_limit, encode_vp8l_rgb,
-    encode_vp8l_rgba, parse_vp8l_header,
-};
+use vp8l::{Vp8lEncodeConfig, encode_vp8l_rgb, encode_vp8l_rgba, parse_vp8l_header};
 
 /// Pixel byte layout for decoding and encoding WebP images.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +83,10 @@ pub struct DecodeOptions {
     pub fancy_upsampling: bool,
     /// Maximum allowed total pixels `width * height` before rejecting allocation (default `16_384 * 16_384`).
     pub max_pixels: u64,
+    /// Maximum cumulative dynamic VP8L decode workspace budget in bytes (`None` uses pixel-scaled default).
+    pub max_memory_bytes: Option<usize>,
+    /// Maximum single dynamic allocation allowed during VP8L decode (`None` disables single-alloc limit).
+    pub max_single_alloc_bytes: Option<usize>,
 }
 
 impl Default for DecodeOptions {
@@ -95,6 +95,8 @@ impl Default for DecodeOptions {
             bypass_loop_filter: false,
             fancy_upsampling: true,
             max_pixels: 16_384 * 16_384,
+            max_memory_bytes: None,
+            max_single_alloc_bytes: None,
         }
     }
 }
@@ -137,6 +139,11 @@ fn probe_demuxed(demuxed: &DemuxedWebp<'_>) -> Result<WebpInfo> {
     let (width, height, has_alpha, format) = match demuxed.payload {
         ImagePayload::Lossy { vp8, alph } => {
             let hdr = parse_vp8_header(vp8)?;
+            if !hdr.show_frame {
+                return Err(WebpError::InvalidBitstream(
+                    "VP8 invisible frame (show_frame=0) not allowed in WebP",
+                ));
+            }
             (
                 hdr.width,
                 hdr.height,
@@ -194,7 +201,13 @@ pub fn decode_with_options(
             let hdr = parse_vp8_header(vp8)?;
             let alpha_plane = match alph {
                 Some(a) => {
-                    let decoded = decode_alph(a, hdr.width, hdr.height)?;
+                    let decoded = vp8::decode_alph_with_budget(
+                        a,
+                        hdr.width,
+                        hdr.height,
+                        options.max_memory_bytes,
+                        options.max_single_alloc_bytes,
+                    )?;
                     if target == PixelFormat::Rgba {
                         Some(decoded)
                     } else {
@@ -222,7 +235,12 @@ pub fn decode_with_options(
         }
         ImagePayload::Lossless { vp8l } => match target {
             PixelFormat::Rgb => {
-                let (width, height, pixels) = decode_vp8l_rgb_with_limit(vp8l, options.max_pixels)?;
+                let (width, height, pixels) = vp8l::decode_vp8l_rgb_with_options(
+                    vp8l,
+                    options.max_pixels,
+                    options.max_memory_bytes,
+                    options.max_single_alloc_bytes,
+                )?;
                 Ok(DecodedImage {
                     width,
                     height,
@@ -233,8 +251,12 @@ pub fn decode_with_options(
                 })
             }
             PixelFormat::Rgba => {
-                let (width, height, has_alpha, pixels) =
-                    decode_vp8l_rgba_with_limit(vp8l, options.max_pixels)?;
+                let (width, height, has_alpha, pixels) = vp8l::decode_vp8l_rgba_with_options(
+                    vp8l,
+                    options.max_pixels,
+                    options.max_memory_bytes,
+                    options.max_single_alloc_bytes,
+                )?;
                 Ok(DecodedImage {
                     width,
                     height,

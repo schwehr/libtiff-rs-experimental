@@ -5,7 +5,8 @@
 //! for byte-swapping, bit-reversal, predictors, checksums, YCbCr/RGB conversion, JPEG DCT/sampling,
 //! and WebP IDCT/FDCT/YUV/loop-filtering.
 
-// Boundary crate: `unsafe` is strictly restricted to CPUID-guarded SIMD intrinsics.
+// Boundary crate: `unsafe` is strictly restricted to CPUID-guarded SIMD intrinsics
+// and OS read-only file mapping (`mmap`).
 #![allow(unsafe_code)]
 #![allow(
     clippy::cast_possible_truncation,
@@ -19,9 +20,16 @@ use core::sync::atomic::{AtomicU8, Ordering};
 pub mod checksum;
 pub mod color;
 pub mod jpeg_simd;
+pub mod mmap;
+pub mod pixel;
 pub mod predictor;
 pub mod swab;
 pub mod webp_simd;
+
+pub use pixel::{
+    expand_gray1_to_abgr_row, normalize_u16_to_u8_slice, normalize_u32_to_u8_slice,
+    pack_rgb24_to_abgr_row,
+};
 
 /// Active SIMD instruction set tier selected at runtime or explicitly in tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

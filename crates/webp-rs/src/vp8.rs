@@ -9,13 +9,13 @@ use crate::sharpyuv::{
     SharpYuvConfig, Yuv420Frame, rgb_to_yuv420_fast, rgb_to_yuv420_sharp,
     upsample_and_yuv_to_packed_row, validate_yuv_frame,
 };
-use crate::vp8l::{Vp8lEncodeConfig, decode_vp8l_alpha, encode_vp8l_raw};
-use tiff_simd::SimdLevel;
+use crate::vp8l::{Vp8lEncodeConfig, encode_vp8l_raw};
 use tiff_simd::webp_simd::{
-    vp8_fdct4x4, vp8_idct4x4_add_with_level, vp8_lpf_mbh_with_level, vp8_lpf_mbv_with_level,
+    vp8_idct4x4_add_with_level, vp8_lpf_mbh_with_level, vp8_lpf_mbv_with_level,
     vp8_lpf_simple_h_with_level, vp8_lpf_simple_v_with_level, vp8_lpf_subh_with_level,
-    vp8_lpf_subv_with_level, vp8_sse4x4, vp8_sse16x16,
+    vp8_lpf_subv_with_level, vp8_sse16x16_with_level,
 };
+use tiff_simd::{SimdLevel, dispatch_fast_ctx_with_level};
 
 // ---------------------------------------------------------------------------
 // ALPH chunk (WebP Container Spec §4)
@@ -149,6 +149,16 @@ fn filter_alpha(alpha: &[u8], width: usize, height: usize, filter: AlphaFilter) 
 
 /// Decode an `ALPH` chunk payload into `width * height` 8-bit alpha samples.
 pub fn decode_alph(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    decode_alph_with_budget(data, width, height, None, None)
+}
+
+pub(crate) fn decode_alph_with_budget(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    max_memory_bytes: Option<usize>,
+    max_single_alloc_bytes: Option<usize>,
+) -> Result<Vec<u8>> {
     if data.is_empty() {
         return Err(WebpError::InvalidContainer("empty ALPH chunk"));
     }
@@ -193,7 +203,13 @@ pub fn decode_alph(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
             }
             raw.to_vec()
         }
-        1 => decode_vp8l_alpha(&data[1..], width, height)?,
+        1 => crate::vp8l::decode_vp8l_alpha_with_budget(
+            &data[1..],
+            width,
+            height,
+            max_memory_bytes,
+            max_single_alloc_bytes,
+        )?,
         _ => {
             return Err(WebpError::InvalidContainer(
                 "unsupported ALPH compression method",
@@ -705,52 +721,61 @@ fn add_dc4x4(dc_q: i16, dst: &mut [u8], stride: usize) {
     }
 }
 
+#[inline]
+fn pmulhw_i16(a: i16, b: i16) -> i16 {
+    ((i32::from(a) * i32::from(b)) >> 16) as i16
+}
+
 #[cold]
 #[inline(never)]
 fn idct4x4_add_wrap16(coeffs: &[i16; 16], dst: &mut [u8], stride: usize) {
-    const COSPI8SQRT2MINUS1: i64 = 20091;
-    const SINPI8SQRT2: i64 = 35468;
-    // Match `libwebp` SSE2 `Transform_SSE2` 16-bit two-pass wrap semantics for
-    // out-of-range AC/DC residuals so Pass 1 intermediates wrap identically.
+    const COSPI8SQRT2MINUS1: i16 = 20091;
+    // `35468 - 65536 = -30068`: matches `libwebp` SSE2 `kSinPi8Sqrt2Minus1` `pmulhw`.
+    const SINPI8SQRT2MINUS1: i16 = -30068;
+    // Match `libwebp` `VP8Transform_SSE2` two-pass 16-bit wrapping order exactly
+    // so extreme overflowing residuals match `libwebp.so.7` bit-for-bit.
     let mut tmp = [0i16; 16];
     for i in 0..4 {
-        let c0 = i64::from(coeffs[i]);
-        let c1 = i64::from(coeffs[4 + i]);
-        let c2 = i64::from(coeffs[8 + i]);
-        let c3 = i64::from(coeffs[12 + i]);
-        let a1 = c0 + c2;
-        let b1 = c0 - c2;
-        let t1 = (c1 * SINPI8SQRT2) >> 16;
-        let t2 = c3 + ((c3 * COSPI8SQRT2MINUS1) >> 16);
-        let d_c1 = t1 - t2;
-        let t1b = c1 + ((c1 * COSPI8SQRT2MINUS1) >> 16);
-        let t2b = (c3 * SINPI8SQRT2) >> 16;
-        let d_d1 = t1b + t2b;
-        tmp[i * 4] = (a1 + d_d1) as i16;
-        tmp[i * 4 + 1] = (b1 + d_c1) as i16;
-        tmp[i * 4 + 2] = (b1 - d_c1) as i16;
-        tmp[i * 4 + 3] = (a1 - d_d1) as i16;
+        let c0 = coeffs[i];
+        let c1 = coeffs[4 + i];
+        let c2 = coeffs[8 + i];
+        let c3 = coeffs[12 + i];
+        let a1 = c0.wrapping_add(c2);
+        let b1 = c0.wrapping_sub(c2);
+        let s1 = c1.wrapping_add(pmulhw_i16(c1, SINPI8SQRT2MINUS1));
+        let t3 = c3.wrapping_add(pmulhw_i16(c3, COSPI8SQRT2MINUS1));
+        let p_sum =
+            pmulhw_i16(c1, COSPI8SQRT2MINUS1).wrapping_add(pmulhw_i16(c3, SINPI8SQRT2MINUS1));
+        let d1 = c1.wrapping_add(c3).wrapping_add(p_sum);
+        tmp[i * 4] = d1.wrapping_add(a1);
+        tmp[i * 4 + 1] = b1.wrapping_add(s1).wrapping_sub(t3);
+        tmp[i * 4 + 2] = b1.wrapping_sub(s1).wrapping_add(t3);
+        tmp[i * 4 + 3] = a1.wrapping_sub(d1);
     }
     for r in 0..4 {
-        let c0 = i64::from(tmp[r]);
-        let c1 = i64::from(tmp[4 + r]);
-        let c2 = i64::from(tmp[8 + r]);
-        let c3 = i64::from(tmp[12 + r]);
-        let a1 = c0 + c2;
-        let b1 = c0 - c2;
-        let t1 = (c1 * SINPI8SQRT2) >> 16;
-        let t2 = c3 + ((c3 * COSPI8SQRT2MINUS1) >> 16);
-        let d_c1 = t1 - t2;
-        let t1b = c1 + ((c1 * COSPI8SQRT2MINUS1) >> 16);
-        let t2b = (c3 * SINPI8SQRT2) >> 16;
-        let d_d1 = t1b + t2b;
+        let c0 = tmp[r].wrapping_add(4);
+        let c1 = tmp[4 + r];
+        let c2 = tmp[8 + r];
+        let c3 = tmp[12 + r];
+        let a1 = c0.wrapping_add(c2);
+        let b1 = c0.wrapping_sub(c2);
+        let s1 = c1.wrapping_add(pmulhw_i16(c1, SINPI8SQRT2MINUS1));
+        let m3_cos = pmulhw_i16(c3, COSPI8SQRT2MINUS1);
+        let t3 = c3.wrapping_add(m3_cos);
+        let p_sum =
+            pmulhw_i16(c1, COSPI8SQRT2MINUS1).wrapping_add(pmulhw_i16(c3, SINPI8SQRT2MINUS1));
+        let d1 = c1.wrapping_add(c3).wrapping_add(p_sum);
         let row = &mut dst[r * stride..r * stride + 4];
-        for (c, sum) in [a1 + d_d1, b1 + d_c1, b1 - d_c1, a1 - d_d1]
-            .into_iter()
-            .enumerate()
+        for (c, out) in [
+            d1.wrapping_add(a1),
+            b1.wrapping_sub(m3_cos).wrapping_add(s1.wrapping_sub(c3)),
+            b1.wrapping_sub(s1).wrapping_add(t3),
+            a1.wrapping_sub(d1),
+        ]
+        .into_iter()
+        .enumerate()
         {
-            let delta = i32::from((sum.wrapping_add(4) as i16) >> 3);
-            row[c] = clamp_u8(i32::from(row[c]) + delta);
+            row[c] = clamp_u8(i32::from(row[c]) + i32::from(out >> 3));
         }
     }
 }
@@ -761,6 +786,44 @@ fn idct4x4_add_non_dc(coeffs: &[i16; 16], dst: &mut [u8], stride: usize, level: 
         idct4x4_add_wrap16(coeffs, dst, stride);
     } else {
         vp8_idct4x4_add_with_level(coeffs, dst, stride, level);
+    }
+}
+
+#[inline]
+fn idct4x4_add_ac3(coeffs: &[i16; 16], dst: &mut [u8], stride: usize) {
+    const COSPI8SQRT2MINUS1: i32 = 20091;
+    const SINPI8SQRT2: i32 = 35468;
+    let dc = i32::from(coeffs[0]) + 4;
+    let d4 = i32::from(coeffs[4]);
+    let c4 = d4 + ((d4 * COSPI8SQRT2MINUS1) >> 16);
+    let s4 = (d4 * SINPI8SQRT2) >> 16;
+    let d1 = i32::from(coeffs[1]);
+    let c1 = d1 + ((d1 * COSPI8SQRT2MINUS1) >> 16);
+    let s1 = (d1 * SINPI8SQRT2) >> 16;
+
+    for (r, row_dc) in [dc + c4, dc + s4, dc - s4, dc - c4].into_iter().enumerate() {
+        let row = &mut dst[r * stride..r * stride + 4];
+        for (c, sum) in [row_dc + c1, row_dc + s1, row_dc - s1, row_dc - c1]
+            .into_iter()
+            .enumerate()
+        {
+            row[c] = clamp_u8(i32::from(row[c]) + (sum >> 3));
+        }
+    }
+}
+
+#[inline]
+fn idct4x4_add_non_dc_eob(
+    coeffs: &[i16; 16],
+    eob: usize,
+    dst: &mut [u8],
+    stride: usize,
+    level: SimdLevel,
+) {
+    if eob <= 3 {
+        idct4x4_add_ac3(coeffs, dst, stride);
+    } else {
+        idct4x4_add_non_dc(coeffs, dst, stride, level);
     }
 }
 
@@ -776,7 +839,7 @@ fn idct4x4_add_fast(
         add_dc4x4(coeffs[0], dst, stride);
         return;
     }
-    idct4x4_add_non_dc(coeffs, dst, stride, level);
+    idct4x4_add_non_dc_eob(coeffs, eob, dst, stride, level);
 }
 
 #[inline]
@@ -883,7 +946,8 @@ fn predict_nxn_row<const N: usize>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::inline_always)]
+#[inline(always)]
 fn predict_nxn_buf(
     mode: u8,
     n: usize,
@@ -936,7 +1000,7 @@ fn predict_nxn_buf(
     }
 }
 
-#[inline(never)]
+#[inline]
 #[allow(clippy::many_single_char_names)]
 fn predict_4x4_diag_blk(b_mode: u8, a: [u8; 8], l: [u8; 4], p: u8) -> [[u8; 4]; 4] {
     let mut blk = [[0u8; 4]; 4];
@@ -1061,7 +1125,8 @@ fn predict_4x4_diag_blk(b_mode: u8, a: [u8; 8], l: [u8; 4], p: u8) -> [[u8; 4]; 
     blk
 }
 
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 #[allow(clippy::many_single_char_names)]
 fn predict_4x4_blk(b_mode: u8, a: [u8; 8], l: [u8; 4], p: u8) -> [[u8; 4]; 4] {
     match b_mode {
@@ -1417,7 +1482,7 @@ fn build_segment_quant(
     }
 }
 
-#[inline(never)]
+#[inline]
 fn decode_cat(reader: &mut Vp8BitReader<'_>, probs: &[u8], base: i32) -> i32 {
     let mut br = *reader;
     let mut val = 0i32;
@@ -1488,9 +1553,11 @@ fn decode_large_coeff_val(
     decode_cat(br, probs, base)
 }
 
-const COEFF_BAND_OFFSETS: [usize; 16] = [
+const COEFF_BAND_OFFSETS: [u8; 16] = [
     0, 33, 66, 99, 198, 132, 165, 198, 198, 198, 198, 198, 198, 198, 198, 231,
 ];
+
+const ZIGZAG_U8: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
 
 #[allow(clippy::inline_always)]
 #[inline(always)]
@@ -1523,8 +1590,8 @@ fn decode_coeff_mag<'a>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::inline_always)]
+#[inline(always)]
 fn decode_coeffs_body<const FIRST: usize>(
     reader: &mut Vp8BitReader<'_>,
     plane_probs: &[u8; 264],
@@ -1543,7 +1610,8 @@ fn decode_coeffs_body<const FIRST: usize>(
         if br.read_bit(plane_probs[base0 + 1]) != 0 {
             let (mag, next_ctx) = decode_coeff_mag(&mut br, reader, plane_probs, base0);
             let abs_q = mag * dc_q;
-            let dc_val = (if br.read_flag() { -abs_q } else { abs_q }) as i16;
+            let sign = -i32::from(br.read_flag());
+            let dc_val = ((abs_q ^ sign) - sign) as i16;
             base_idx = 33 + next_ctx;
             if br.read_bit(plane_probs[base_idx]) == 0 {
                 out[0] = dc_val;
@@ -1570,14 +1638,15 @@ fn decode_coeffs_body<const FIRST: usize>(
             if br.read_bit(plane_probs[base + 1]) != 0 {
                 let (mag, ctx_off) = decode_coeff_mag(&mut br, reader, plane_probs, base);
                 let abs_q = mag * ac_q;
-                let val = if br.read_flag() { -abs_q } else { abs_q };
-                out[ZIGZAG[n & 15] & 15] = val as i16;
+                let sign = -i32::from(br.read_flag());
+                let val = (abs_q ^ sign) - sign;
+                out[usize::from(ZIGZAG_U8[n & 15]) & 15] = val as i16;
                 n += 1;
                 eob = n;
                 if n >= 16 {
                     break 'outer;
                 }
-                base_idx = (COEFF_BAND_OFFSETS[n & 15] + ctx_off).min(253);
+                base_idx = (usize::from(COEFF_BAND_OFFSETS[n & 15]) + ctx_off).min(253);
                 if br.read_bit(plane_probs[base_idx]) == 0 {
                     break 'outer;
                 }
@@ -1588,7 +1657,7 @@ fn decode_coeffs_body<const FIRST: usize>(
                 eob = 16;
                 break 'outer;
             }
-            base_idx = COEFF_BAND_OFFSETS[n & 15];
+            base_idx = usize::from(COEFF_BAND_OFFSETS[n & 15]);
         }
     }
     *reader = br;
@@ -1611,6 +1680,7 @@ enum DecodeTarget<'a> {
         fancy_upsampling: bool,
         u_exp: Vec<u8>,
         v_exp: Vec<u8>,
+        row_tmp: Vec<u8>,
     },
 }
 
@@ -1639,8 +1709,8 @@ struct Vp8RowParams<'a> {
     simd_level: SimdLevel,
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::inline_always)]
+#[inline(always)]
 fn decode_i16_y_mb(
     tok_loc: &mut Vp8BitReader<'_>,
     y_plane: &mut [u8],
@@ -1702,8 +1772,9 @@ fn decode_i16_y_mb(
                 has_coeffs = true;
                 coeffs[0] = dc;
                 let bx = mb_x * 16 + sx * 4;
-                idct4x4_add_non_dc(
+                idct4x4_add_non_dc_eob(
                     coeffs,
+                    eob,
                     &mut y_plane[by * y_stride + bx..],
                     y_stride,
                     params.simd_level,
@@ -1718,7 +1789,7 @@ fn decode_i16_y_mb(
     has_coeffs
 }
 
-#[inline(never)]
+#[inline]
 fn decode_i4x4_sub_modes(
     p0_loc: &mut Vp8BitReader<'_>,
     top_bm_slice: &mut [u8],
@@ -1815,8 +1886,9 @@ fn decode_i4x4_y_mb_border(
                 add_dc4x4(coeffs[0], &mut y_plane[by * y_stride + bx..], y_stride);
             } else if eob > 1 {
                 has_coeffs = true;
-                idct4x4_add_non_dc(
+                idct4x4_add_non_dc_eob(
                     coeffs,
+                    eob,
                     &mut y_plane[by * y_stride + bx..],
                     y_stride,
                     simd_level,
@@ -1828,8 +1900,8 @@ fn decode_i4x4_y_mb_border(
     has_coeffs
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::inline_always)]
+#[inline(always)]
 fn decode_i4x4_y_mb(
     tok_loc: &mut Vp8BitReader<'_>,
     y_plane: &mut [u8],
@@ -1869,6 +1941,7 @@ fn decode_i4x4_y_mb(
 
     let mb_x0 = mb_x * 16;
     let has_next_mb = mb_x + 1 < mb_w;
+    assert!((32..=131_072).contains(&y_stride) && mb_x0 >= 16 && mb_x0 + 16 <= y_stride);
 
     let mut top24 = [0u8; 24];
     if has_next_mb {
@@ -1879,6 +1952,7 @@ fn decode_i4x4_y_mb(
         top24[17..21].fill(edge);
     }
     let y_mb = &mut y_plane[y_base * y_stride..(y_base + 16) * y_stride];
+    assert!(y_mb.len() == 16 * y_stride);
     let mut tok = *tok_loc;
     let mut has_coeffs = false;
 
@@ -1893,6 +1967,7 @@ fn decode_i4x4_y_mb(
         }
         let band_off = sy * 4 * y_stride + mb_x0;
         let band = &mut y_mb[band_off - 1..band_off + 3 * y_stride + 16];
+        assert!(band.len() == 3 * y_stride + 17);
         let mode_row = &sub_modes[sy * 4..sy * 4 + 4];
         for (sx, tn) in t_nz.iter_mut().enumerate().take(4) {
             let bm = mode_row[sx];
@@ -1900,7 +1975,7 @@ fn decode_i4x4_y_mb(
             let mut a = [127u8; 8];
             let mut l = [129u8; 4];
 
-            let ax = sx * 4;
+            let ax = (sx & 3) * 4;
             let p = above21[ax];
             if bm != 3 && bm != 9 {
                 a.copy_from_slice(&above21[ax + 1..ax + 9]);
@@ -1913,14 +1988,7 @@ fn decode_i4x4_y_mb(
                     band[3 * y_stride + ax],
                 ];
             }
-            let blk = predict_4x4_blk(bm, a, l, p);
-            let d0 = ax + 1;
-            let dst = &mut band[d0..3 * y_stride + d0 + 4];
-            dst[..4].copy_from_slice(&blk[0]);
-            dst[y_stride..y_stride + 4].copy_from_slice(&blk[1]);
-            dst[2 * y_stride..2 * y_stride + 4].copy_from_slice(&blk[2]);
-            dst[3 * y_stride..3 * y_stride + 4].copy_from_slice(&blk[3]);
-
+            let mut blk = predict_4x4_blk(bm, a, l, p);
             let ctx = usize::from(*tn + *ln).min(2);
             let eob = if tok.read_bit(p_y1_dc[ctx * 11]) == 0 {
                 0
@@ -1932,10 +2000,23 @@ fn decode_i4x4_y_mb(
             *ln = nz;
             if eob == 1 {
                 has_coeffs = true;
-                add_dc4x4(coeffs[0], dst, y_stride);
-            } else if eob > 1 {
+                let dc = ((i32::from(coeffs[0]) + 4) >> 3) as i16;
+                for row in &mut blk {
+                    for px in row {
+                        *px = (i16::from(*px) + dc).clamp(0, 255) as u8;
+                    }
+                }
+            }
+            let d0 = ax + 1;
+            let dst = &mut band[d0..3 * y_stride + d0 + 4];
+            dst[..4].copy_from_slice(&blk[0]);
+            dst[y_stride..y_stride + 4].copy_from_slice(&blk[1]);
+            dst[2 * y_stride..2 * y_stride + 4].copy_from_slice(&blk[2]);
+            dst[3 * y_stride..3 * y_stride + 4].copy_from_slice(&blk[3]);
+
+            if eob > 1 {
                 has_coeffs = true;
-                idct4x4_add_non_dc(coeffs, dst, y_stride, simd_level);
+                idct4x4_add_non_dc_eob(coeffs, eob, dst, y_stride, simd_level);
             }
         }
     }
@@ -1944,8 +2025,58 @@ fn decode_i4x4_y_mb(
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-#[inline(never)]
 fn decode_vp8_mb_row(
+    p0: &mut Vp8BitReader<'_>,
+    tok: &mut Vp8BitReader<'_>,
+    mb_y: usize,
+    y_base: usize,
+    uv_base: usize,
+    y_plane: &mut [u8],
+    u_plane: &mut [u8],
+    v_plane: &mut [u8],
+    top_bmodes: &mut [u8],
+    top_nz: &mut [[u8; 9]],
+    top_y: &mut [u8],
+    top_u: &mut [u8],
+    top_v: &mut [u8],
+    row_mb_info: &mut Vec<MbLoopInfo>,
+    params: &Vp8RowParams<'_>,
+) -> Result<()> {
+    dispatch_fast_ctx_with_level(
+        params.simd_level,
+        (
+            p0,
+            tok,
+            y_plane,
+            u_plane,
+            v_plane,
+            top_bmodes,
+            top_nz,
+            top_y,
+            top_u,
+            top_v,
+            row_mb_info,
+        ),
+        |(p0, tok, yp, up, vp, tbm, tnz, ty, tu, tv, rmi)| {
+            decode_vp8_mb_row_inner(
+                p0, tok, mb_y, y_base, uv_base, yp, up, vp, tbm, tnz, ty, tu, tv, rmi, params,
+            )
+        },
+        |(p0, tok, yp, up, vp, tbm, tnz, ty, tu, tv, rmi)| {
+            decode_vp8_mb_row_inner(
+                p0, tok, mb_y, y_base, uv_base, yp, up, vp, tbm, tnz, ty, tu, tv, rmi, params,
+            )
+        },
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::inline_always
+)]
+#[inline(always)]
+fn decode_vp8_mb_row_inner(
     p0: &mut Vp8BitReader<'_>,
     tok: &mut Vp8BitReader<'_>,
     mb_y: usize,
@@ -1981,7 +2112,11 @@ fn decode_vp8_mb_row(
 
     for mb_x in 0..mb_w {
         let seg_id = if params.seg_enabled && params.update_seg_map {
-            usize::from(p0_loc.read_tree(&SEGMENT_TREE, &params.seg_probs))
+            if p0_loc.read_bit(params.seg_probs[0]) == 0 {
+                usize::from(p0_loc.read_bit(params.seg_probs[1]))
+            } else {
+                2 + usize::from(p0_loc.read_bit(params.seg_probs[2]))
+            }
         } else {
             0
         };
@@ -1990,7 +2125,13 @@ fn decode_vp8_mb_row(
         } else {
             false
         };
-        let y_mode = p0_loc.read_tree(&KF_YMODE_TREE, &KF_YMODE_PROBS);
+        let y_mode = if p0_loc.read_bit(KF_YMODE_PROBS[0]) == 0 {
+            4u8
+        } else if p0_loc.read_bit(KF_YMODE_PROBS[1]) == 0 {
+            p0_loc.read_bit(KF_YMODE_PROBS[2])
+        } else {
+            2 + p0_loc.read_bit(KF_YMODE_PROBS[3])
+        };
 
         let sub_modes = if y_mode == 4 {
             decode_i4x4_sub_modes(
@@ -2009,7 +2150,13 @@ fn decode_vp8_mb_row(
             left_bmodes.fill(mapped);
             [0u8; 16]
         };
-        let uv_mode = p0_loc.read_tree(&UV_MODE_TREE, &KF_UV_MODE_PROBS);
+        let uv_mode = if p0_loc.read_bit(KF_UV_MODE_PROBS[0]) == 0 {
+            0u8
+        } else if p0_loc.read_bit(KF_UV_MODE_PROBS[1]) == 0 {
+            1u8
+        } else {
+            2 + p0_loc.read_bit(KF_UV_MODE_PROBS[2])
+        };
 
         let q = params.quants[seg_id];
         let mut t_nz = top_nz[mb_x];
@@ -2085,6 +2232,8 @@ fn decode_vp8_mb_row(
                             has_coeffs = true;
                             let bx = mb_x * 8 + sx * 4;
                             let by = uv_base + sy * 4;
+                            // `libwebp` always invokes `VP8TransformUV` (16-bit SSE2 wrap
+                            // semantics, never `VP8TransformAC3`) for any non-DC chroma block.
                             idct4x4_add_non_dc(
                                 &coeffs,
                                 &mut plane[by * uv_stride + bx..],
@@ -2147,7 +2296,21 @@ fn decode_vp8_core<'a>(
     bypass_loop_filter: bool,
     packed: Option<(Option<&'a [u8]>, usize, bool)>,
 ) -> Result<(u32, u32, DecodeTarget<'a>)> {
+    decode_vp8_core_with_level(data, bypass_loop_filter, packed, SimdLevel::detect())
+}
+
+fn decode_vp8_core_with_level<'a>(
+    data: &'a [u8],
+    bypass_loop_filter: bool,
+    packed: Option<(Option<&'a [u8]>, usize, bool)>,
+    simd_level: SimdLevel,
+) -> Result<(u32, u32, DecodeTarget<'a>)> {
     let hdr = parse_vp8_header(data)?;
+    if !hdr.show_frame {
+        return Err(WebpError::InvalidBitstream(
+            "VP8 invisible frame (show_frame=0) not allowed in WebP",
+        ));
+    }
     let tag = u32::from(data[0]) | (u32::from(data[1]) << 8) | (u32::from(data[2]) << 16);
     let first_part_len = (tag >> 5) as usize;
     let part0_end = 10usize
@@ -2160,7 +2323,7 @@ fn decode_vp8_core<'a>(
 
     let mut seg_enabled = false;
     let mut update_seg_map = false;
-    let mut seg_abs = false;
+    let mut seg_abs = true;
     let mut seg_quant_deltas = [0i32; 4];
     let mut seg_lf_deltas = [0i32; 4];
     let mut seg_probs = [255u8; 3];
@@ -2303,7 +2466,6 @@ fn decode_vp8_core<'a>(
     let mb_h = h.div_ceil(16);
     let y_stride = mb_w * 16;
     let uv_stride = mb_w * 8;
-    let simd_level = SimdLevel::detect();
 
     let mut target = match packed {
         None => DecodeTarget::Yuv {
@@ -2322,12 +2484,13 @@ fn decode_vp8_core<'a>(
                 y_ring: vec![0u8; y_stride * 24],
                 u_ring: vec![128u8; uv_stride * 14],
                 v_ring: vec![128u8; uv_stride * 14],
-                out: vec![0u8; out_len],
+                out: Vec::with_capacity(out_len),
                 alpha,
                 bpp,
                 fancy_upsampling,
                 u_exp: vec![0u8; w],
                 v_exp: vec![0u8; w],
+                row_tmp: vec![0u8; w * bpp],
             }
         }
     };
@@ -2439,6 +2602,7 @@ fn decode_vp8_core<'a>(
             fancy_upsampling,
             u_exp,
             v_exp,
+            row_tmp,
         } = &mut target
         {
             emit_vp8_packed_rows(
@@ -2458,6 +2622,7 @@ fn decode_vp8_core<'a>(
                 *fancy_upsampling,
                 u_exp,
                 v_exp,
+                row_tmp,
                 out,
                 simd_level,
             );
@@ -2490,7 +2655,8 @@ fn emit_vp8_packed_rows(
     fancy_upsampling: bool,
     u_exp: &mut [u8],
     v_exp: &mut [u8],
-    out: &mut [u8],
+    row_tmp: &mut [u8],
+    out: &mut Vec<u8>,
     simd_level: SimdLevel,
 ) {
     let emit_start = if mb_y == 0 { 0 } else { mb_y * 16 - 8 };
@@ -2529,11 +2695,12 @@ fn emit_vp8_packed_rows(
             a_row,
             u_exp,
             v_exp,
-            &mut out[r * w * bpp..(r + 1) * w * bpp],
+            row_tmp,
             bpp,
             fancy_upsampling,
             simd_level,
         );
+        out.extend_from_slice(row_tmp);
     }
 }
 
@@ -2598,56 +2765,157 @@ fn quality_to_qindex(quality: f32) -> Result<i32> {
     } else {
         2.0 * c - 1.0
     };
-    let q = (127.0 * (1.0 - linear_c.powf(0.47))).round() as i32;
+    let exp = if quality <= 75.0 {
+        0.46
+    } else {
+        0.46 - 0.055 * ((f64::from(quality) - 75.0) / 25.0)
+    };
+    let q = (127.0 * (1.0 - linear_c.powf(exp))).round() as i32;
     Ok(q.clamp(0, 127))
 }
+
+const ZIGZAG_POS: [u8; 16] = {
+    let mut inv = [0u8; 16];
+    let mut n = 0usize;
+    while n < 16 {
+        inv[ZIGZAG[n]] = n as u8;
+        n += 1;
+    }
+    inv
+};
+
+const ZIGZAG_BIT: [u16; 16] = {
+    let mut bits = [0u16; 16];
+    let mut k = 0usize;
+    while k < 16 {
+        bits[k] = 1u16 << ZIGZAG_POS[k];
+        k += 1;
+    }
+    bits
+};
 
 #[derive(Clone, Copy)]
 struct RecipQuant {
     q: i32,
     bias: i32,
     recip: u64,
+    recip20: u32,
+    lambda_bit: i64,
+    a1_trail6: i32,
+    a1_trail5: i32,
+    a1_mid: i32,
+    a2: i32,
 }
 
 impl RecipQuant {
     #[inline]
-    fn new_dc(q: i32) -> Self {
+    fn from_parts(q: i32, bias: i32) -> Self {
         let qu = q.max(1) as u64;
+        let recip20 = if q >= 4 {
+            (1u32 << 20) / (qu as u32) + 1
+        } else {
+            0
+        };
+        let (lambda_bit, a1_trail6, a1_trail5, a1_mid, a2) = if q < 8 {
+            (0, -1, -1, -1, -1)
+        } else {
+            let lb = i64::from(if q >= 24 {
+                (q * q) / 115
+            } else {
+                ((q * q) / 128).max(1)
+            });
+            let q64 = i64::from(q);
+            let q2 = q64 * q64;
+            let denom = 2 * q64;
+            (
+                lb,
+                ((q2 + 24 * lb + 3) / denom) as i32,
+                ((q2 + 20 * lb + 3) / denom) as i32,
+                ((q2 + 8 * lb + 3) / denom) as i32,
+                ((3 * q2 + 8 * lb + 3) / denom) as i32,
+            )
+        };
         Self {
             q,
-            bias: q / 2,
+            bias,
             recip: ((1u64 << 28) / qu) + u64::from(qu != 1),
+            recip20,
+            lambda_bit,
+            a1_trail6,
+            a1_trail5,
+            a1_mid,
+            a2,
         }
+    }
+
+    #[inline]
+    fn new_dc(q: i32) -> Self {
+        Self::from_parts(q, q / 2)
     }
 
     #[inline]
     fn new_ac(q: i32) -> Self {
-        let qu = q.max(1) as u64;
-        Self {
-            q,
-            bias: (q * 7) / 16,
-            recip: ((1u64 << 28) / qu) + u64::from(qu != 1),
-        }
+        Self::from_parts(q, (q * 7) / 16)
     }
 
     #[inline]
     fn new_uv_ac(q: i32) -> Self {
-        let qu = q.max(1) as u64;
-        Self {
-            q,
-            bias: (q * 3) / 8,
-            recip: ((1u64 << 28) / qu) + u64::from(qu != 1),
-        }
+        Self::from_parts(q, (q * 3) / 8)
     }
 
     #[inline]
     fn quant(&self, abs_c: i32) -> i32 {
-        if abs_c <= self.bias {
+        if abs_c + self.bias < self.q {
             0
         } else {
             (((abs_c + self.bias) as u64 * self.recip) >> 28) as i32
         }
     }
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn quantize_block_inner(
+    dct: &[i32; 16],
+    dc_q: RecipQuant,
+    ac_q: RecipQuant,
+    first_coeff: usize,
+) -> ([i16; 16], [i16; 16], usize, u64) {
+    let mut ql = [0i16; 16];
+    let mut deql = [0i16; 16];
+    let bias = ac_q.bias;
+    let recip = ac_q.recip;
+    let q_ac = ac_q.q;
+    let mut nz_zmask = 0u32;
+    for k in 1..16 {
+        let c = dct[k];
+        let abs_c = c.abs();
+        let qv = (((abs_c + bias) as u64 * recip) >> 28) as i32;
+        let signed = if c < 0 { -qv } else { qv };
+        let clamped = signed.clamp(-2047, 2047);
+        ql[k] = clamped as i16;
+        deql[k] = (clamped * q_ac) as i16;
+        nz_zmask |= if clamped != 0 {
+            u32::from(ZIGZAG_BIT[k])
+        } else {
+            0
+        };
+    }
+    if first_coeff == 0 {
+        let c0 = dct[0];
+        let qv0 = dc_q.quant(c0.abs());
+        let s0 = if c0 < 0 { -qv0 } else { qv0 };
+        let cl0 = s0.clamp(-2047, 2047);
+        ql[0] = cl0 as i16;
+        deql[0] = (cl0 * dc_q.q) as i16;
+        nz_zmask |= u32::from(cl0 != 0);
+    }
+    let eob = if nz_zmask == 0 {
+        first_coeff
+    } else {
+        32 - nz_zmask.leading_zeros() as usize
+    };
+    (ql, deql, eob, u64::from(nz_zmask.count_ones()))
 }
 
 fn quantize_block(
@@ -2658,26 +2926,14 @@ fn quantize_block(
     q_out: &mut [i16; 16],
     deq_out: &mut [i16; 16],
 ) -> (usize, u64) {
-    *q_out = [0i16; 16];
-    *deq_out = [0i16; 16];
-    let mut eob = first_coeff;
-    let mut nz = 0u64;
-    for (n, &idx) in ZIGZAG.iter().enumerate().skip(first_coeff) {
-        let rq = if n == 0 { dc_q } else { ac_q };
-        let c = dct[idx];
-        let qv = rq.quant(c.abs());
-        if qv != 0 {
-            let signed = if c < 0 { -qv } else { qv };
-            let clamped = signed.clamp(-2047, 2047);
-            q_out[idx] = clamped as i16;
-            deq_out[idx] = (clamped * rq.q) as i16;
-            eob = n + 1;
-            nz += 1;
-        }
-    }
+    let (ql, deql, eob, nz) = quantize_block_inner(dct, dc_q, ac_q, first_coeff);
+    *q_out = ql;
+    *deq_out = deql;
     (eob, nz)
 }
 
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn quantize_ac_rd(
     dct: &[i32; 16],
     dc_q: RecipQuant,
@@ -2686,15 +2942,138 @@ fn quantize_ac_rd(
     q_out: &mut [i16; 16],
     deq_out: &mut [i16; 16],
 ) -> (usize, u64) {
-    quantize_block(dct, dc_q, ac_q, first_coeff, q_out, deq_out)
+    let q_ac = ac_q.q;
+    let only_trailing_peel =
+        q_ac >= 8 && ac_q.a1_mid < (q_ac - ac_q.bias) && ac_q.a2 < (2 * q_ac - ac_q.bias);
+    let mut or_abs = 0u32;
+    for &c in &dct[1..] {
+        or_abs |= c.unsigned_abs();
+    }
+    if !only_trailing_peel || or_abs > 8192 || q_ac > i32::from(i16::MAX) {
+        return quantize_block(dct, dc_q, ac_q, first_coeff, q_out, deq_out);
+    }
+    let mut ql = [0i16; 16];
+    let mut nz_zmask = 0u32;
+    let mut peel_zmask = 0u32;
+    let bias = ac_q.bias;
+    let recip20 = ac_q.recip20;
+    let a1_t6 = ac_q.a1_trail6;
+    let a1_t5 = ac_q.a1_trail5;
+    for k in 1..16 {
+        let c = dct[k];
+        let abs_c = c.abs();
+        let qv = (((abs_c + bias) as u32 * recip20) >> 20) as i32;
+        let signed = if c < 0 { -qv } else { qv };
+        let clamped = signed.clamp(-2047, 2047);
+        ql[k] = clamped as i16;
+        let zbit = u32::from(ZIGZAG_BIT[k]);
+        nz_zmask |= if clamped != 0 { zbit } else { 0 };
+        let tmax = if ZIGZAG_POS[k] >= 6 { a1_t6 } else { a1_t5 };
+        peel_zmask |= if ZIGZAG_POS[k] >= 2 && qv == 1 && abs_c <= tmax {
+            zbit
+        } else {
+            0
+        };
+    }
+    let mut deql = [0i16; 16];
+    if first_coeff == 0 {
+        let c0 = dct[0];
+        let qv0 = dc_q.quant(c0.abs());
+        let s0 = if c0 < 0 { -qv0 } else { qv0 };
+        let cl0 = s0.clamp(-2047, 2047);
+        ql[0] = cl0 as i16;
+        deql[0] = (cl0 * dc_q.q) as i16;
+        nz_zmask |= u32::from(cl0 != 0);
+    }
+    let keep_mask = (nz_zmask & !peel_zmask) | (nz_zmask & 0b11);
+    let mut eob = if keep_mask == 0 {
+        first_coeff
+    } else {
+        32 - keep_mask.leading_zeros() as usize
+    };
+    let active_mask = nz_zmask & ((1u32 << eob) - 1);
+    let mut nz = u64::from(active_mask.count_ones());
+    let mut peeled = nz_zmask & !active_mask;
+    while peeled != 0 {
+        let n = peeled.trailing_zeros() as usize;
+        peeled &= peeled - 1;
+        ql[ZIGZAG[n]] = 0;
+    }
+    let q_ac16 = q_ac as i16;
+    for (dq, &q) in deql[1..].iter_mut().zip(&ql[1..]) {
+        *dq = q.wrapping_mul(q_ac16);
+    }
+    if first_coeff == 0 && eob > 0 {
+        let v = i32::from(ql[0]);
+        if v.abs() == 1 {
+            let qd64 = i64::from(dc_q.q);
+            let a = i64::from(dct[0].abs());
+            let d_sse = (qd64 * (2 * a - qd64)) >> 2;
+            let is_trailing = eob == 1;
+            let saved_bits = if is_trailing { 5i64 } else { 2i64 };
+            if d_sse <= saved_bits * ac_q.lambda_bit {
+                ql[0] = 0;
+                deql[0] = 0;
+                nz = nz.saturating_sub(1);
+                if is_trailing {
+                    eob = 0;
+                }
+            }
+        }
+    }
+    *q_out = ql;
+    *deq_out = deql;
+    (eob, nz)
 }
 
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn sse_8x8(a: &[u8; 64], b: &[u8; 64]) -> u64 {
-    u64::from(vp8_sse4x4(&a[0..], 8, &b[0..], 8))
-        + u64::from(vp8_sse4x4(&a[4..], 8, &b[4..], 8))
-        + u64::from(vp8_sse4x4(&a[32..], 8, &b[32..], 8))
-        + u64::from(vp8_sse4x4(&a[36..], 8, &b[36..], 8))
+    let mut sum = 0u32;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let d = i32::from(x) - i32::from(y);
+        sum += (d * d) as u32;
+    }
+    u64::from(sum)
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn sse_4x4_arr(a: &[u8; 16], b: &[u8; 16]) -> u32 {
+    let mut sum = 0u32;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let d = i32::from(x) - i32::from(y);
+        sum += (d * d) as u32;
+    }
+    sum
+}
+
+/// 4x4 forward integer DCT matching `scalar_vp8_fdct4x4` bit-for-bit for 8-bit residuals (`-255..=255`).
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn fdct4x4_i32(res: &[i32; 16], out: &mut [i32; 16]) {
+    let mut tmp = [0i32; 16];
+    for i in 0..4 {
+        let r = &res[i * 4..i * 4 + 4];
+        let a1 = (r[0] + r[3]) * 8;
+        let d1 = (r[0] - r[3]) * 8;
+        let b1 = (r[1] + r[2]) * 8;
+        let c1 = (r[1] - r[2]) * 8;
+        tmp[i * 4] = a1 + b1;
+        tmp[i * 4 + 2] = a1 - b1;
+        tmp[i * 4 + 1] = (c1 * 2217 + d1 * 5352 + 14500) >> 12;
+        tmp[i * 4 + 3] = (d1 * 2217 - c1 * 5352 + 7500) >> 12;
+    }
+    for i in 0..4 {
+        let a1 = tmp[i] + tmp[12 + i];
+        let d1 = tmp[i] - tmp[12 + i];
+        let b1 = tmp[4 + i] + tmp[8 + i];
+        let c1 = tmp[4 + i] - tmp[8 + i];
+        out[i] = (a1 + b1 + 7) >> 4;
+        out[8 + i] = (a1 - b1 + 7) >> 4;
+        out[4 + i] = ((c1 * 2217 + d1 * 5352 + 12000) >> 16) + i32::from(d1 != 0);
+        out[12 + i] = (d1 * 2217 - c1 * 5352 + 51000) >> 16;
+    }
 }
 
 fn write_cat(writer: &mut Vp8BitWriter, probs: &[u8], val: i32) {
@@ -2705,6 +3084,7 @@ fn write_cat(writer: &mut Vp8BitWriter, probs: &[u8], val: i32) {
     }
 }
 
+#[inline]
 fn encode_coeffs(
     writer: &mut Vp8BitWriter,
     coeff_probs: &[u8; 1056],
@@ -2714,6 +3094,7 @@ fn encode_coeffs(
     q_vals: &[i16; 16],
     eob: usize,
 ) {
+    assert!(eob <= 16 && first_coeff <= 16 && plane_type < 4 && init_ctx < 3);
     let mut n = first_coeff;
     let mut ctx = init_ctx;
     let mut skip_eob = false;
@@ -2801,6 +3182,7 @@ fn encode_coeffs(
     }
 }
 
+#[inline]
 fn count_coeffs(
     counts: &mut [[u32; 2]; 1056],
     plane_type: usize,
@@ -2809,6 +3191,7 @@ fn count_coeffs(
     q_vals: &[i16; 16],
     eob: usize,
 ) {
+    assert!(eob <= 16 && first_coeff <= 16 && plane_type < 4 && init_ctx < 3);
     let mut n = first_coeff;
     let mut ctx = init_ctx;
     let mut skip_eob = false;
@@ -2869,6 +3252,62 @@ fn count_coeffs(
     }
 }
 
+#[derive(Clone, Copy)]
+struct TreeCode {
+    bits: u16,
+    len: u8,
+    prob_idx: [u8; 8],
+}
+
+fn build_tree_codes_dfs(
+    tree: &[i8],
+    node: usize,
+    depth: usize,
+    bits: u16,
+    idxs: &mut [u8; 8],
+    out: &mut [TreeCode],
+) {
+    for branch in 0..2usize {
+        idxs[depth] = (node >> 1) as u8;
+        let next_bits = bits | ((branch as u16) << depth);
+        let next = tree[node + branch];
+        if next <= 0 {
+            let sym = (-next) as usize;
+            if sym < out.len() {
+                out[sym] = TreeCode {
+                    bits: next_bits,
+                    len: (depth + 1) as u8,
+                    prob_idx: *idxs,
+                };
+            }
+        } else {
+            build_tree_codes_dfs(tree, next as usize, depth + 1, next_bits, idxs, out);
+        }
+    }
+}
+
+fn build_tree_codes<const N: usize>(tree: &[i8]) -> [TreeCode; N] {
+    let mut out = [TreeCode {
+        bits: 0,
+        len: 0,
+        prob_idx: [0; 8],
+    }; N];
+    let mut idxs = [0u8; 8];
+    build_tree_codes_dfs(tree, 0, 0, 0, &mut idxs, &mut out);
+    out
+}
+
+#[inline]
+fn write_cached_tree(writer: &mut Vp8BitWriter, probs: &[u8], code: TreeCode) {
+    let len = usize::from(code.len);
+    for d in 0..len {
+        writer.write_bit(
+            ((code.bits >> d) & 1) as u8,
+            probs[usize::from(code.prob_idx[d])],
+        );
+    }
+}
+
 struct EncodedMb {
     seg_id: u8,
     y_mode: u8,
@@ -2884,8 +3323,15 @@ struct EncodedMb {
 }
 
 /// Encode a planar [`Yuv420Frame`] into a raw `VP8` keyframe bitstream.
-#[allow(clippy::many_single_char_names)]
 pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec<u8>> {
+    encode_vp8_yuv_with_level(yuv, *config, SimdLevel::detect())
+}
+
+fn encode_vp8_yuv_with_level(
+    yuv: &Yuv420Frame,
+    config: Vp8EncodeConfig,
+    simd_level: SimdLevel,
+) -> Result<Vec<u8>> {
     validate_yuv_frame(yuv)?;
     if yuv.width == 0 || yuv.height == 0 || yuv.width > 16_383 || yuv.height > 16_383 {
         return Err(WebpError::InvalidInput(
@@ -2893,6 +3339,43 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
         ));
     }
     let q_idx = quality_to_qindex(config.quality)?;
+    let (p0_bytes, tok_bytes) = dispatch_fast_ctx_with_level(
+        simd_level,
+        (yuv, &config, q_idx, simd_level),
+        |(y, c, q, l)| encode_vp8_yuv_body(y, *c, q, l),
+        |(y, c, q, l)| encode_vp8_yuv_body(y, *c, q, l),
+    );
+    let first_part_len = u32::try_from(p0_bytes.len())
+        .map_err(|_| WebpError::InvalidInput("VP8 partition 0 exceeds 19-bit limit"))?;
+    if first_part_len >= (1 << 19) {
+        return Err(WebpError::InvalidInput("VP8 partition 0 exceeds 512 KiB"));
+    }
+
+    let tag = (1u32 << 4) | (first_part_len << 5); // keyframe=0, version=0, show_frame=1
+    let mut out = Vec::with_capacity(10 + p0_bytes.len() + tok_bytes.len());
+    out.push((tag & 0xFF) as u8);
+    out.push(((tag >> 8) & 0xFF) as u8);
+    out.push(((tag >> 16) & 0xFF) as u8);
+    out.extend_from_slice(&[0x9D, 0x01, 0x2A]);
+    out.extend_from_slice(&(yuv.width as u16).to_le_bytes());
+    out.extend_from_slice(&(yuv.height as u16).to_le_bytes());
+    out.extend_from_slice(&p0_bytes);
+    out.extend_from_slice(&tok_bytes);
+    Ok(out)
+}
+
+#[allow(
+    clippy::many_single_char_names,
+    clippy::inline_always,
+    clippy::too_many_lines
+)]
+#[inline(always)]
+fn encode_vp8_yuv_body(
+    yuv: &Yuv420Frame,
+    config: Vp8EncodeConfig,
+    q_idx: i32,
+    simd_level: SimdLevel,
+) -> (Vec<u8>, Vec<u8>) {
     let w = yuv.width as usize;
     let h = yuv.height as usize;
     let mb_w = w.div_ceil(16);
@@ -2901,7 +3384,6 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
     let uv_stride = mb_w * 8;
     let uv_w = w.div_ceil(2);
     let uv_h = h.div_ceil(2);
-    let simd_level = SimdLevel::detect();
 
     // Pad source planes by replicating border pixels to macroblock multiples.
     let mut src_y = vec![0u8; y_stride * mb_h * 16];
@@ -2923,42 +3405,16 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
         src_v[r * uv_stride + uv_w..r * uv_stride + uv_stride].fill(v_row[uv_w - 1]);
     }
 
-    let uv_dc_delta = if q_idx >= 16 {
-        -10i32
-    } else if q_idx >= 8 {
-        -5i32
-    } else {
-        0
-    };
-    let uv_ac_delta = if q_idx >= 12 { -4i32 } else { 0 };
+    let uv_dc_delta = if q_idx >= 2 { -2i32 } else { 0 };
     let num_mbs = mb_w * mb_h;
-    let seg_enabled = num_mbs >= 16 && (8..=120).contains(&q_idx);
-    let seg_q = [
-        q_idx.clamp(0, 127),
-        (q_idx - q_idx / 11).clamp(0, 127),
-        (q_idx - q_idx / 4).clamp(0, 127),
-        ((q_idx * 2) / 3).clamp(0, 127),
-    ];
-    let seg_lf = if config.use_loop_filter && q_idx >= 8 {
-        [
-            ((q_idx * 41) / 127).clamp(1, 63),
-            ((q_idx * 34) / 127).clamp(1, 63),
-            ((q_idx * 78) / 127).clamp(1, 63),
-            ((q_idx * 68) / 127).clamp(1, 63),
-        ]
-    } else {
-        [0; 4]
-    };
-    let lf_level = if config.use_loop_filter && q_idx >= 8 {
-        ((q_idx * 75) / 127).clamp(1, 63) as u8
-    } else {
-        0
-    };
+    let seg_enabled = num_mbs >= 16 && (4..=120).contains(&q_idx);
 
     let mut mb_acts = Vec::with_capacity(num_mbs);
+    let mut uv_act_total = 0u64;
     if seg_enabled {
         for mb_y in 0..mb_h {
             let y0 = mb_y * 16;
+            let uvy0 = mb_y * 8;
             for mb_x in 0..mb_w {
                 let x0 = mb_x * 16;
                 let mut act = 0u32;
@@ -2975,17 +3431,37 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
                     }
                 }
                 mb_acts.push(act);
+                let uvx0 = mb_x * 8;
+                for r in [2usize, 5] {
+                    let row = (uvy0 + r) * uv_stride + uvx0;
+                    let top = row - uv_stride;
+                    for c in [2usize, 5] {
+                        let du = i32::from(src_u[row + c]).abs_diff(i32::from(src_u[row + c - 1]))
+                            + i32::from(src_u[row + c]).abs_diff(i32::from(src_u[top + c]));
+                        let dv = i32::from(src_v[row + c]).abs_diff(i32::from(src_v[row + c - 1]))
+                            + i32::from(src_v[row + c]).abs_diff(i32::from(src_v[top + c]));
+                        uv_act_total += u64::from(du + dv);
+                    }
+                }
             }
         }
     }
+    let avg_uv_act = uv_act_total / (num_mbs.max(1) as u64);
     let mut seg_ids = vec![0u8; num_mbs];
     let mut seg_counts = [0usize; 4];
+    let mut tex_mix = 0i32; // 0 (smooth/flat) ..= 256 (textured photo)
+    let mut p50_act = 0u32;
     if seg_enabled {
         let mut sorted = mb_acts.clone();
         sorted.sort_unstable();
         let p35 = sorted[(num_mbs * 35) / 100];
+        let p50 = sorted[num_mbs / 2];
+        p50_act = p50;
         let p68 = sorted[(num_mbs * 68) / 100];
         let p88 = sorted[(num_mbs * 88) / 100];
+        if p50 > 180 {
+            tex_mix = (((i64::from(p50 - 180) * 256) / 900).clamp(0, 256)) as i32;
+        }
         let t3 = p35.clamp(140, 650);
         let t2 = p68.max(t3 + 90).clamp(260, 1250);
         let t1 = p88.max(t2 + 140).clamp(500, 2200);
@@ -3004,6 +3480,82 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
         seg_counts[0] = num_mbs;
     }
 
+    let high_chroma = avg_uv_act >= 20;
+    let uv_ac_delta = if high_chroma && (q_idx >= 12 || (q_idx >= 4 && num_mbs >= 256)) {
+        6i32
+    } else if q_idx >= 2 {
+        -4i32
+    } else {
+        0
+    };
+    let adj_q = if seg_enabled && p50_act <= 60 && !high_chroma {
+        (q_idx + i32::from((3..=16).contains(&q_idx)) + ((q_idx * 8) / 100)).clamp(0, 127)
+    } else if seg_enabled && high_chroma && p50_act <= 120 {
+        ((q_idx * 86) / 100).clamp(0, 127)
+    } else if seg_enabled && p50_act > 180 && !high_chroma {
+        let pct = if q_idx <= 13 {
+            10
+        } else if q_idx <= 47 {
+            12
+        } else {
+            8
+        };
+        (q_idx - ((q_idx * pct * tex_mix) / (100 * 256))).clamp(0, 127)
+    } else {
+        q_idx
+    };
+    let lerp_pct =
+        |smooth_p: i32, tex_p: i32| -> i32 { smooth_p + ((tex_p - smooth_p) * tex_mix) / 256 };
+    let smooth_seg3 = if q_idx <= 16 { 82 } else { 74 };
+    let seg_q = if high_chroma && (q_idx <= 16 || num_mbs >= 256) {
+        let (s1, s2, s3) = if q_idx <= 16 {
+            (90, 76, 62)
+        } else {
+            (86, 70, 56)
+        };
+        [
+            adj_q.clamp(0, 127),
+            ((adj_q * lerp_pct(98, s1)) / 100).clamp(0, 127),
+            ((adj_q * lerp_pct(95, s2)) / 100).clamp(0, 127),
+            ((adj_q * lerp_pct(smooth_seg3, s3)) / 100).clamp(0, 127),
+        ]
+    } else if high_chroma {
+        [
+            adj_q.clamp(0, 127),
+            ((adj_q * lerp_pct(98, 84)) / 100).clamp(0, 127),
+            ((adj_q * lerp_pct(95, 67)) / 100).clamp(0, 127),
+            ((adj_q * lerp_pct(74, 54)) / 100).clamp(0, 127),
+        ]
+    } else {
+        let (t1, t2, t3) = if q_idx >= 48 {
+            (78, 58, 48)
+        } else {
+            (76, 56, 46)
+        };
+        [
+            adj_q.clamp(0, 127),
+            ((adj_q * lerp_pct(98, t1)) / 100).clamp(0, 127),
+            ((adj_q * lerp_pct(95, t2)) / 100).clamp(0, 127),
+            ((adj_q * lerp_pct(smooth_seg3, t3)) / 100).clamp(0, 127),
+        ]
+    };
+    let q_idx = adj_q;
+    let seg_lf = if config.use_loop_filter && q_idx >= 4 {
+        [
+            ((seg_q[0] * 40) / 127).clamp(1, 63),
+            ((seg_q[1] * 32) / 127).clamp(0, 63),
+            ((seg_q[2] * 24) / 127).clamp(0, 63),
+            ((seg_q[3] * 18) / 127).clamp(0, 63),
+        ]
+    } else {
+        [0; 4]
+    };
+    let lf_level = if config.use_loop_filter && q_idx >= 4 {
+        seg_lf[0].clamp(1, 63) as u8
+    } else {
+        0
+    };
+
     let seg_quants: [_; 4] = std::array::from_fn(|s| {
         let qi = if seg_enabled { seg_q[s] } else { q_idx };
         let q = build_segment_quant(qi, 0, 0, 0, uv_dc_delta, uv_ac_delta);
@@ -3015,8 +3567,8 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
             RecipQuant::new_dc(q.y2_ac),
             RecipQuant::new_dc(q.uv_dc),
             RecipQuant::new_uv_ac(q.uv_ac),
-            ((q.y1_ac * q.y1_ac) / 10).max(4) as u64,
-            ((q.uv_ac * q.uv_ac) / 10).max(4) as u64,
+            ((q.y1_ac * q.y1_ac) / 64).max(1) as u64,
+            ((q.uv_ac * q.uv_ac) / 72).max(1) as u64,
         )
     });
 
@@ -3027,10 +3579,12 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
     let mut mbs = Vec::with_capacity(mb_w * mb_h);
     let mut skip_true_count = 0usize;
     let mut top_bmodes = vec![0u8; mb_w * 4];
+    let mut top_uv_dc_err = vec![[0i32; 2]; mb_w];
 
     // Pass 1: Mode decision + transform + quantize + exact reconstruction.
     for mb_y in 0..mb_h {
         let mut left_bmodes = [0u8; 4];
+        let mut left_uv_dc_err = [0i32; 2];
         for mb_x in 0..mb_w {
             let seg_id = seg_ids[mb_y * mb_w + mb_x];
             let (_, rq_y1_dc, rq_y1_ac, rq_y2_dc, rq_y2_ac, rq_uv_dc, rq_uv_ac, lambda, uv_lambda) =
@@ -3065,7 +3619,7 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
                 i32::from(rec_y[(y0 - 1) * y_stride + x0 - 1])
             };
 
-            let y16_mode_costs = [3u64, 4, 4, 2];
+            let y16_mode_costs = [2u64, 3, 4, 4];
             let mut preds16 = [[0u8; 256]; 4];
             let mut mode_order = [(0u64, 0usize); 4];
             for mode in 0..4usize {
@@ -3079,12 +3633,19 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
                     top_left16,
                     &mut preds16[mode],
                 );
-                let pred_sse = u64::from(vp8_sse16x16(&src16, 16, &preds16[mode], 16));
+                let pred_sse = u64::from(vp8_sse16x16_with_level(
+                    &src16,
+                    16,
+                    &preds16[mode],
+                    16,
+                    simd_level,
+                ));
                 mode_order[mode] = (pred_sse + lambda * y16_mode_costs[mode], mode);
             }
             mode_order.sort_unstable_by_key(|&(s, _)| s);
-            let y16_evals = if mode_order[0].0.saturating_mul(5) < mode_order[1].0.saturating_mul(4)
-            {
+            let y16_evals = if seg_enabled && p50_act <= 60 {
+                4
+            } else if mode_order[0].0.saturating_mul(5) < mode_order[1].0.saturating_mul(4) {
                 1
             } else {
                 2
@@ -3120,7 +3681,7 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
                             }
                         }
                         let mut dct = [0i32; 16];
-                        vp8_fdct4x4(&res, &mut dct);
+                        fdct4x4_i32(&res, &mut dct);
                         dc_block[b_idx] = dct[0];
                         let (eb, bnz) = quantize_ac_rd(
                             &dct,
@@ -3162,7 +3723,9 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
                         );
                     }
                 }
-                let dist = u64::from(vp8_sse16x16(&src16, 16, &scratch, 16));
+                let dist = u64::from(vp8_sse16x16_with_level(
+                    &src16, 16, &scratch, 16, simd_level,
+                ));
                 let score = dist + lambda * (y16_mode_costs[m_idx] + nz_count * 4);
                 if score < best_16_score {
                     best_16_score = score;
@@ -3176,13 +3739,13 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
                 }
             }
 
-            // Evaluate 4x4 B_PRED mode when non-flat and q_idx < 105.
+            // Evaluate 4x4 B_PRED mode when non-flat and q_idx < 112.
             let mut use_bpred = false;
             let mut best_b_modes = [0u8; 16];
             let mut best_b_q = [[0i16; 16]; 16];
             let mut best_b_eob = [0usize; 16];
             let mut tile_y = [0u8; 21 * 17];
-            if q_idx < 105 && best_16_dist > 0 && best_16_score >= lambda * 10 {
+            if q_idx < 112 && best_16_dist > 0 && best_16_score >= lambda * 4 {
                 if y0 == 0 {
                     tile_y[0..21].fill(127);
                 } else {
@@ -3211,7 +3774,7 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
                     };
                 }
 
-                let mut b_score = lambda * 4;
+                let mut b_score = lambda * 2;
                 for sy in 0..4 {
                     if b_score >= best_16_score {
                         break;
@@ -3260,6 +3823,7 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
                         let mut cand_preds = [[0u8; 16]; 10];
                         let mut bm_best1 = (u64::MAX, 0usize);
                         let mut bm_best2 = (u64::MAX, 0usize);
+                        let mut bm_best3 = (u64::MAX, 0usize);
                         for (bm, pred4) in cand_preds.iter_mut().enumerate() {
                             let blk = predict_4x4_blk(bm as u8, a, l, p);
                             *pred4 = [
@@ -3267,13 +3831,17 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
                                 blk[1][2], blk[1][3], blk[2][0], blk[2][1], blk[2][2], blk[2][3],
                                 blk[3][0], blk[3][1], blk[3][2], blk[3][3],
                             ];
-                            let psse = u64::from(vp8_sse4x4(&src4, 4, pred4, 4))
+                            let psse = u64::from(sse_4x4_arr(&src4, pred4))
                                 + ((lambda * u64::from(bm_costs[bm])) >> 8);
                             if psse < bm_best1.0 {
+                                bm_best3 = bm_best2;
                                 bm_best2 = bm_best1;
                                 bm_best1 = (psse, bm);
                             } else if psse < bm_best2.0 {
+                                bm_best3 = bm_best2;
                                 bm_best2 = (psse, bm);
+                            } else if psse < bm_best3.0 {
+                                bm_best3 = (psse, bm);
                             }
                         }
 
@@ -3283,14 +3851,18 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
                         let mut best_beob = 0usize;
                         let mut best_brec = [0u8; 16];
 
-                        let eval_count = if bm_best2.0
+                        let eval_count = if bm_best3.0
+                            < bm_best1.0.saturating_mul(2).saturating_add(lambda * 8)
+                        {
+                            3
+                        } else if bm_best2.0
                             < bm_best1.0.saturating_mul(2).saturating_add(lambda * 8)
                         {
                             2
                         } else {
                             1
                         };
-                        let cands = [bm_best1.1, bm_best2.1];
+                        let cands = [bm_best1.1, bm_best2.1, bm_best3.1];
                         for &bm_idx in &cands[..eval_count] {
                             let pred4 = &cand_preds[bm_idx];
                             let mut res = [0i32; 16];
@@ -3298,7 +3870,7 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
                                 res[k] = i32::from(src4[k]) - i32::from(pred4[k]);
                             }
                             let mut dct = [0i32; 16];
-                            vp8_fdct4x4(&res, &mut dct);
+                            fdct4x4_i32(&res, &mut dct);
                             let mut qv = [0i16; 16];
                             let mut deqv = [0i16; 16];
                             let (eob, nz) =
@@ -3307,9 +3879,19 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
                             if eob > 0 {
                                 idct4x4_add_fast(&deqv, eob, &mut rec4, 4, simd_level);
                             }
-                            let d = u64::from(vp8_sse4x4(&src4, 4, &rec4, 4));
+                            let d = u64::from(sse_4x4_arr(&src4, &rec4));
                             let mode_bits_256 = u64::from(bm_costs[bm_idx]);
-                            let s = d + ((lambda * mode_bits_256) >> 8) + lambda * nz * 4;
+                            let nz_wt = if !high_chroma && p50_act > 180 && q_idx <= 12 {
+                                2
+                            } else if high_chroma
+                                && (q_idx <= 16 || (num_mbs >= 256 && p50_act <= 250))
+                            {
+                                4
+                            } else {
+                                3
+                            };
+                            let s =
+                                d + (((lambda * 3 / 2) * mode_bits_256) >> 8) + lambda * nz * nz_wt;
                             if s < best_bs {
                                 best_bs = s;
                                 best_bm = bm_idx as u8;
@@ -3403,6 +3985,7 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
                 i32::from(rec_v[(uvy0 - 1) * uv_stride + uvx0 - 1])
             };
 
+            let uv_mode_costs = [1u64, 2, 3, 3];
             let mut u_preds = [[0u8; 64]; 4];
             let mut v_preds = [[0u8; 64]; 4];
             let mut uv_order = [(0u64, 0usize); 4];
@@ -3428,13 +4011,15 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
                     &mut v_preds[uv_m],
                 );
                 let d = sse_8x8(&src_u8, &u_preds[uv_m]) + sse_8x8(&src_v8, &v_preds[uv_m]);
-                uv_order[uv_m] = (d, uv_m);
+                uv_order[uv_m] = (d + uv_lambda * uv_mode_costs[uv_m], uv_m);
             }
             uv_order.sort_unstable_by_key(|&(d, _)| d);
-            let uv_evals = if uv_order[0].0.saturating_mul(4) < uv_order[1].0.saturating_mul(3) {
+            let uv_evals = if uv_order[0].0 <= 8 {
                 1
-            } else {
+            } else if uv_order[0].0.saturating_mul(3) < uv_order[1].0.saturating_mul(2) {
                 2
+            } else {
+                4
             };
 
             let mut best_uv_mode = 0u8;
@@ -3443,6 +4028,31 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
             let mut best_uv_eob = [0usize; 8];
             let mut best_u_recon = [0u8; 64];
             let mut best_v_recon = [0u8; 64];
+            let incoming_uv_err = if q_idx < 48 {
+                [0i32; 2]
+            } else {
+                [
+                    if mb_x == 0 && mb_y == 0 {
+                        0
+                    } else if mb_y == 0 {
+                        (left_uv_dc_err[0] * 3) / 8
+                    } else if mb_x == 0 {
+                        (top_uv_dc_err[0][0] * 3) / 8
+                    } else {
+                        ((left_uv_dc_err[0] + top_uv_dc_err[mb_x][0]) * 3) / 16
+                    },
+                    if mb_x == 0 && mb_y == 0 {
+                        0
+                    } else if mb_y == 0 {
+                        (left_uv_dc_err[1] * 3) / 8
+                    } else if mb_x == 0 {
+                        (top_uv_dc_err[0][1] * 3) / 8
+                    } else {
+                        ((left_uv_dc_err[1] + top_uv_dc_err[mb_x][1]) * 3) / 16
+                    },
+                ]
+            };
+            let mut best_uv_err = [0i32; 2];
 
             for &(_, uv_m) in &uv_order[..uv_evals] {
                 let mut uv_q = [[0i16; 16]; 8];
@@ -3450,13 +4060,17 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
                 let mut nz_total = 0u64;
                 let mut u_rec = u_preds[uv_m];
                 let mut v_rec = v_preds[uv_m];
+                let mut uv_dc_err = incoming_uv_err;
+                let mut uv_dc_pen = 0u64;
 
                 for sy in 0..2 {
                     for sx in 0..2 {
                         let idx = sy * 2 + sx;
                         let off0 = (sy * 4) * 8 + sx * 4;
-                        for (off, src_p, rec_out) in
+                        for (plane_i, (off, src_p, rec_out)) in
                             [(0usize, &src_u8, &mut u_rec), (4usize, &src_v8, &mut v_rec)]
+                                .into_iter()
+                                .enumerate()
                         {
                             let mut res = [0i32; 16];
                             for r in 0..4 {
@@ -3467,11 +4081,23 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
                                 }
                             }
                             let mut dct = [0i32; 16];
-                            vp8_fdct4x4(&res, &mut dct);
+                            fdct4x4_i32(&res, &mut dct);
+                            let raw_dc = dct[0];
+                            // Diffuse smooth UV DC quantization error to prevent flat gradient drift lock-in.
+                            let target_dc = if q_idx < 16 {
+                                raw_dc
+                            } else {
+                                raw_dc + (uv_dc_err[plane_i] * 3) / 4
+                            };
+                            dct[0] = target_dc;
                             let mut qv = [0i16; 16];
                             let mut deqv = [0i16; 16];
                             let (eob, bnz) =
-                                quantize_block(&dct, rq_uv_dc, rq_uv_ac, 0, &mut qv, &mut deqv);
+                                quantize_ac_rd(&dct, rq_uv_dc, rq_uv_ac, 0, &mut qv, &mut deqv);
+                            let rem_err =
+                                (target_dc - i32::from(deqv[0])).clamp(-rq_uv_dc.q, rq_uv_dc.q);
+                            uv_dc_err[plane_i] = rem_err;
+                            uv_dc_pen += ((i64::from(rem_err) * i64::from(rem_err)) >> 2) as u64;
                             nz_total += bnz;
                             if eob > 0 {
                                 idct4x4_add_fast(&deqv, eob, &mut rec_out[off0..], 8, simd_level);
@@ -3484,7 +4110,7 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
 
                 let du = sse_8x8(&src_u8, &u_rec);
                 let dv = sse_8x8(&src_v8, &v_rec);
-                let s = du + dv + uv_lambda * (2 + nz_total * 4);
+                let s = du + dv + uv_dc_pen / 4 + uv_lambda * (uv_mode_costs[uv_m] + nz_total * 4);
                 if s < best_uv_score {
                     best_uv_score = s;
                     best_uv_mode = uv_m as u8;
@@ -3492,8 +4118,11 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
                     best_uv_eob = uv_eob;
                     best_u_recon = u_rec;
                     best_v_recon = v_rec;
+                    best_uv_err = uv_dc_err;
                 }
             }
+            left_uv_dc_err = best_uv_err;
+            top_uv_dc_err[mb_x] = best_uv_err;
             for r in 0..8 {
                 rec_u[(uvy0 + r) * uv_stride + uvx0..(uvy0 + r) * uv_stride + uvx0 + 8]
                     .copy_from_slice(&best_u_recon[r * 8..r * 8 + 8]);
@@ -3728,18 +4357,27 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
         p0.write_literal(u32::from(prob_skip_false), 8);
     }
 
+    let seg_tree_codes = build_tree_codes::<4>(&SEGMENT_TREE);
+    let ymode_tree_codes = build_tree_codes::<5>(&KF_YMODE_TREE);
+    let uv_tree_codes = build_tree_codes::<4>(&UV_MODE_TREE);
+    let bmode_tree_codes = build_tree_codes::<10>(&BMODE_TREE);
+
     top_bmodes.fill(0);
     for mb_y in 0..mb_h {
         let mut left_bmodes = [0u8; 4];
         for mb_x in 0..mb_w {
             let mb = &mbs[mb_y * mb_w + mb_x];
             if seg_enabled {
-                p0.write_tree(&SEGMENT_TREE, &seg_probs, mb.seg_id);
+                write_cached_tree(&mut p0, &seg_probs, seg_tree_codes[usize::from(mb.seg_id)]);
             }
             if use_skip {
                 p0.write_bit(u8::from(mb.skip), prob_skip_false);
             }
-            p0.write_tree(&KF_YMODE_TREE, &KF_YMODE_PROBS, mb.y_mode);
+            write_cached_tree(
+                &mut p0,
+                &KF_YMODE_PROBS,
+                ymode_tree_codes[usize::from(mb.y_mode)],
+            );
             if mb.y_mode == 4 {
                 for (sy, &lbm) in left_bmodes.iter().enumerate() {
                     for sx in 0..4 {
@@ -3754,10 +4392,10 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
                             mb.sub_modes[sy * 4 + sx - 1]
                         };
                         let p_idx = bmode_prob_idx(usize::from(above), usize::from(left), 0);
-                        p0.write_tree(
-                            &BMODE_TREE,
+                        write_cached_tree(
+                            &mut p0,
                             &KF_BMODE_PROBS[p_idx..p_idx + 9],
-                            mb.sub_modes[sy * 4 + sx],
+                            bmode_tree_codes[usize::from(mb.sub_modes[sy * 4 + sx])],
                         );
                     }
                 }
@@ -3775,7 +4413,11 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
                 top_bmodes[mb_x * 4..mb_x * 4 + 4].fill(mapped);
                 left_bmodes.fill(mapped);
             }
-            p0.write_tree(&UV_MODE_TREE, &KF_UV_MODE_PROBS, mb.uv_mode);
+            write_cached_tree(
+                &mut p0,
+                &KF_UV_MODE_PROBS,
+                uv_tree_codes[usize::from(mb.uv_mode)],
+            );
         }
     }
 
@@ -3837,25 +4479,7 @@ pub fn encode_vp8_yuv(yuv: &Yuv420Frame, config: &Vp8EncodeConfig) -> Result<Vec
         }
     }
 
-    let p0_bytes = p0.finish();
-    let tok_bytes = tok.finish();
-    let first_part_len = u32::try_from(p0_bytes.len())
-        .map_err(|_| WebpError::InvalidInput("VP8 partition 0 exceeds 19-bit limit"))?;
-    if first_part_len >= (1 << 19) {
-        return Err(WebpError::InvalidInput("VP8 partition 0 exceeds 512 KiB"));
-    }
-
-    let tag = (1u32 << 4) | (first_part_len << 5); // keyframe=0, version=0, show_frame=1
-    let mut out = Vec::with_capacity(10 + p0_bytes.len() + tok_bytes.len());
-    out.push((tag & 0xFF) as u8);
-    out.push(((tag >> 8) & 0xFF) as u8);
-    out.push(((tag >> 16) & 0xFF) as u8);
-    out.extend_from_slice(&[0x9D, 0x01, 0x2A]);
-    out.extend_from_slice(&(yuv.width as u16).to_le_bytes());
-    out.extend_from_slice(&(yuv.height as u16).to_le_bytes());
-    out.extend_from_slice(&p0_bytes);
-    out.extend_from_slice(&tok_bytes);
-    Ok(out)
+    (p0.finish(), tok.finish())
 }
 
 /// Encode packed `RGB` pixels into a raw `VP8` keyframe bitstream.
@@ -3872,4 +4496,54 @@ pub fn encode_vp8_rgb(
         rgb_to_yuv420_fast(rgb, width, height, stride)?
     };
     encode_vp8_yuv(&yuv, config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vp8_scalar_dispatch_matches_detected() {
+        let mut rgb = vec![0u8; 48 * 48 * 3];
+        for y in 0..48usize {
+            for x in 0..48usize {
+                let idx = (y * 48 + x) * 3;
+                rgb[idx] = ((x * 9 + y * 5) & 255) as u8;
+                rgb[idx + 1] = (((x * 3) ^ (y * 11)) & 255) as u8;
+                rgb[idx + 2] = ((x * 13 + y * 7) & 255) as u8;
+            }
+        }
+        let yuv = rgb_to_yuv420_fast(&rgb, 48, 48, 48 * 3).unwrap();
+        let cfg = Vp8EncodeConfig {
+            quality: 75.0,
+            ..Default::default()
+        };
+        let a = encode_vp8_yuv(&yuv, &cfg).unwrap();
+        let b = encode_vp8_yuv_with_level(&yuv, cfg, SimdLevel::Scalar).unwrap();
+        assert_eq!(a, b);
+
+        let dec_a = decode_vp8_core(&a, false, None).unwrap();
+        let dec_b = decode_vp8_core_with_level(&a, false, None, SimdLevel::Scalar).unwrap();
+        assert_eq!(dec_a.0, dec_b.0);
+        assert_eq!(dec_a.1, dec_b.1);
+        match (dec_a.2, dec_b.2) {
+            (
+                DecodeTarget::Yuv {
+                    y: y1,
+                    u: u1,
+                    v: v1,
+                },
+                DecodeTarget::Yuv {
+                    y: y2,
+                    u: u2,
+                    v: v2,
+                },
+            ) => {
+                assert_eq!(y1, y2);
+                assert_eq!(u1, u2);
+                assert_eq!(v1, v2);
+            }
+            _ => unreachable!(),
+        }
+    }
 }

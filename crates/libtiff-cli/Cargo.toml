@@ -1,0 +1,100 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "libtiff-cli"
+description = "Pure-Rust LibTIFF 4.7.2 CLI utilities wired to libtiff-core (20 binaries, 21 codecs)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tiffinfo"
+path = "src/bin/tiffinfo.rs"
+
+[[bin]]
+name = "tiffdump"
+path = "src/bin/tiffdump.rs"
+
+[[bin]]
+name = "tiffcp"
+path = "src/bin/tiffcp.rs"
+
+[[bin]]
+name = "tiffcrop"
+path = "src/bin/tiffcrop.rs"
+
+[[bin]]
+name = "tiffcmp"
+path = "src/bin/tiffcmp.rs"
+
+[[bin]]
+name = "tiffsplit"
+path = "src/bin/tiffsplit.rs"
+
+[[bin]]
+name = "tiffset"
+path = "src/bin/tiffset.rs"
+
+[[bin]]
+name = "tiff2rgba"
+path = "src/bin/tiff2rgba.rs"
+
+[[bin]]
+name = "tiff2bw"
+path = "src/bin/tiff2bw.rs"
+
+[[bin]]
+name = "tiffdither"
+path = "src/bin/tiffdither.rs"
+
+[[bin]]
+name = "tiffmedian"
+path = "src/bin/tiffmedian.rs"
+
+[[bin]]
+name = "tiff2ps"
+path = "src/bin/tiff2ps.rs"
+
+[[bin]]
+name = "tiff2pdf"
+path = "src/bin/tiff2pdf.rs"
+
+[[bin]]
+name = "fax2tiff"
+path = "src/bin/fax2tiff.rs"
+
+[[bin]]
+name = "fax2ps"
+path = "src/bin/fax2ps.rs"
+
+[[bin]]
+name = "pal2rgb"
+path = "src/bin/pal2rgb.rs"
+
+[[bin]]
+name = "ppm2tiff"
+path = "src/bin/ppm2tiff.rs"
+
+[[bin]]
+name = "raw2tiff"
+path = "src/bin/raw2tiff.rs"
+
+[[bin]]
+name = "rgb2ycbcr"
+path = "src/bin/rgb2ycbcr.rs"
+
+[[bin]]
+name = "thumbnail"
+path = "src/bin/thumbnail.rs"
+
+[dependencies]
+libtiff-core = { path = "../libtiff-core" }
+jpeg-rs = { path = "../jpeg-rs" }
+
+[dev-dependencies]
+diff-harness = { path = "../diff-harness" }
+
+[lints]
+workspace = true

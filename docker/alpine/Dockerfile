@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 FROM alpine:3.20
-RUN apk add --no-cache build-base clang llvm python3 py3-coverage binutils \
+RUN apk add --no-cache bash build-base clang llvm python3 py3-coverage binutils \
     curl ca-certificates pkgconf musl-dev tiff-dev libgeotiff-dev
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \

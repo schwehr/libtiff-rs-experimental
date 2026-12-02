@@ -88,49 +88,50 @@ impl<'a> Vp8BitReader<'a> {
 
     #[cold]
     #[inline(never)]
-    fn refill_cold(
-        buf: &[u8],
-        pos: usize,
-        value: u64,
-        bits: i32,
-        eof: bool,
-    ) -> (usize, u64, i32, bool) {
+    fn refill_cold(buf: &[u8], pos: usize, value: u64, bits: i32, eof: bool) -> (u64, u64) {
+        let pack = |p: usize, b: i32, e: bool| -> u64 {
+            (p as u64) | (u64::from((b as i8) as u8) << 48) | (u64::from(e) << 56)
+        };
         if let Some(tail) = buf.get(pos..)
             && let Some(&b) = tail.first_chunk::<8>()
         {
             let new_bits = u64::from_be_bytes(b) >> 8;
-            return (pos + 7, new_bits | (value << 56), bits + 56, eof);
+            return (new_bits | (value << 56), pack(pos + 7, bits + 56, eof));
         }
         if pos < buf.len() {
-            (pos + 1, u64::from(buf[pos]) | (value << 8), bits + 8, eof)
+            (
+                u64::from(buf[pos]) | (value << 8),
+                pack(pos + 1, bits + 8, eof),
+            )
         } else if !eof {
-            (pos, value << 8, bits + 8, true)
+            (value << 8, pack(pos, bits + 8, true))
         } else {
-            (pos, value, 0, true)
+            (value, pack(pos, 0, true))
         }
     }
 
     #[cold]
     #[inline(never)]
     fn load_final_bytes(&mut self) {
-        let (pos, value, bits, eof) =
+        let (value, packed) =
             Self::refill_cold(self.buf, self.pos, self.value, self.bits, self.eof);
-        self.pos = pos;
         self.value = value;
-        self.bits = bits;
-        self.eof = eof;
+        self.pos = (packed & 0x0000_FFFF_FFFF_FFFF) as usize;
+        self.bits = i32::from((packed >> 48) as u8 as i8);
+        self.eof = (packed >> 56) != 0;
     }
 
     /// Decode a single boolean bit with `0`-probability `prob` (`0..=255`, representing `prob / 256`).
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub fn read_bit(&mut self, prob: u8) -> u8 {
         if self.bits < 0 {
-            let (pos, value, bits, eof) =
+            let (value, packed) =
                 Self::refill_cold(self.buf, self.pos, self.value, self.bits, self.eof);
-            self.pos = pos;
             self.value = value;
-            self.bits = bits;
-            self.eof = eof;
+            self.pos = (packed & 0x0000_FFFF_FFFF_FFFF) as usize;
+            self.bits = i32::from((packed >> 48) as u8 as i8);
+            self.eof = (packed >> 56) != 0;
         }
         let pos = self.bits as u32;
         let split_m1 = (self.range_m1 * u32::from(prob)) >> 8;
@@ -150,31 +151,35 @@ impl<'a> Vp8BitReader<'a> {
     }
 
     /// Decode an equiprobable boolean flag (`prob = 128`).
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub fn read_flag(&mut self) -> bool {
         if self.bits < 0 {
-            let (pos, value, bits, eof) =
+            let (value, packed) =
                 Self::refill_cold(self.buf, self.pos, self.value, self.bits, self.eof);
-            self.pos = pos;
             self.value = value;
-            self.bits = bits;
-            self.eof = eof;
+            self.pos = (packed & 0x0000_FFFF_FFFF_FFFF) as usize;
+            self.bits = i32::from((packed >> 48) as u8 as i8);
+            self.eof = (packed >> 56) != 0;
         }
         let pos = self.bits as u32;
         let split_m1 = self.range_m1 >> 1;
         let top = (self.value >> pos) as u32;
         let is_one = (split_m1.wrapping_sub(top) as i32) < 0;
-        let (bit, mut r) = if is_one {
-            self.value = self.value.wrapping_sub(u64::from(split_m1 + 1) << pos);
-            (true, self.range_m1 - split_m1)
+        let mask = 0u64.wrapping_sub(u64::from(is_one));
+        self.value = self
+            .value
+            .wrapping_sub((u64::from(split_m1 + 1) << pos) & mask);
+        let mut r = if is_one {
+            self.range_m1 - split_m1
         } else {
-            (false, split_m1 + 1)
+            split_m1 + 1
         };
         let norm = u32::from(r < 128);
         r <<= norm;
         self.bits -= norm as i32;
         self.range_m1 = r - 1;
-        bit
+        is_one
     }
 
     /// Decode an unsigned `bits`-bit MSB-first equiprobable integer (`0..=32`).
@@ -198,18 +203,31 @@ impl<'a> Vp8BitReader<'a> {
     /// Traverse an RFC 6386 binary probability tree encoded as pairs of signed indices.
     ///
     /// Non-negative entries represent child node indices (`i >> 1` gives the probability index);
-    /// negative entries encode leaf symbol `(-entry) as u8`.
+    /// negative entries encode leaf symbol `(-entry) as u8`. Returns an error if the tree or
+    /// probability table is malformed, out of bounds, overflows `i8::MIN`, or exceeds max depth 16.
     #[inline]
-    pub fn read_tree(&mut self, tree: &[i8], probs: &[u8]) -> u8 {
+    pub fn read_tree(&mut self, tree: &[i8], probs: &[u8]) -> Result<u8> {
         let mut node: i8 = 0;
-        loop {
-            let prob_idx = (node as usize) >> 1;
-            let bit = self.read_bit(probs[prob_idx]) as usize;
-            node = tree[node as usize + bit];
+        for _ in 0..16 {
+            let idx = node as usize;
+            let Some(&prob) = probs.get(idx >> 1) else {
+                return Err(WebpError::InvalidBitstream(
+                    "VP8 tree probability out of bounds",
+                ));
+            };
+            if idx + 1 >= tree.len() {
+                return Err(WebpError::InvalidBitstream("VP8 tree node out of bounds"));
+            }
+            let bit = self.read_bit(prob) as usize;
+            node = tree[idx + bit];
+            if node == i8::MIN {
+                return Err(WebpError::InvalidBitstream("VP8 tree leaf overflow"));
+            }
             if node <= 0 {
-                return (-node) as u8;
+                return Ok((-node) as u8);
             }
         }
+        Err(WebpError::InvalidBitstream("VP8 tree depth exceeded"))
     }
 
     /// Return `true` if decoding exhausted all actual bytes in the partition slice.
@@ -334,14 +352,14 @@ impl Vp8BitWriter {
 
     /// Encode a symbol using an RFC 6386 binary probability tree.
     ///
-    /// `code` stores the path bits packed from LSB to MSB? No, `bits` is `(length, pattern_msb_first)`.
+    /// Returns an error if the tree or probability table is malformed, exceeds max depth 16,
+    /// overflows `i8::MIN`, or does not contain `symbol`.
     #[inline]
-    pub fn write_tree(&mut self, tree: &[i8], probs: &[u8], symbol: u8) {
-        // Walk from root by searching path or precomputed tables; generic small tree walk:
+    pub fn write_tree(&mut self, tree: &[i8], probs: &[u8], symbol: u8) -> Result<()> {
         let mut path_bits = 0u32;
         let mut path_probs = [0u8; 16];
         let mut depth = 0usize;
-        let found = find_tree_path(
+        if !find_tree_path(
             tree,
             probs,
             0,
@@ -349,12 +367,14 @@ impl Vp8BitWriter {
             &mut path_bits,
             &mut path_probs,
             &mut depth,
-        );
-        debug_assert!(found, "symbol {symbol} missing from VP8 tree");
+        )? {
+            return Err(WebpError::InvalidInput("symbol missing from VP8 tree"));
+        }
         for (d, &prob) in path_probs.iter().enumerate().take(depth) {
             let bit = ((path_bits >> d) & 1) as u8;
             self.write_bit(bit, prob);
         }
+        Ok(())
     }
 
     /// Finalize the arithmetic stream by flushing pending bits and return the encoded bytes.
@@ -363,6 +383,9 @@ impl Vp8BitWriter {
         for _ in 0..32 {
             self.write_bit(0, 128);
         }
+        // Flush a trailing zero byte so incremental VP8 readers (e.g. libwebp's WebPIAppend)
+        // never trip eof_ while refilling final macroblock/header bits.
+        self.output.push(0);
         self.output
     }
 }
@@ -375,21 +398,30 @@ fn find_tree_path(
     path_bits: &mut u32,
     path_probs: &mut [u8; 16],
     depth: &mut usize,
-) -> bool {
+) -> Result<bool> {
     let d = *depth;
-    let prob = probs[node >> 1];
+    if d >= path_probs.len() {
+        return Err(WebpError::InvalidInput("VP8 tree depth exceeded"));
+    }
+    if node + 1 >= tree.len() {
+        return Err(WebpError::InvalidInput("VP8 tree node out of bounds"));
+    }
+    let Some(&prob) = probs.get(node >> 1) else {
+        return Err(WebpError::InvalidInput(
+            "VP8 tree probability out of bounds",
+        ));
+    };
     for branch in 0..2usize {
         let next = tree[node + branch];
+        if next == i8::MIN {
+            return Err(WebpError::InvalidInput("VP8 tree leaf overflow"));
+        }
         if next <= 0 {
             if (-next) as u8 == target {
                 path_probs[d] = prob;
-                if branch != 0 {
-                    *path_bits |= 1u32 << d;
-                } else {
-                    *path_bits &= !(1u32 << d);
-                }
+                *path_bits = (*path_bits & !(1u32 << d)) | ((branch as u32) << d);
                 *depth = d + 1;
-                return true;
+                return Ok(true);
             }
         } else {
             *depth = d + 1;
@@ -401,17 +433,13 @@ fn find_tree_path(
                 path_bits,
                 path_probs,
                 depth,
-            ) {
+            )? {
                 path_probs[d] = prob;
-                if branch != 0 {
-                    *path_bits |= 1u32 << d;
-                } else {
-                    *path_bits &= !(1u32 << d);
-                }
-                return true;
+                *path_bits = (*path_bits & !(1u32 << d)) | ((branch as u32) << d);
+                return Ok(true);
             }
         }
     }
     *depth = d;
-    false
+    Ok(false)
 }

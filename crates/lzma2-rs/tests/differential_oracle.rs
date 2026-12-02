@@ -169,9 +169,11 @@ impl LibLzmaOracle {
     }
 
     fn encode(&self, preset: u32, check: CheckType, input: &[u8]) -> Vec<u8> {
+        // SAFETY: Pure query function resolved from `liblzma.so.5` takes integer length by value.
         let bound = unsafe { (self.stream_buffer_bound)(input.len()) }.max(1024);
         let mut out = vec![0u8; bound];
         let mut out_pos = 0usize;
+        // SAFETY: Valid input/output slice buffers, initialized `out_pos`, and default allocator null.
         let rc = unsafe {
             (self.easy_buffer_encode)(
                 preset,
@@ -197,6 +199,7 @@ impl LibLzmaOracle {
         input: &[u8],
     ) -> Vec<u8> {
         let mut lzma_opt = CLzmaOptionsLzma::default();
+        // SAFETY: `&raw mut lzma_opt` points to initialized `CLzmaOptionsLzma` matching `liblzma`.
         assert_eq!(unsafe { (self.lzma_preset)(&raw mut lzma_opt, preset) }, 0);
         lzma_opt.dict_size = dict_size;
         let mut filters = [
@@ -209,9 +212,11 @@ impl LibLzmaOracle {
                 options: core::ptr::null_mut(),
             },
         ];
+        // SAFETY: Pure query function resolved from `liblzma.so.5` takes integer length by value.
         let bound = unsafe { (self.stream_buffer_bound)(input.len()) }.max(1024);
         let mut out = vec![0u8; bound];
         let mut out_pos = 0usize;
+        // SAFETY: Valid null-terminated `filters`, `input`, mutable `out`, and initialized `out_pos`.
         let rc = unsafe {
             (self.stream_buffer_encode)(
                 filters.as_mut_ptr(),
@@ -242,6 +247,7 @@ impl LibLzmaOracle {
             ..Default::default()
         };
         let mut lzma_opt = CLzmaOptionsLzma::default();
+        // SAFETY: `&raw mut lzma_opt` points to initialized `CLzmaOptionsLzma` matching `liblzma`.
         assert_eq!(unsafe { (self.lzma_preset)(&raw mut lzma_opt, preset) }, 0);
         let mut filters = [
             CLzmaFilter {
@@ -257,9 +263,11 @@ impl LibLzmaOracle {
                 options: core::ptr::null_mut(),
             },
         ];
+        // SAFETY: Pure query function resolved from `liblzma.so.5` takes integer length by value.
         let bound = unsafe { (self.stream_buffer_bound)(input.len()) }.max(1024);
         let mut out = vec![0u8; bound];
         let mut out_pos = 0usize;
+        // SAFETY: Valid filter chain (`Delta -> Lzma2 -> End`), input slice, and mutable output buffer.
         let rc = unsafe {
             (self.stream_buffer_encode)(
                 filters.as_mut_ptr(),
@@ -283,6 +291,7 @@ impl LibLzmaOracle {
         let mut in_pos = 0usize;
         let mut out_pos = 0usize;
         let mut out = vec![0u8; expected_len.max(1) + 64];
+        // SAFETY: Valid input/output slices and valid mutable cursor/limit pointers for `liblzma`.
         let rc = unsafe {
             (self.stream_buffer_decode)(
                 &raw mut memlimit,
@@ -304,6 +313,7 @@ impl LibLzmaOracle {
 
     fn raw_lzma2_encode(&self, dict_size: u32, input: &[u8]) -> Vec<u8> {
         let mut opt = CLzmaOptionsLzma::default();
+        // SAFETY: `&raw mut opt` points to initialized `CLzmaOptionsLzma` matching `liblzma`.
         assert_eq!(unsafe { (self.lzma_preset)(&raw mut opt, 3) }, 0);
         opt.dict_size = dict_size;
         let filters = [
@@ -318,6 +328,7 @@ impl LibLzmaOracle {
         ];
         let mut out = vec![0u8; input.len() + input.len() / 10 + 1024];
         let mut out_pos = 0usize;
+        // SAFETY: Valid null-terminated raw filter chain, input slice, and mutable output buffer.
         let rc = unsafe {
             (self.raw_buffer_encode)(
                 filters.as_ptr(),
@@ -352,6 +363,7 @@ impl LibLzmaOracle {
         let mut in_pos = 0usize;
         let mut out_pos = 0usize;
         let mut out = vec![0u8; expected_len.max(1) + 64];
+        // SAFETY: Valid null-terminated raw filter chain, input slice, cursors, and output buffer.
         let rc = unsafe {
             (self.raw_buffer_decode)(
                 filters.as_ptr(),
@@ -419,15 +431,18 @@ fn test_differential_crc32_and_crc64_against_liblzma() {
         0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 63, 64, 65, 1023, 65539,
     ] {
         let data = pseudo_random(len, 0xCAFE_BABE + len as u64);
+        // SAFETY: `data.as_ptr()` is valid for `data.len()` bytes (or ignored when `len == 0`).
         let c_crc32 = unsafe { (oracle.crc32)(data.as_ptr(), data.len(), 0) };
         let r_crc32 = crc32_ieee(0, &data);
         assert_eq!(r_crc32, c_crc32, "CRC32 mismatch at len={len}");
 
+        // SAFETY: `data.as_ptr()` is valid for `data.len()` bytes (or ignored when `len == 0`).
         let c_crc64 = unsafe { (oracle.crc64)(data.as_ptr(), data.len(), 0) };
         let r_crc64 = crc64_ecma182(0, &data);
         assert_eq!(r_crc64, c_crc64, "CRC64 mismatch at len={len}");
 
         // Continuation seed check
+        // SAFETY: `data.as_ptr()` is valid for `data.len()` bytes with arbitrary initial CRC seed.
         let c_crc64_cont =
             unsafe { (oracle.crc64)(data.as_ptr(), data.len(), 0x1234_5678_9ABC_DEF0) };
         let r_crc64_cont = crc64_ecma182(0x1234_5678_9ABC_DEF0, &data);
@@ -444,6 +459,7 @@ fn test_differential_presets_match_liblzma() {
         for lvl in 0..=9u32 {
             let preset = lvl | extreme;
             let mut c_opt = CLzmaOptionsLzma::default();
+            // SAFETY: `&raw mut c_opt` points to initialized `CLzmaOptionsLzma` matching `liblzma`.
             let rc = unsafe { (oracle.lzma_preset)(&raw mut c_opt, preset) };
             assert_eq!(rc, 0);
             let r_opt = LzmaOptions::from_preset(preset).unwrap();
@@ -467,6 +483,7 @@ fn test_differential_presets_match_liblzma() {
         }
     }
     let mut c_opt = CLzmaOptionsLzma::default();
+    // SAFETY: `&raw mut c_opt` points to initialized `CLzmaOptionsLzma`; verifies invalid preset error.
     assert_ne!(unsafe { (oracle.lzma_preset)(&raw mut c_opt, 10) }, 0);
 }
 

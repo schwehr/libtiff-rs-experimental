@@ -4080,3 +4080,1822 @@ fn test_coverage_round2_libdeflate_paths() {
     );
     assert_eq!(rc_d, rle_mix);
 }
+
+#[test]
+fn test_copy_inline_all_short_dists_and_lengths() {
+    use deflate_rs::{LibdeflateDecompressor, zlib_decompress};
+
+    // Build dynamic-Huffman DEFLATE streams containing >2KB data so the fast x86 loop runs,
+    // exercising PackOne (high-alpha / <=256) and PackTwo (short literal + match) paths across
+    // dist 1..=35 and lengths 3..=258.
+    let mut dec = LibdeflateDecompressor::new();
+    for dist in 1usize..=35 {
+        for &mlen in &[
+            3usize, 4, 5, 6, 7, 8, 9, 15, 16, 17, 18, 31, 32, 33, 34, 63, 64, 65, 128, 257, 258,
+        ] {
+            let mut raw = Vec::with_capacity(4096);
+            // Non-trivial dynamic prefix (> 1200 bytes) so zlib emits dynamic Huffman blocks
+            // and leaves >= FAST_SLOP bytes after the target match.
+            for i in 0..1536usize {
+                raw.push(((i * 73 + (i >> 3) * 19 + dist) & 0xff) as u8);
+            }
+            for k in 0..dist {
+                raw.push(((k * 37 + mlen + 11) & 0xff) as u8);
+            }
+            let base = raw.len() - dist;
+            for j in 0..mlen {
+                let b = raw[base + (j % dist)];
+                raw.push(b);
+            }
+            for i in 0..1024usize {
+                raw.push(((i * 41 + mlen + dist) & 0xff) as u8);
+            }
+            let z = deflate_rs::zlib_compress(&raw, 6).unwrap();
+            let mut out = vec![0u8; raw.len() + 64];
+            let out_len = dec.zlib_decompress(&z, &mut out).unwrap_or_else(|e| {
+                panic!("dist={dist} mlen={mlen} failed: {e:?}");
+            });
+            assert_eq!(out_len, raw.len(), "len mismatch dist={dist} mlen={mlen}");
+            assert_eq!(
+                &out[..out_len],
+                &raw[..],
+                "byte mismatch dist={dist} mlen={mlen}"
+            );
+            let ref_out = zlib_decompress(&z).unwrap();
+            assert_eq!(ref_out, raw);
+        }
+    }
+}
+
+#[test]
+fn test_huffman_fast_builders_and_dyn_cl_repeat_errors() {
+    use deflate_rs::huffman::{
+        DecodeTable, MAX_BITS, TableKind, build_fast_dist, build_fast_litlen,
+    };
+    use deflate_rs::{DeflateError, LibdeflateDecompressor, deflate_decompress};
+
+    // Helper bit-packer for crafting malformed dynamic-Huffman headers.
+    fn pack_bits(bits: &[(u32, u8)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cur = 0u64;
+        let mut nb = 0u8;
+        for &(val, len) in bits {
+            cur |= u64::from(val) << nb;
+            nb += len;
+            while nb >= 8 {
+                out.push((cur & 0xFF) as u8);
+                cur >>= 8;
+                nb -= 8;
+            }
+        }
+        if nb > 0 {
+            out.push((cur & 0xFF) as u8);
+        }
+        out
+    }
+
+    // 1. Runtime coverage for `build_fast_litlen` and `build_fast_dist`, including
+    //    subtables (>11 / >9 bits), EOB, VALUE_EXTRA, short slice (`< 256`), and `min_lit_len > 5`.
+    let mut lit_lens = [0u8; 286];
+    lit_lens[0] = 2;
+    lit_lens[1] = 2;
+    lit_lens[256] = 2;
+    lit_lens[257] = 3;
+    lit_lens[258] = 5;
+    lit_lens[259] = 5;
+    lit_lens[260] = 5;
+    lit_lens[261] = 6;
+    lit_lens[262] = 7;
+    lit_lens[263] = 8;
+    lit_lens[264] = 9;
+    lit_lens[265] = 10;
+    lit_lens[266] = 11;
+    lit_lens[267] = 12;
+    lit_lens[268] = 12;
+    let mut base_lit = DecodeTable::<11, 4096>::new();
+    base_lit.build(&lit_lens, TableKind::LitLen).unwrap();
+    let mut fast_lit = [0u32; 2048];
+    build_fast_litlen(&lit_lens, &base_lit.entries, &mut fast_lit);
+    // Short slice (< 256) and min_lit_len > 5 early-return branch:
+    let short_lens = [8u8; 128];
+    build_fast_litlen(&short_lens, &base_lit.entries, &mut fast_lit);
+    // Also hit `KIND_INVALID` fallback arm inside `build_fast_litlen`:
+    let mut with_invalid = base_lit.entries;
+    with_invalid[2047] = 0xFFFF_FFFF;
+    build_fast_litlen(&lit_lens, &with_invalid, &mut fast_lit);
+
+    let mut dist_lens = [0u8; 30];
+    dist_lens[0] = 1;
+    dist_lens[1] = 2;
+    dist_lens[2] = 3;
+    dist_lens[3] = 4;
+    dist_lens[4] = 5;
+    dist_lens[5] = 6;
+    dist_lens[6] = 7;
+    dist_lens[7] = 8;
+    dist_lens[8] = 9;
+    dist_lens[9] = 10;
+    dist_lens[10] = 11;
+    dist_lens[11] = 12;
+    dist_lens[12] = 12;
+    let mut base_dist = DecodeTable::<9, 1024>::new();
+    base_dist.build(&dist_lens, TableKind::Dist).unwrap();
+    let mut fast_dist = [0u32; 512];
+    build_fast_dist(&base_dist.entries, &mut fast_dist);
+    let mut dist_invalid = base_dist.entries;
+    dist_invalid[511] = 0xFFFF_FFFF;
+    build_fast_dist(&dist_invalid, &mut fast_dist);
+
+    // 2a. Dynamic code-length repeat symbol `16` at index 0 (4 CL codes in order 16,17,18,0).
+    let mut bad_idx0 = pack_bits(&[
+        (1, 1), // BFINAL = 1
+        (2, 2), // BTYPE = dynamic (2)
+        (0, 5), // HLIT = 257
+        (0, 5), // HDIST = 1
+        (0, 4), // HCLEN = 4 (symbols 16, 17, 18, 0)
+        (1, 3), // cl_len[16] = 1 -> canonical code 0
+        (0, 3), // cl_len[17] = 0
+        (0, 3), // cl_len[18] = 0
+        (1, 3), // cl_len[0] = 1 -> canonical code 1
+        (0, 1), // sym 16 at index 0!
+        (0, 2), // repeat count extra
+    ]);
+    bad_idx0.extend(core::iter::repeat_n(0u8, 64));
+    assert!(matches!(
+        deflate_decompress(&bad_idx0),
+        Err(DeflateError::CorruptStream(_))
+    ));
+    let mut ld = LibdeflateDecompressor::new();
+    let mut out = vec![0u8; 4096];
+    assert!(ld.deflate_decompress(&bad_idx0, &mut out).is_err());
+
+    // 2b. Dynamic code-length repeat symbol `16` overflowing `HLIT + HDIST` (total = 258).
+    let mut seq = vec![
+        (1u32, 1u8),
+        (2, 2),
+        (0, 5),
+        (0, 5),
+        (0, 4),
+        (1, 3), // cl_len[16] = 1 (code 0)
+        (0, 3),
+        (0, 3),
+        (1, 3), // cl_len[0] = 1 (code 1)
+        (1, 1), // idx 0: lit code len 0
+    ];
+    // 42 repeats of (sym 16, count 6) = 1 + 252 = 253, then repeat 6 -> 259 > 258.
+    for _ in 0..43 {
+        seq.push((0, 1));
+        seq.push((3, 2));
+    }
+    let mut bad_ovf = pack_bits(&seq);
+    bad_ovf.extend(core::iter::repeat_n(0u8, 64));
+    assert!(matches!(
+        deflate_decompress(&bad_ovf),
+        Err(DeflateError::CorruptStream(_))
+    ));
+    assert!(ld.deflate_decompress(&bad_ovf, &mut out).is_err());
+
+    // 3. Valid dynamic stream with >= 20 code lengths + >= 64 bytes payload so `DynHeader`
+    //    hits its 8-byte refill path (`in_pos + 8 <= input.len()`).
+    let mut rich = Vec::with_capacity(8192);
+    for i in 0..8192usize {
+        rich.push(((i * 29) ^ (i >> 4)) as u8);
+    }
+    let gz = deflate_rs::gzip_compress(&rich, 6).unwrap();
+    let mut gz_pad = gz.clone();
+    gz_pad.extend(core::iter::repeat_n(0u8, 64));
+    let mut dec_rich = vec![0u8; rich.len()];
+    let used = ld.gzip_decompress(&gz, &mut dec_rich).unwrap();
+    assert_eq!(used, rich.len());
+    assert_eq!(dec_rich, rich);
+    let _ = MAX_BITS;
+}
+
+#[test]
+fn test_libdeflate_edge_paths_overflow_tail_and_fast_copy() {
+    use deflate_rs::{DeflateError, LibdeflateCompressor, LibdeflateDecompressor, zlib_compress};
+
+    // 1. Trigger `FastBitWriter::overflow` across levels and container formats.
+    let mut text = Vec::with_capacity(48_000);
+    for i in 0..48_000usize {
+        let pat = b"the quick brown fox jumps over the lazy dog; 0123456789abcdef\n";
+        text.push(pat[(i + (i >> 9)) % pat.len()]);
+    }
+    let mut rand_data = Vec::with_capacity(48_000);
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    for _ in 0..48_000usize {
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        rand_data.push((x >> 32) as u8);
+    }
+    for &lvl in &[0i32, 1, 2, 4, 6, 9, 11] {
+        let mut comp = LibdeflateCompressor::new(lvl).unwrap();
+        let d_full = comp
+            .deflate_compress(&text, &mut vec![0u8; 64_000])
+            .unwrap();
+        let full = comp.zlib_compress(&text, &mut vec![0u8; 64_000]).unwrap();
+        let g_full = comp.gzip_compress(&text, &mut vec![0u8; 64_000]).unwrap();
+        for &cap in &[
+            0usize,
+            1,
+            7,
+            d_full / 4,
+            d_full / 2,
+            d_full.saturating_sub(1),
+        ] {
+            let mut small = vec![0u8; cap];
+            assert!(matches!(
+                comp.deflate_compress(&text, &mut small),
+                Err(DeflateError::OutputBufferTooSmall)
+            ));
+        }
+        for &cap in &[0usize, 1, 7, full / 4, full / 2, full.saturating_sub(1)] {
+            let mut small = vec![0u8; cap];
+            assert!(matches!(
+                comp.zlib_compress(&text, &mut small),
+                Err(DeflateError::OutputBufferTooSmall)
+            ));
+        }
+        for &cap in &[
+            0usize,
+            1,
+            7,
+            g_full / 4,
+            g_full / 2,
+            g_full.saturating_sub(1),
+        ] {
+            let mut small = vec![0u8; cap];
+            assert!(matches!(
+                comp.gzip_compress(&text, &mut small),
+                Err(DeflateError::OutputBufferTooSmall)
+            ));
+        }
+        let rfull = comp
+            .deflate_compress(&rand_data, &mut vec![0u8; 64_000])
+            .unwrap();
+        let mut rsmall = vec![0u8; rfull.saturating_sub(1)];
+        assert!(matches!(
+            comp.deflate_compress(&rand_data, &mut rsmall),
+            Err(DeflateError::OutputBufferTooSmall)
+        ));
+    }
+
+    // 2. Force distance-subtable (>9-bit distance code) + `dist == 1` RLE match in the
+    //    `decode_block_symbols_tail` region (last 250 bytes of output).
+    let mut tail_case = Vec::with_capacity(40_000);
+    let mut s = 0x1234_5678_9ABC_DEF0u64;
+    for _ in 0..24_000usize {
+        s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        tail_case.push((s >> 40) as u8);
+    }
+    // Many frequent short-distance matches so short distance codes get 3-5 bit codes.
+    for d in 1usize..=24 {
+        for _ in 0..60 {
+            let len_before = tail_case.len();
+            for j in 0..6 {
+                let b = tail_case[len_before - d + (j % d)];
+                tail_case.push(b);
+            }
+        }
+    }
+    // Emit one rare long-distance (~20_000) match + a dist=1 run right in the final 200 bytes.
+    let far_slice: [u8; 16] = tail_case[4_000..4_016].try_into().unwrap();
+    tail_case.extend_from_slice(&far_slice);
+    tail_case.extend(core::iter::repeat_n(0xAAu8, 64));
+    for i in 0..48usize {
+        tail_case.push((i as u8).wrapping_mul(3).wrapping_add(1));
+    }
+    let z = zlib_compress(&tail_case, 9).unwrap();
+    let mut ld = LibdeflateDecompressor::new();
+    let mut out = vec![0u8; tail_case.len()];
+    let got = ld.zlib_decompress(&z, &mut out).unwrap();
+    assert_eq!(got, tail_case.len());
+    assert_eq!(out, tail_case);
+    // Also test OutputBufferTooSmall during tail decoding:
+    let mut tiny_out = vec![0u8; tail_case.len() - 80];
+    assert!(matches!(
+        ld.zlib_decompress(&z, &mut tiny_out),
+        Err(DeflateError::OutputBufferTooSmall)
+    ));
+}
+
+#[test]
+fn test_libdeflate_all_levels_and_archetypes_coverage() {
+    use deflate_rs::{LibdeflateCompressor, LibdeflateDecompressor, zlib_decompress};
+
+    fn make_archetype(kind: usize, n: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(n);
+        let mut rng = 0x517C_C1B7_2722_0A95u64 ^ (kind as u64).wrapping_mul(0x9E37_79B9);
+        let mut next_u64 = || {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            rng
+        };
+        match kind {
+            // 0: incompressible flat random
+            0 => {
+                for _ in 0..n {
+                    out.push((next_u64() >> 32) as u8);
+                }
+            }
+            // 1: 3-byte RGB photo-raw (flat entropy, len-3 pixel repeats + noise)
+            1 => {
+                for i in 0..n {
+                    let px = i / 3;
+                    let ch = i % 3;
+                    let base = (((px / 64) * 19 + ch * 53) & 0xFF) as u8;
+                    let noise = ((next_u64() >> 58) as u8) & 7;
+                    out.push(base.wrapping_add(noise));
+                }
+            }
+            // 2: 16-bit strided LE gradient + jitter (NoLen3 / fast_delta)
+            2 => {
+                for i in 0..(n / 2) {
+                    let v = ((i * 5 + (i >> 8) * 17) as u16)
+                        .wrapping_add(((next_u64() >> 56) as u16) & 3);
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                while out.len() < n {
+                    out.push(0);
+                }
+            }
+            // 3: 16-bit noisy elevation DEM (NoLen3 + flat)
+            3 => {
+                for i in 0..(n / 2) {
+                    let v =
+                        (((i / 32) * 11) as u16).wrapping_add(((next_u64() >> 50) as u16) & 0x1FF);
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                while out.len() < n {
+                    out.push(0);
+                }
+            }
+            // 4: 4-byte float planar strided (AllowLen3/NoLen3 + stride 4)
+            4 => {
+                for i in 0..(n / 4) {
+                    let f = 0x3F80_0000u32.wrapping_add(((i & 0xFFF) as u32) << 11)
+                        ^ ((next_u64() as u32) & 0x3F);
+                    out.extend_from_slice(&f.to_le_bytes());
+                }
+                while out.len() < n {
+                    out.push(0x3F);
+                }
+            }
+            // 5: quantized smooth waves (skewed + dense_ema >= 88)
+            5 => {
+                for i in 0..n {
+                    let b = (((i / 12) + ((i >> 10) * 3)) & 0x1F) as u8;
+                    out.push(b);
+                }
+            }
+            // 6: UI/art8 with dominant zero byte, RLE runs, and sharp 4/8-byte repeats
+            6 => {
+                while out.len() < n {
+                    let r = (next_u64() >> 48) as usize;
+                    if r.is_multiple_of(5) {
+                        out.extend(core::iter::repeat_n(0u8, 40.min(n - out.len())));
+                    } else if r % 5 == 1 {
+                        let pat = [(r & 0x7F) as u8, 0xFF, 0x10, 0x20];
+                        for &b in &pat {
+                            if out.len() < n {
+                                out.push(b);
+                            }
+                        }
+                    } else {
+                        out.push(((r >> 4) & 3) as u8);
+                    }
+                }
+            }
+            // 7: repetitive ASCII code/prose (`match_ema >= 176..224`)
+            7 => {
+                let dict = [
+                    b"fn compress_block(input: &[u8], out: &mut [u8]) -> usize {\n".as_slice(),
+                    b"    let mut acc = 0usize;\n".as_slice(),
+                    b"    for &byte in input { acc = acc.wrapping_add(usize::from(byte)); }\n"
+                        .as_slice(),
+                    b"    acc\n}\n".as_slice(),
+                ];
+                let mut k = 0usize;
+                while out.len() < n {
+                    let s = dict[(k ^ (k >> 3)) % dict.len()];
+                    let take = s.len().min(n - out.len());
+                    out.extend_from_slice(&s[..take]);
+                    k += 1;
+                }
+            }
+            // 8: heterogeneous multi-segment + 258-byte tail splice test
+            _ => {
+                let seg = (n / 8).max(1);
+                for s_idx in 0..8usize {
+                    let sub_kind = s_idx % 8;
+                    let sub = make_archetype(sub_kind, seg.min(n - out.len()));
+                    out.extend_from_slice(&sub);
+                }
+                while out.len() < n {
+                    out.push(0x20);
+                }
+            }
+        }
+        out
+    }
+
+    let mut ld = LibdeflateDecompressor::new();
+    // 1. Exercise L1 across all 9 archetypes at 290 KB (exceeds REBASE_STEP_L1 = 262_144).
+    let mut comp1 = LibdeflateCompressor::new(1).unwrap();
+    let mut cbuf = vec![0u8; 400_000];
+    let mut dbuf = vec![0u8; 320_000];
+    for kind in 0..9usize {
+        let data = make_archetype(kind, 290_000);
+        let zlen = comp1.zlib_compress(&data, &mut cbuf).unwrap();
+        let dlen = ld.zlib_decompress(&cbuf[..zlen], &mut dbuf).unwrap();
+        assert_eq!(dlen, data.len(), "L1 kind={kind} len mismatch");
+        assert_eq!(&dbuf[..dlen], &data[..], "L1 kind={kind} byte mismatch");
+    }
+
+    // 2. Exercise L2..=L9 across all 9 archetypes (145 KB on L2/L5/L7/L9 for rebase, 48 KB on L3/L4/L6/L8).
+    for &lvl in &[2i32, 3, 4, 5, 6, 7, 8, 9] {
+        let mut comp = LibdeflateCompressor::new(lvl).unwrap();
+        let sz = if matches!(lvl, 2 | 5 | 7 | 9) {
+            145_000
+        } else {
+            48_000
+        };
+        for kind in 0..9usize {
+            let data = make_archetype(kind, sz);
+            let zlen = comp.zlib_compress(&data, &mut cbuf).unwrap();
+            let dlen = ld.zlib_decompress(&cbuf[..zlen], &mut dbuf).unwrap();
+            assert_eq!(dlen, data.len(), "L{lvl} kind={kind} len mismatch");
+            assert_eq!(&dbuf[..dlen], &data[..], "L{lvl} kind={kind} byte mismatch");
+        }
+    }
+
+    // 3. Exercise L10..=L12 across skewed, non-skewed, NoLen3, multi-pass DP, and BT tail-258 splice.
+    let mut tail_bt = make_archetype(7, 68_000);
+    // Keep all matches within MAX_WINDOW_SIZE (32_768) and inside `fast_span_limit` (< t_end - 300) so
+    // `bt_collect_matches` visits `l >= MAX_MATCH` splice, `l == best_l >= max_l` break, and `nice` splice.
+    let block258: Vec<u8> = (0..258usize).map(|i| ((i * 13 + 7) & 0x7F) as u8).collect();
+    let t_end = tail_bt.len();
+    tail_bt[t_end - 25_000..t_end - 25_000 + 258].copy_from_slice(&block258);
+    tail_bt[t_end - 15_000..t_end - 15_000 + 258].copy_from_slice(&block258);
+    tail_bt[t_end - 5_000..t_end - 5_000 + 258].copy_from_slice(&block258);
+    tail_bt[t_end - 20_000..t_end - 20_000 + 258].copy_from_slice(&block258);
+    tail_bt[t_end - 12_000..t_end - 12_000 + 40].copy_from_slice(&block258[..40]);
+    tail_bt[t_end - 12_000 + 40] = 0; // w[cand + l] < w[pos + l]
+    tail_bt[t_end - 4_000..t_end - 4_000 + 40].copy_from_slice(&block258[..40]);
+    tail_bt[t_end - 4_000 + 40] = 250; // w[cand + l] > w[pos + l]
+    // Place exact 258B copy at `t_end - 258..t_end` so `bt_collect_matches` tail loop hits `l >= MAX_MATCH`.
+    tail_bt[t_end - 258..t_end].copy_from_slice(&block258);
+    // Also place a 90B match starting at `t_end - 290` against `t_end - 25_000` so `L10` (`nice = 64`)
+    // sets `skip_left > 0` into the final `<= 258 B` tail (`bt_collect_matches` tail `skip_left > 0`).
+    let m90: Vec<u8> = (0..90usize)
+        .map(|i| ((i * 29 + 3) ^ (i >> 2)) as u8)
+        .collect();
+    tail_bt[t_end - 22_000..t_end - 22_000 + 90].copy_from_slice(&m90);
+    tail_bt[t_end - 290..t_end - 200].copy_from_slice(&m90);
+
+    for &lvl in &[10i32, 11, 12] {
+        let mut comp = LibdeflateCompressor::new(lvl).unwrap();
+        for data in [
+            make_archetype(1, 68_000),
+            make_archetype(5, 68_000),
+            make_archetype(6, 68_000),
+            make_archetype(7, 68_000),
+            make_archetype(3, 68_000),
+            tail_bt.clone(),
+        ] {
+            let zlen = comp.zlib_compress(&data, &mut cbuf).unwrap();
+            let dlen = ld.zlib_decompress(&cbuf[..zlen], &mut dbuf).unwrap();
+            assert_eq!(dlen, data.len(), "L{lvl} len mismatch");
+            assert_eq!(&dbuf[..dlen], &data[..], "L{lvl} byte mismatch");
+            let v = zlib_decompress(&cbuf[..zlen]).unwrap();
+            assert_eq!(v, data);
+        }
+    }
+}
+
+#[test]
+fn test_l1_modes_and_greedy_tail_paths_coverage() {
+    use deflate_rs::libdeflate::{LibdeflateCompressor, LibdeflateDecompressor};
+    use deflate_rs::zlib_decompress;
+
+    let roundtrip =
+        |comp: &mut LibdeflateCompressor, ld: &mut LibdeflateDecompressor, data: &[u8]| {
+            let bound = LibdeflateCompressor::zlib_bound(data.len());
+            let mut cbuf = vec![0u8; bound];
+            let mut dbuf = vec![0u8; data.len() + 64];
+            let zlen = comp.zlib_compress(data, &mut cbuf).unwrap();
+            let dlen = ld.zlib_decompress(&cbuf[..zlen], &mut dbuf).unwrap();
+            assert_eq!(&dbuf[..dlen], data);
+            assert_eq!(zlib_decompress(&cbuf[..zlen]).unwrap(), data);
+        };
+
+    let mut comp = LibdeflateCompressor::new(1).unwrap();
+    let mut ld = LibdeflateDecompressor::new();
+
+    // 1. MODE = 2 (`distinct > 24` and `max_c >= 55%` across >2 chunks of 131_072 B),
+    // mixing short matches (len 4..7), long matches, far 4B matches, long literal gaps,
+    // and incompressible tail bytes.
+    let mut mode2 = vec![0u8; 280_000];
+    let mut x = 0x1357_9BDFu32;
+    let mut i = 0usize;
+    while i < mode2.len() {
+        // Long incompressible literal gap (> 96 non-matching bytes) twice per chunk.
+        if (i % 65_536) < 160 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            mode2[i] = 1 + (x % 60) as u8;
+            i += 1;
+            continue;
+        }
+        // ~60% dominant 0x00, ~40% structured >24 distinct symbols with short/long matches.
+        if (i % 10) < 6 {
+            mode2[i] = 0x00;
+        } else {
+            mode2[i] = 1 + ((i / 10 + (i % 40)) % 48) as u8;
+        }
+        i += 1;
+    }
+    // Inject explicit 5-byte matches (far > 4KB and near) + RLE + tail matches.
+    let pat5 = [31u8, 32, 33, 34, 35];
+    mode2[1_000..1_005].copy_from_slice(&pat5);
+    mode2[8_000..8_005].copy_from_slice(&pat5);
+    mode2[135_000..135_005].copy_from_slice(&pat5);
+    mode2[265_000..265_005].copy_from_slice(&pat5);
+    // Incompressible tail > 40 bytes at end of last chunk so MODE=2 tail search runs.
+    for (k, b) in mode2[279_930..].iter_mut().enumerate() {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        *b = 10 + ((x as usize + k) % 45) as u8;
+    }
+    mode2[279_900..279_906].copy_from_slice(&[7, 8, 9, 10, 11, 12]);
+    mode2[279_950..279_956].copy_from_slice(&[7, 8, 9, 10, 11, 12]);
+    roundtrip(&mut comp, &mut ld, &mode2);
+
+    // 2. MODE = 4 (`distinct > 96`, `max_c in [40%, 55%)`, `near_zero >= 50%`),
+    // targeting ~45% 0x00 + ~12% in 1..=16 + ~43% across 17..=239 across >2 chunks.
+    let mut mode4 = vec![0u8; 280_000];
+    let mut y = 0x2468_ACE1u32;
+    for (idx, b) in mode4.iter_mut().enumerate() {
+        let slot = idx % 20;
+        *b = if slot < 9 {
+            0x00 // 45% peak
+        } else if slot < 12 {
+            1 + ((idx / 20) % 15) as u8 // 15% near-zero => total near_zero = 60% >= 50%
+        } else {
+            y ^= y << 13;
+            y ^= y >> 17;
+            y ^= y << 5;
+            17 + (y % 200) as u8 // > 96 distinct symbols
+        };
+    }
+    // Repeating patterns + near-end tail matches
+    for base in [2_000usize, 14_000, 140_000, 270_000, 279_940] {
+        mode4[base..base + 12].copy_from_slice(b"M4PAT_123456");
+    }
+    roundtrip(&mut comp, &mut ld, &mode4);
+
+    // 3. MODE = 1 (`280 KB`) and MODE = 3 (`280 KB`) multi-chunk + tail + matches + literal gaps.
+    let mut mode3 = vec![0u8; 280_000];
+    for (idx, b) in mode3.iter_mut().enumerate() {
+        *b = if idx % 2 == 0 {
+            0x00
+        } else if (idx % 200) < 40 {
+            ((idx / 2) % 18 + 1) as u8
+        } else {
+            ((idx % 12) + 1) as u8
+        };
+    }
+    mode3[279_920..279_928].copy_from_slice(&[3, 4, 5, 6, 7, 8, 9, 10]);
+    mode3[279_960..279_968].copy_from_slice(&[3, 4, 5, 6, 7, 8, 9, 10]);
+    roundtrip(&mut comp, &mut ld, &mode3);
+}
+
+#[test]
+fn test_lazy_ht_and_hc_skew_nolen3_fast_delta_and_tails() {
+    use deflate_rs::libdeflate::{LibdeflateCompressor, LibdeflateDecompressor};
+    use deflate_rs::zlib_decompress;
+
+    let mut ld = LibdeflateDecompressor::new();
+    let mut check_rt = |lvl: i32, data: &[u8]| {
+        let mut comp = LibdeflateCompressor::new(lvl).unwrap();
+        let mut cbuf = vec![0u8; LibdeflateCompressor::zlib_bound(data.len())];
+        let mut dbuf = vec![0u8; data.len() + 64];
+        let zlen = comp.zlib_compress(data, &mut cbuf).unwrap();
+        let dlen = ld.zlib_decompress(&cbuf[..zlen], &mut dbuf).unwrap();
+        assert_eq!(&dbuf[..dlen], data, "level {lvl}");
+        assert_eq!(zlib_decompress(&cbuf[..zlen]).unwrap(), data);
+    };
+
+    // A. LazyHt (`div > 800 && nseqs >= 12_000` -> large block split arm):
+    // 88 KB alphabet [0..48] + 88 KB alphabet [160..220], alternating 6-byte copies & gaps.
+    let mut split_big = vec![0u8; 180_000];
+    let mut rng = 0xCAFE_BABEu32;
+    for (idx, b) in split_big.iter_mut().enumerate() {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        let in_match = (idx % 12) < 6;
+        if idx < 90_000 {
+            *b = if in_match {
+                (idx % 6) as u8
+            } else {
+                (rng % 48) as u8
+            };
+        } else {
+            *b = if in_match {
+                160 + (idx % 6) as u8
+            } else {
+                160 + (rng % 60) as u8
+            };
+        }
+    }
+    check_rt(3, &split_big);
+    check_rt(4, &split_big);
+
+    // B. NoLen3 + HasSkew (`L5..L9`): alternate `0x00` on even indices (`50%` dominant => HasSkew)
+    // with random `1..=255` on odd indices (`d_even=1 <= 56`, `d_odd >= 4*d_even` => `NoLen3`)!
+    // Inject explicit 4..9B matches starting with `0x00` at near and far (>4KB, >16KB) distances.
+    let mut skew_nolen3 = vec![0u8; 72_000];
+    let mut s = 0x9E37_79B9u32;
+    for (idx, b) in skew_nolen3.iter_mut().enumerate() {
+        if idx % 2 == 0 {
+            *b = 0x00;
+        } else {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            *b = 1 + (s % 255) as u8;
+        }
+    }
+    let n = skew_nolen3.len();
+    let m9 = [0x00, 11, 22, 33, 44, 55, 66, 77, 88];
+    let m5 = [0x00, 91, 92, 93, 94];
+    let m4 = [0x00, 141, 142, 143];
+    // Distant copy (> 16KB) and medium copy (> 4KB) + close copy for `dom_suppress` `!allow_len3`.
+    skew_nolen3[8_000..8_005].copy_from_slice(&m5);
+    skew_nolen3[10_000..10_009].copy_from_slice(&m9);
+    skew_nolen3[26_000..26_005].copy_from_slice(&m5);
+    skew_nolen3[40_000..40_004].copy_from_slice(&m4);
+    skew_nolen3[46_000..46_004].copy_from_slice(&m4);
+    skew_nolen3[n - 34_000..n - 34_000 + 9].copy_from_slice(&m9);
+    for lvl in 2..=9 {
+        check_rt(lvl, &skew_nolen3);
+    }
+
+    // C. `fast_delta_hc` (`!allow_len3 && !skewed && far4_max == 2048 < MAX_WINDOW_SIZE`),
+    // plus `choose_match_min_length` L1251 (`max_search_depth <= 2`) & L1267 (`distinct 52`):
+    // Restrict values to `0..=16` (`17 <= 48` distinct, `100% >= 95%` near_zero, ~6% peak < 25%)
+    // so `far4_max = 2048` on BOTH `L2..4` (`LazyHt` tail L5451..5454) and `L5..9` (`fast_delta_hc`).
+    let mut delta_small = vec![0u8; 70_000];
+    let mut d = 0x55AA_3311u32;
+    for b in &mut delta_small {
+        d ^= d << 13;
+        d ^= d >> 17;
+        d ^= d << 5;
+        *b = (d % 17) as u8;
+    }
+    // Inject near 5B matches and far (>1024 / >8192) 4B/5B matches inside span & tail.
+    let dn = delta_small.len();
+    delta_small[10_000..10_005].copy_from_slice(&[0, 5, 10, 15, 3]);
+    delta_small[12_500..12_504].copy_from_slice(&[0, 5, 10, 15]);
+    delta_small[dn - 12_000..dn - 12_000 + 5].copy_from_slice(&[1, 6, 11, 16, 2]);
+    delta_small[dn - 3_000..dn - 3_000 + 4].copy_from_slice(&[1, 6, 11, 16]);
+    delta_small[dn - 2_000..dn - 2_000 + 5].copy_from_slice(&[2, 7, 12, 4, 9]);
+    delta_small[dn - 180..dn - 180 + 4].copy_from_slice(&[1, 6, 11, 16]); // dist > 1024 in tail
+    delta_small[dn - 90..dn - 90 + 5].copy_from_slice(&[1, 6, 11, 16, 2]); // dist > 8192 in tail
+    for &lvl in &[2, 3, 4, 5, 6, 7, 8, 9] {
+        check_rt(lvl, &delta_small);
+    }
+
+    // Exercise `choose_match_min_length` L1251 (L2, distinct=12, near_zero>=95%, peak ~40% in [33%,50%))
+    // and L1267 (distinct=50, near_zero>=90%, peak<33%, not satisfying <=48/95%).
+    let mut cml_1251 = vec![0u8; 4_000];
+    for (idx, b) in cml_1251.iter_mut().enumerate() {
+        *b = if (idx % 5) < 2 {
+            0
+        } else {
+            (1 + (idx % 11)) as u8
+        };
+    }
+    check_rt(2, &cml_1251);
+    let mut cml_1267 = vec![0u8; 4_000];
+    for (idx, b) in cml_1267.iter_mut().enumerate() {
+        *b = if (idx % 10) == 0 {
+            40 + ((idx / 10) % 20) as u8 // 10% non-near-zero pushing distinct to 52 > 48
+        } else {
+            (idx % 32) as u8 // 90% in 0..=15 & 240..=255 -> 32? Wait: make it 0..=15 & 240..=255:
+        };
+        if (idx % 10) != 0 {
+            let v = idx % 32;
+            *b = if v < 16 {
+                v as u8
+            } else {
+                (240 + (v - 16)) as u8
+            };
+        }
+    }
+    check_rt(6, &cml_1267);
+
+    // Sweep chunk sizes near span_end boundary (`end - 266`) preceded by a match-rich compressible
+    // zone (`misses == 0`) so `prev_len = 4` is deferred across `fast_limit` into `tokenize_lazy_ht_tail`
+    // and `tokenize_lazy_hc_tail` (`have_prev && !lazy_win_better`), plus `extend_match_fast4_slim` `< 12`.
+    for extra in 0..16usize {
+        let sz = 16_000 + extra;
+        let mut tbuf = vec![0u8; sz];
+        // Dense structured 0..255 records keep misses == 0 and flat_entropy == true (`distinct >= 160`, max_c < 10%)
+        for (idx, b) in tbuf.iter_mut().enumerate() {
+            *b = ((idx * 37) ^ (idx >> 5)) as u8;
+        }
+        // Plant repeating 16B blocks up to `sz - 270` so `eff_lazy > 4`, then 4B match at `sz - 270..sz - 266`
+        // followed by unique random bytes from `sz - 266` onward (except a 5B match at `sz - 8..sz - 3`).
+        for off in (2_000..sz - 270).step_by(32) {
+            tbuf.copy_within(off - 512..off - 512 + 16, off);
+        }
+        let mut r = 0x1234_ABCDu32.wrapping_add(extra as u32 * 97);
+        for b in &mut tbuf[sz - 266..] {
+            r ^= r << 13;
+            r ^= r >> 17;
+            r ^= r << 5;
+            *b = (r & 0xFF) as u8;
+        }
+        tbuf[4_000..4_004].copy_from_slice(b"TAIL");
+        tbuf[sz - 270..sz - 266].copy_from_slice(b"TAIL");
+        tbuf[4_200..4_204].copy_from_slice(b"TAIL");
+        tbuf[sz - 267..sz - 263].copy_from_slice(b"TAIL");
+        // Match in last 8 bytes (`limit < 12`) to hit `extend_match_fast4_slim` `< 12` tail:
+        tbuf[sz - 1_500..sz - 1_495].copy_from_slice(b"SLIM5");
+        tbuf[sz - 8..sz - 3].copy_from_slice(b"SLIM5");
+        check_rt(2, &tbuf);
+        check_rt(3, &tbuf);
+        check_rt(4, &tbuf);
+        check_rt(6, &tbuf);
+        check_rt(7, &tbuf);
+    }
+
+    // Also test flat_entropy (`distinct >= 160`, `max_c < 10%`) + `WithLen3` compressible 24KB stream on L2/L4/L7:
+    let mut flat_comp = vec![0u8; 24_000];
+    for (idx, b) in flat_comp.iter_mut().enumerate() {
+        *b = (idx % 256) as u8;
+    }
+    check_rt(2, &flat_comp);
+    check_rt(4, &flat_comp);
+    check_rt(7, &flat_comp);
+
+    // D. Trigger L11..12 `bt_collect_span` `skip_left > 0` prefix divergence (`cw[m] < pw[m]` and `>`):
+    let mut bt_big = vec![0u8; 180_000];
+    let mut z = 0xF00D_1234u32;
+    for b in &mut bt_big {
+        z ^= z << 13;
+        z ^= z >> 17;
+        z ^= z << 5;
+        *b = (z & 0xFF) as u8;
+    }
+    // Insert 24-byte matches every 700 bytes, with random interiors on first occurrences.
+    for pos in (1_000..179_000).step_by(700) {
+        if pos > 10_000 {
+            let src = pos - 6_300;
+            bt_big.copy_within(src..src + 24, pos);
+        }
+    }
+    check_rt(11, &bt_big);
+    check_rt(12, &bt_big);
+}
+
+#[test]
+fn test_dyn_cl_refill_19syms_copy_match_full_rle_and_streaming_cl_err() {
+    use deflate_rs::inflate::InflateEngine;
+    use deflate_rs::libdeflate::LibdeflateDecompressor;
+
+    struct BitWriter(Vec<u8>, u64, u32);
+    impl BitWriter {
+        fn push(&mut self, v: u64, n: u32) {
+            self.1 |= v << self.2;
+            self.2 += n;
+            while self.2 >= 8 {
+                self.0.push((self.1 & 0xFF) as u8);
+                self.1 >>= 8;
+                self.2 -= 8;
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.2 > 0 {
+                self.0.push((self.1 & 0xFF) as u8);
+            }
+            self.0
+        }
+    }
+    let rev = |code: u32, len: u32| -> u64 {
+        let mut r = 0u64;
+        for i in 0..len {
+            if (code >> (len - 1 - i)) & 1 != 0 {
+                r |= 1u64 << i;
+            }
+        }
+        r
+    };
+
+    // 1. Dynamic CL loop 8B refill (`bits == 2 < 3` on 19th CL symbol with `>= 8` bytes remaining):
+    // Start with a non-final fixed block whose EOB ends at 17 bits written (`bits_left = 7`),
+    // so after reading dynamic `3 + 5 + 5 + 4 = 17` bits, `bits` is `(7 - 1) ?` -> adjust literals:
+    // Actually: fixed block header (3) + EOB (7) = 10 bits => in next byte 2 bits used (6 left).
+    // Next dynamic block reads 17 bits -> `6 - 17` across refilled u64 leaves `bits % 8 == 0` when starting
+    // the 17 bits from `bits == 1` (`24` -> wait: `7` mod 8 remaining -> `7 + 56 - 17 = 46`, not 56)!
+    // Wait: we want `(bits_at_dyn_cl_start) % 8 == 0`! After `ensure_hdr_bits(..., 17)` at start of dyn
+    // block + `17` bits consumed, `(initial_rem - 17) % 8 == 0` <=> `initial_rem % 8 == 1`!
+    // In fixed Huffman: literal `'A'` (65) = 8 bits! Header (3) + `'A'` (8) + EOB (7) = 18 bits ->
+    // 2 full bytes + 2 bits used => `6` bits left (`initial_rem % 8 == 6`). To get `initial_rem % 8 == 1`,
+    // emit 7 bits total before dynamic block, or 3 + 8*k + 12 (literal 200 is 9 bits!) + 7 = 31 bits =>
+    // 3 bytes + 7 bits used => **`initial_rem % 8 == 1`**!!
+    // Check: dyn block at bit 31: byte 3 has 1 bit left (`bits` starts 1, ensures >=17 => reads bytes 4..=6 =>
+    // `bits = 25`, reads 17 bits => `bits = 8` (`8 % 8 == 0`!), then `if bits < 57` refills 6 bytes => `bits = 56`!
+    // Then 19 CL symbols consume 19 * 3 = 57 bits, so 19th symbol sees `bits == 2 < 3`!
+    let mut bw = BitWriter(Vec::new(), 0, 0);
+    // Block 1 (bfinal=0, fixed): lit 200 (9 bits: code 0x190 + 56 = 0x1C8) + EOB (7 bits: 0) -> 3+9+7 = 19? Wait:
+    // 3 + 9 + 7 = 19 bits = 2*8 + 3 (5 bits left). Add 1x 8-bit lit + 1x 9-bit lit? 3 + 9 + 9 + 7 = 28 (4 left).
+    // Need total % 8 == 7 => 3 + 9*3 + 7 = 37 bits (3 left); 3 + 9*2 + 8*2 + 7 = 44 (4 left);
+    // Wait: 3 + 9*k + 7 = 10 + 9k. `10 + 9k == 7 (mod 8)` => `k == 5 (mod 8)` => `10 + 45 = 55 bits = 6*8 + 7` (1 bit left!).
+    bw.push(0b010, 3); // bfinal=0, btype=01 (fixed)
+    for _ in 0..5 {
+        bw.push(rev(0b1_1001_0000, 9), 9); // sym 144 (9 bits)
+    }
+    bw.push(0, 7); // EOB -> total 55 bits, 1 bit left in byte 6!
+    // Block 2 (bfinal=1, dynamic): hlit=257 (0), hdist=1 (0), hclen=19 (15)
+    bw.push(0b101, 3); // bfinal=1, btype=10 (dynamic)
+    bw.push(0, 5); // HLIT - 257 = 0
+    bw.push(0, 5); // HDIST - 1 = 0
+    bw.push(15, 4); // HCLEN - 4 = 15 (=> hclen = 19)
+    // CL lengths for CL_ORDER[0..19] = [16,17,18,0, 8,7,9,6, 10,5,11,4, 12,3,13,2, 14,1,15]:
+    // Give code length 1 to CL=17, CL=16 -> Wait: valid complete CL code: two syms len 1 (`17`, `2`)
+    // plus rest 0? Let's give CL syms [17, 16, 0, 1] or simple: CL[0]=1 (`16`), CL[3]=1 (`0`)? No, lit 0..256:
+    // Use 4 CL symbols of length 2: syms `18` (`CL_ORDER[2]=18`), `17` (`CL_ORDER[1]=17`), `8` (`CL_ORDER[4]=8`), `1` (`CL_ORDER[17]=1`).
+    // Wait: let CL len=2 for positions `2, 4, 17, 18` (`18`, `8`, `1`, `15`) — complete code (4 * 2^-2 = 1)!
+    for idx in 0..19usize {
+        let len = if matches!(idx, 2 | 4 | 17 | 18) { 2 } else { 0 };
+        bw.push(len, 3);
+    }
+    // Canonical CL codes of len 2 in sym order [1, 8, 15, 18]: 00 (sym1), 01 (sym8), 10 (sym15), 11 (sym18).
+    // Encode 257 litlen lengths: 256x len=8 (repeated via 18+18 -> 138+118 zeros), plus 1x len=8 for EOB, NO:
+    // Let's encode 256 zeros? No, lit=0..255 + EOB(256) need a valid Huffman code: give sym 65 ('A') len 1, sym 256 (EOB) len 1!
+    // Litlen[0..258]: 0..65 (65 zeros via sym18(11) + extra(54=65-11)), sym 65 = len 1 (sym1), 66..256 (190 zeros via 138+52), EOB(256) = len 1 (sym1), Dist[0] = len 1 (sym1).
+    bw.push(rev(0b11, 2), 2); // sym 18
+    bw.push(54, 7); // 11 + 54 = 65 zeros
+    bw.push(rev(0b00, 2), 2); // sym 1 => lit 65 len=1
+    bw.push(rev(0b11, 2), 2); // sym 18
+    bw.push(138 - 11, 7); // 138 zeros (66..204)
+    bw.push(rev(0b11, 2), 2); // sym 18
+    bw.push(52 - 11, 7); // 52 zeros (204..256)
+    bw.push(rev(0b00, 2), 2); // sym 1 => EOB len=1
+    bw.push(rev(0b00, 2), 2); // sym 1 => dist 0 len=1
+    // Codes: sym 65 = 0, sym 256 (EOB) = 1. Emit 64x 'A' so >= 8 compressed bytes remain during CL loop!
+    for _ in 0..80 {
+        bw.push(0, 1);
+    }
+    bw.push(1, 1); // EOB
+    let stream = bw.finish();
+    let mut ld = LibdeflateDecompressor::new();
+    let mut out = vec![0u8; 256];
+    let n = ld.deflate_decompress(&stream, &mut out).unwrap();
+    assert_eq!(n, 85);
+    assert_eq!(&out[..5], &[144u8; 5]);
+    assert_eq!(&out[5..n], &[b'A'; 80]);
+
+    // 2. `copy_match_full` `dist == 1` (`mlen > 32`) inside tail (< 8 input bytes remaining):
+    // Fixed Huffman block: 3b header + 8b lit 'B' + 7b len 50 (sym 275 = len 43..50: 8 bits code `0010011`?
+    // Actually use sym 277 = base 59, 3 extra bits: fixed len 8! Code = `0010101` (277-256=21 -> 0b0010101 in 7b) +
+    // wait: syms 256..279 are 7 bits (`0000000`..`0010111`). Sym 276 = 256+20 = base 51, 3 extra bits! + dist 1 (5b 0) + EOB (7b 0) =
+    // 3 + 8 + 7 + 3 + 5 + 7 = 33 bits = 5 bytes total (< 8 bytes in whole stream => fast loop skipped, tail executes!).
+    let mut bw2 = BitWriter(Vec::new(), 0, 0);
+    bw2.push(0b011, 3); // bfinal=1, fixed
+    bw2.push(rev(0x30 + u32::from(b'B'), 8), 8); // lit 'B'
+    bw2.push(rev(276 - 256, 7), 7); // sym 276 (base 59, 3 extra bits)
+    bw2.push(0, 3); // len = 59 > 32
+    bw2.push(0, 5); // dist = 1
+    bw2.push(0, 7); // EOB
+    let rle_tail = bw2.finish();
+    assert!(rle_tail.len() < 8);
+    let mut rle_out = vec![0u8; 128];
+    let rn = ld.deflate_decompress(&rle_tail, &mut rle_out).unwrap();
+    assert_eq!(rn, 60);
+    assert_eq!(&rle_out[..rn], &[b'B'; 60]);
+
+    // 3. `inflate.rs:665..667`: byte-by-byte streaming into corrupt CL repeat overflow.
+    let mut bw3 = BitWriter(Vec::new(), 0, 0);
+    bw3.push(0b101, 3);
+    bw3.push(0, 5);
+    bw3.push(0, 5);
+    bw3.push(0, 4); // hclen = 4
+    // CL_ORDER[0..4] = [16, 17, 18, 0] -> set len=2 on all 4 -> codes 00, 01, 10, 11 for syms 0, 16, 17, 18!
+    for _ in 0..4 {
+        bw3.push(2, 3);
+    }
+    bw3.push(rev(0b11, 2), 2); // sym 18
+    bw3.push(127, 7); // repeat 138 zeros
+    bw3.push(rev(0b11, 2), 2); // sym 18 again
+    bw3.push(127, 7); // repeat 138 -> total 276 > 258 (overflows!)
+    let bad = bw3.finish();
+    let mut eng = InflateEngine::new(15).unwrap();
+    let mut tmp = [0u8; 256];
+    let mut got_err = None;
+    for byte in bad.chunks(1) {
+        match eng.decompress(byte, &mut tmp) {
+            Ok(_) => {}
+            Err(e) => {
+                got_err = Some(e);
+                break;
+            }
+        }
+    }
+    assert!(got_err.is_some());
+
+    // 4. `libdeflate.rs:7447` (`try_read_fast_dist` invalid subtable entry `0xC000_0000` in tail)
+    // and `d_lut` error.
+    // Build a COMPLETE dynamic distance tree (`dist[0]=1, 1=2..8=9, dist[9]=10, dist[30]=10`, Kraft=1.0),
+    // where `dist[30]` (`0xC000_0000`) sits in >9-bit subtable slot `0x3FF`, then read it in tail (< 8B remaining).
+    let mut bw5 = BitWriter(Vec::new(), 0, 0);
+    bw5.push(0b101, 3);
+    bw5.push(1, 5); // hlit=258 (0..=257)
+    bw5.push(30, 5); // hdist=31 (0..=30, includes invalid dist 30!)
+    bw5.push(15, 4); // hclen=19
+    // CL syms needed: 0(0), 1(1), 2(2), 3(3), 4(4), 5(5), 6(6), 7(7), 8(8), 9(9), 10(10), 18(18)?
+    // Wait: use 12 CL codes (`4` len-3 + `8` len-4? No: 16 codes of len 4: all 0..10 + 17 + 18 in indices! Simplest: 16 CL syms of len 4!).
+    // CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    // Give len=4 to the 16 indices excluding 11(4? wait), we need syms 0..=10 AND 17, 18 (`13` syms) -> give len=4 to indices:
+    // 0(16),1(17),2(18),3(0),4(8),5(7),6(9),7(6),8(10),9(5),11(4),13(3),15(2),16(14),17(1),18(15) = 16 syms!
+    for idx in 0..19usize {
+        let l = if matches!(idx, 10 | 12 | 14) { 0 } else { 4 };
+        bw5.push(l, 3);
+    }
+    // Canonical codes of len 4 for syms [0,1,2,3,4,5,6,7,8,9,10,14,15,16,17,18] are 0..=15!
+    // Litlen[0..258]: 0..65 (65x len0 via sym18=15 + 54), 65(len2 via sym2=2), 66..256 (190 zeros via sym18=15 +127, sym18 +41),
+    // 256 (len2 via sym2=2), 257 (len1 via sym1=1).
+    bw5.push(rev(15, 4), 4);
+    bw5.push(54, 7);
+    bw5.push(rev(2, 4), 4); // lit 65 len=2
+    bw5.push(rev(15, 4), 4);
+    bw5.push(138 - 11, 7);
+    bw5.push(rev(15, 4), 4);
+    bw5.push(52 - 11, 7);
+    bw5.push(rev(2, 4), 4); // EOB len=2
+    bw5.push(rev(1, 4), 4); // match 257 len=1
+    // Dist[0..31]: dist 0..=9 have lens 1..=10 (syms 1..=10 -> CL codes 1..=10),
+    // dist 10..=29 (20 zeros via sym18=15 + 9), dist 30 has len 10 (sym 10 -> CL code 10).
+    for cl_s in 1..=10u32 {
+        bw5.push(rev(cl_s, 4), 4);
+    }
+    bw5.push(rev(15, 4), 4);
+    bw5.push(20 - 11, 7);
+    bw5.push(rev(10, 4), 4); // dist 30 len=10 -> code 0b1111111111 = 0x3FF!
+    // Emit 0..=7 'A' literals (2b each) to sweep initial `*bits` phase > 9 in tail, then match 257 (code `0`), dist 30 (`0x3FF`).
+    let mut bw5_hdr = BitWriter(Vec::new(), 0, 0);
+    std::mem::swap(&mut bw5_hdr.0, &mut bw5.0);
+    bw5_hdr.1 = bw5.1;
+    bw5_hdr.2 = bw5.2;
+    for lits in [1usize, 2, 3, 4, 24, 25, 26, 27] {
+        let mut bw_p = BitWriter(bw5_hdr.0.clone(), bw5_hdr.1, bw5_hdr.2);
+        for _ in 0..lits {
+            bw_p.push(rev(0b01, 2), 2);
+        }
+        bw_p.push(0, 1);
+        bw_p.push(0x3FF, 10);
+        bw_p.push(0, 16);
+        let s_p = bw_p.finish();
+        assert!(ld.deflate_decompress(&s_p, &mut out).is_err());
+    }
+    bw5.0 = bw5_hdr.0;
+    bw5.1 = bw5_hdr.1;
+    bw5.2 = bw5_hdr.2;
+    bw5.push(rev(0b01, 2), 2);
+    bw5.push(0, 1);
+    bw5.push(0x3FF, 10);
+    let bad_dist_sub = bw5.finish();
+    assert!(ld.deflate_decompress(&bad_dist_sub, &mut out).is_err());
+
+    // Oversubscribed distance Huffman lengths to hit `L7829` (`d_lut` error).
+    let mut bw6 = BitWriter(Vec::new(), 0, 0);
+    bw6.push(0b101, 3);
+    bw6.push(0, 5); // hlit=257
+    bw6.push(2, 5); // hdist=3 (dist 0..2)
+    bw6.push(15, 4); // hclen=19
+    for idx in 0..19usize {
+        let l = if matches!(idx, 2 | 3 | 15 | 17) { 2 } else { 0 }; // syms [0,1,2,18] len=2 -> 00,01,10,11
+        bw6.push(l, 3);
+    }
+    bw6.push(rev(0b11, 2), 2); // 18
+    bw6.push(138 - 11, 7);
+    bw6.push(rev(0b11, 2), 2); // 18
+    bw6.push(118 - 11, 7); // 256 zeros
+    bw6.push(rev(0b01, 2), 2); // EOB len=1
+    // Oversubscribed dist: dist 0, 1, 2 ALL len=1 (`3 * 1/2 > 1`)!
+    bw6.push(rev(0b01, 2), 2);
+    bw6.push(rev(0b01, 2), 2);
+    bw6.push(rev(0b01, 2), 2);
+    let bad_dlut = bw6.finish();
+    assert!(ld.deflate_decompress(&bad_dlut, &mut out).is_err());
+
+    // 5. `build_packed_lit4` (`min_lit > 5`): dynamic block with all literals len >= 6 and len257=2, len258=2.
+    let mut bw7 = BitWriter(Vec::new(), 0, 0);
+    bw7.push(0b101, 3);
+    bw7.push(259 - 257, 5); // hlit = 259 (0..=258)
+    bw7.push(0, 5); // hdist = 1
+    bw7.push(15, 4); // hclen = 19
+    // CL syms used: 0, 2, 6, 18 -> set len=2 on positions for [18, 0, 2, 6] => indices [2, 3, 6, 9].
+    for idx in 0..19usize {
+        let l = if matches!(idx, 2 | 3 | 6 | 9) { 2 } else { 0 };
+        bw7.push(l, 3);
+    }
+    // Canonical CL codes in sym order [0, 2, 6, 18]: 00(0), 01(2), 10(6), 11(18).
+    // Litlen[0..259]: 0..65 (65x len0 via sym18+54), 65..96 (31x len6 via sym6), 96..256 (160x len0 via 138+22),
+    // 256 (len6 via sym6), 257 (len2 via sym2), 258 (len2 via sym2). Total = 32*2^-6 + 2*2^-2 = 1.0!
+    bw7.push(rev(0b11, 2), 2);
+    bw7.push(54, 7); // 65 zeros
+    for _ in 0..31 {
+        bw7.push(rev(0b10, 2), 2); // len 6
+    }
+    bw7.push(rev(0b11, 2), 2);
+    bw7.push(138 - 11, 7);
+    bw7.push(rev(0b11, 2), 2);
+    bw7.push(22 - 11, 7); // 160 zeros
+    bw7.push(rev(0b10, 2), 2); // 256 len 6
+    bw7.push(rev(0b01, 2), 2); // 257 len 2
+    bw7.push(rev(0b01, 2), 2); // 258 len 2
+    bw7.push(rev(0b00, 2), 2); // dist[0] = 0? Wait: dist tree needs >= 1 code -> use fixed single dist code len 1?
+    // Oops: sym 1 isn't in CL! Use sym 0, 1, 6, 18 instead? No, we don't need 257/258 if we just have 64 literals of len 6!
+    // Better: 63 literals (65..=127) + EOB(256) = 64 symbols ALL len 6 (`64 * 2^-6 = 1.0`)!
+    // Wait: we only need CL syms [1, 6, 17, 18] (indices [1, 2, 9, 17]) -> then dist[0] can be len 1!
+    let _ = bw7;
+    let mut bw7b = BitWriter(Vec::new(), 0, 0);
+    bw7b.push(0b101, 3);
+    bw7b.push(0, 5); // hlit = 257
+    bw7b.push(0, 5); // hdist = 1
+    bw7b.push(15, 4); // hclen = 19
+    // CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    // Set len=2 at indices [1(17), 2(18), 7(6), 17(1)]: syms [1, 6, 17, 18] => 00, 01, 10, 11!
+    for idx in 0..19usize {
+        let l = if matches!(idx, 1 | 2 | 7 | 17) { 2 } else { 0 };
+        bw7b.push(l, 3);
+    }
+    // 0..64: 64 zeros (sym 18 + 53).
+    bw7b.push(rev(0b11, 2), 2);
+    bw7b.push(53, 7);
+    // 64..=126 (63 literals) + EOB? Wait 257 total: 64..127 (63x len6), 127..256 (129 zeros via sym18+118), 256 (len6)!
+    for _ in 0..63 {
+        bw7b.push(rev(0b01, 2), 2); // len 6
+    }
+    bw7b.push(rev(0b11, 2), 2);
+    bw7b.push(129 - 11, 7);
+    bw7b.push(rev(0b01, 2), 2); // EOB len 6
+    bw7b.push(rev(0b00, 2), 2); // dist[0] = len 1
+    // Canonical codes for syms 64..=126 + 256 (64 codes of len 6: 0..63).
+    let mut exp7 = Vec::with_capacity(600);
+    for i in 0..600usize {
+        let sym = i % 63;
+        exp7.push((64 + sym) as u8);
+        bw7b.push(rev(sym as u32, 6), 6);
+    }
+    bw7b.push(rev(63, 6), 6); // EOB
+    let s7 = bw7b.finish();
+    let mut out7 = vec![0u8; 640];
+    let n7 = ld.deflate_decompress(&s7, &mut out7).unwrap();
+    assert_eq!(&out7[..n7], &exp7[..]);
+}
+
+#[test]
+fn test_compressor_remaining_branches_coverage() {
+    let mut scratch = vec![0u8; 1 << 20];
+
+    // 1. `dominant_literal_stats`: max_c * 9 >= n * 4 (between 44.5% and 49%) with distinct <= 96.
+    let mut mid_skew = vec![0u8; 32_768];
+    for (i, b) in mid_skew.iter_mut().enumerate() {
+        *b = if i % 9 < 4 { 0x40 } else { (i % 60) as u8 };
+    }
+    for lvl in [4i32, 6, 7] {
+        let mut comp = LibdeflateCompressor::new(lvl).unwrap();
+        let c = comp.deflate_compress_to_vec(&mid_skew);
+        let n = LibdeflateDecompressor::new()
+            .deflate_decompress(&c, &mut scratch)
+            .unwrap();
+        assert_eq!(&scratch[..n], &mid_skew);
+    }
+
+    // 2. `tokenize_lazy_ht_inner` tail `have_prev && !lazy_win_better` (`L5161..5176`)
+    // and `fast_delta` 5B dist > 8192 in tail (`L5151`).
+    let mut tail_prev = Vec::with_capacity(600);
+    for i in 0..600usize {
+        tail_prev.push(((i * 37 + (i >> 3) * 19) & 0x7F) as u8);
+    }
+    // Emit a 16B match ending right at pos=328 (`misses=0` so `step=1` lands on `fast_end - 1 = 333`).
+    let reset_pat: [u8; 16] = [
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67, 0x78, 0x19,
+        0x2A,
+    ];
+    tail_prev[100..116].copy_from_slice(&reset_pat);
+    tail_prev[312..328].copy_from_slice(&reset_pat);
+    // Match of exact length 4 at `pos = 333 = fast_end - 1` (`L4` eff_lazy=7 defers into tail!).
+    tail_prev[50..55].copy_from_slice(&[0x01, 0x7E, 0x02, 0x7D, 0x03]);
+    tail_prev[333..338].copy_from_slice(&[0x01, 0x7E, 0x02, 0x7D, 0x04]);
+    for lvl in [3i32, 4, 6] {
+        let mut comp = LibdeflateCompressor::new(lvl).unwrap();
+        let c = comp.deflate_compress_to_vec(&tail_prev);
+        let n = LibdeflateDecompressor::new()
+            .deflate_decompress(&c, &mut scratch)
+            .unwrap();
+        assert_eq!(&scratch[..n], &tail_prev);
+    }
+
+    // `fast_delta` 5B match dist > 8192 inside tail (`pos >= fast_limit`), plus dense delta at L6 (`hc_pick_req_chain`).
+    let mut fd_tail = vec![0u8; 16_384];
+    for (i, slot) in fd_tail.iter_mut().enumerate() {
+        *slot = ((i.wrapping_mul(3) ^ (i >> 6)) & 0xFF) as u8;
+    }
+    for chunk in fd_tail.chunks_exact_mut(4) {
+        chunk[0] = 0x10;
+        chunk[1] = 0x20;
+    }
+    // Insert delta-friendly repeated 16B & 8B blocks in [1000..12000] to drive dense_ema through 64..128.
+    let mut d_blk = [0u8; 24];
+    for (j, b) in d_blk.iter_mut().enumerate() {
+        *b = if j % 4 < 2 {
+            0x10 + (j as u8 & 1) * 0x10
+        } else {
+            (j * 11 + 5) as u8
+        };
+    }
+    for off in (1_000..6_000).step_by(48) {
+        fd_tail[off..off + 24].copy_from_slice(&d_blk);
+    }
+    for off in (6_000..12_000).step_by(24) {
+        fd_tail[off..off + 24].copy_from_slice(&d_blk);
+    }
+    let tail_off = fd_tail.len() - 200; // inside tail (> fast_limit = len - 266)
+    fd_tail[100..105].copy_from_slice(&[0xF1, 0xF2, 0xF3, 0xF4, 0xF5]);
+    fd_tail[tail_off..tail_off + 5].copy_from_slice(&[0xF1, 0xF2, 0xF3, 0xF4, 0xF5]);
+    for lvl in [2i32, 4, 6] {
+        let mut comp = LibdeflateCompressor::new(lvl).unwrap();
+        let c = comp.deflate_compress_to_vec(&fd_tail);
+        let n = LibdeflateDecompressor::new()
+            .deflate_decompress(&c, &mut scratch)
+            .unwrap();
+        assert_eq!(&scratch[..n], &fd_tail);
+    }
+
+    // 3. `LazyHc` `mild_skew` (`ema_floor = 176`) at L7/L8/L9, `low_peak_norm` at L5..L9.
+    let mut mild_78 = Vec::with_capacity(65_536);
+    for i in 0..65_536usize {
+        if (i % 100) < 55 {
+            mild_78.push(0x4D);
+        } else {
+            mild_78.push(((i * 13) % 79) as u8);
+        }
+    }
+    for k in (500..60_000).step_by(400) {
+        for j in 0..24 {
+            mild_78[k + j] = (j * 7 + 3) as u8;
+        }
+    }
+    for lvl in [5i32, 6, 7, 8, 9] {
+        let mut comp = LibdeflateCompressor::new(lvl).unwrap();
+        let c = comp.deflate_compress_to_vec(&mild_78);
+        let n = LibdeflateDecompressor::new()
+            .deflate_decompress(&c, &mut scratch)
+            .unwrap();
+        assert_eq!(&scratch[..n], &mild_78);
+    }
+
+    // `low_peak_norm` (`130` distinct bytes, `!flat`) ramping match_ema/dense_ema slowly across L6 lazy steps.
+    let mut low_peak = Vec::with_capacity(65_536);
+    for i in 0..65_536usize {
+        low_peak.push(((i * 29 + (i >> 6) * 17) % 132) as u8);
+    }
+    let mut lp_rep = [0u8; 16];
+    for (j, b) in lp_rep.iter_mut().enumerate() {
+        *b = ((j * 7 + 3) % 130) as u8;
+    }
+    low_peak[200..216].copy_from_slice(&lp_rep);
+    // Mix 4B lazy matches (`[0..4]`) with 12B matches at increasing density so dense_ema traverses 72..88..112.
+    for pos in (1_000..25_000).step_by(60) {
+        low_peak[pos..pos + 12].copy_from_slice(&lp_rep[..12]);
+        low_peak[pos + 24..pos + 28].copy_from_slice(&lp_rep[..4]);
+        low_peak[pos + 25..pos + 33].copy_from_slice(&lp_rep[4..12]);
+    }
+    for pos in (25_000..55_000).step_by(28) {
+        low_peak[pos..pos + 14].copy_from_slice(&lp_rep[..14]);
+        low_peak[pos + 16..pos + 20].copy_from_slice(&lp_rep[..4]);
+        low_peak[pos + 17..pos + 25].copy_from_slice(&lp_rep[4..12]);
+    }
+    for lvl in [5i32, 6, 7, 8, 9] {
+        let mut comp = LibdeflateCompressor::new(lvl).unwrap();
+        let c = comp.deflate_compress_to_vec(&low_peak);
+        let n = LibdeflateDecompressor::new()
+            .deflate_decompress(&c, &mut scratch)
+            .unwrap();
+        assert_eq!(&scratch[..n], &low_peak);
+    }
+
+    // 4. `L10..L12` BT paths: `bt_collect_matches` tail (`pos >= len - 262`):
+    // (a) `l >= MAX_MATCH` non-RLE at `pos = len - 259`; (b) `l >= nice` with `w[cand+l] < w[pos+l]` in tail!
+    let mut bt_cov = Vec::with_capacity(8_192);
+    for i in 0..8_192usize {
+        bt_cov.push(((i * 17 + (i >> 5) * 29) & 0xFF) as u8);
+    }
+    let mut block260 = [0u8; 260];
+    for (j, b) in block260.iter_mut().enumerate() {
+        *b = ((j * 31 + 11) & 0xFF) as u8;
+    }
+    bt_cov[200..460].copy_from_slice(&block260);
+    let tail_259 = bt_cov.len() - 259; // inside bt_collect_matches tail (> fast_span_limit = len - 262), rem = 259!
+    bt_cov[tail_259..tail_259 + 259].copy_from_slice(&block260[..259]);
+
+    let mut bt_cov2 = Vec::with_capacity(4_096);
+    for i in 0..4_096usize {
+        bt_cov2.push(((i * 23 + (i >> 4) * 37) & 0xFF) as u8);
+    }
+    let mut blk100_lo = [0u8; 100];
+    for (j, b) in blk100_lo.iter_mut().enumerate() {
+        *b = ((j * 13 + 7) & 0xFF) as u8;
+    }
+    let mut blk100_hi = blk100_lo;
+    blk100_hi[85] = blk100_lo[85].wrapping_add(20);
+    bt_cov2[200..300].copy_from_slice(&blk100_lo);
+    let tail_150 = bt_cov2.len() - 150; // inside tail, rem = 150 (< MAX_MATCH), nice = 64!
+    bt_cov2[tail_150..tail_150 + 100].copy_from_slice(&blk100_hi);
+    for lvl in [10i32, 11, 12] {
+        let mut comp = LibdeflateCompressor::new(lvl).unwrap();
+        for buf in [&bt_cov, &bt_cov2] {
+            let c = comp.deflate_compress_to_vec(buf);
+            let n = LibdeflateDecompressor::new()
+                .deflate_decompress(&c, &mut scratch)
+                .unwrap();
+            assert_eq!(&scratch[..n], &buf[..]);
+        }
+    }
+
+    // 5. `L1` mode 3 (`distinct <= 24 && max_c * 2 >= n`) with >= 160 unmatchable bytes (`gap >= 96`).
+    let mut m3_gap = vec![0u8; 4_096];
+    for p in 0..100usize {
+        m3_gap[p * 3] = 19;
+        m3_gap[p * 3 + 1] = ((p / 18) + 1) as u8;
+        m3_gap[p * 3 + 2] = ((p % 18) + 1) as u8;
+    }
+    let mut comp1 = LibdeflateCompressor::new(1).unwrap();
+    let c1 = comp1.deflate_compress_to_vec(&m3_gap);
+    let n1 = LibdeflateDecompressor::new()
+        .deflate_decompress(&c1, &mut scratch)
+        .unwrap();
+    assert_eq!(&scratch[..n1], &m3_gap);
+}
+
+#[test]
+fn test_round3_remaining_compressor_coverage() {
+    let mut scratch = vec![0u8; 1 << 20];
+    let roundtrip = |lvl: i32, data: &[u8], buf: &mut [u8]| {
+        let mut comp = LibdeflateCompressor::new(lvl).unwrap();
+        let c = comp.deflate_compress_to_vec(data);
+        let n = LibdeflateDecompressor::new()
+            .deflate_decompress(&c, buf)
+            .unwrap();
+        assert_eq!(&buf[..n], data);
+    };
+
+    // 1. L1 mode 1 (`tokenize_greedy_ht_span_m1`) and mode 4 (`tokenize_greedy_ht_span_m4`).
+    let mut m1 = vec![0u8; 40_960];
+    let mut m4 = vec![0u8; 40_960];
+    for i in 0..m1.len() {
+        let r = i % 9;
+        if r == 0 || r == 2 || r == 4 || r == 6 {
+            m1[i] = 0xAA;
+            m4[i] = 0x00;
+        } else if r == 1 {
+            m1[i] = 0x20 + ((i * 7 + (i >> 5)) % 130) as u8;
+            m4[i] = 0x01;
+        } else {
+            m1[i] = 0x20 + ((i * 7 + (i >> 5)) % 130) as u8;
+            m4[i] = 0x20 + ((i * 11 + (i >> 5)) % 130) as u8;
+        }
+    }
+    for off in (400..16_000).step_by(300) {
+        let pat5 = [0xAA, 0x31, 0xAA, 0x32, 0xAA, 0x33];
+        m1[off..off + 6].copy_from_slice(&pat5);
+        m1[off + 90..off + 95].copy_from_slice(&pat5[..5]);
+        let pat5b = [0x00, 0x01, 0x00, 0x33, 0x00, 0x34];
+        m4[off..off + 6].copy_from_slice(&pat5b);
+        m4[off + 90..off + 95].copy_from_slice(&pat5b[..5]);
+    }
+    roundtrip(1, &m1, &mut scratch);
+    roundtrip(1, &m4, &mut scratch);
+
+    // 2. `tokenize_lazy_ht_span_text` (`alpha_mode == 2`, L2..L4): RLE >= 7 & > 260 (`rle_cont` + `next_pos > pos+2`) + 3B match.
+    let mut text_cov = Vec::with_capacity(40_960);
+    let tmpl = b"static inline int compute_val(int a, int b) { return (a ^ b) + 17; }\n";
+    let mut added_long_rle = false;
+    while text_cov.len() + 512 < 40_960 {
+        text_cov.extend_from_slice(tmpl);
+        if !added_long_rle && text_cov.len() >= 4_096 {
+            text_cov.extend(std::iter::repeat_n(b'a', 320));
+            added_long_rle = true;
+        }
+        if text_cov.len() % 512 < 80 {
+            text_cov.extend_from_slice(b"aaaaaaaaaa");
+            text_cov.extend_from_slice(b"qxz");
+            for k in 0..48u8 {
+                text_cov.push(b'A' + (k % 26));
+            }
+            text_cov.extend_from_slice(b"qxz!");
+        }
+    }
+    for lvl in [2, 3, 4] {
+        roundtrip(lvl, &text_cov, &mut scratch);
+    }
+
+    // 3. `tokenize_lazy_ht_span_2way`: non-ASCII narrow alphabet, near-zero !flat, fast_delta filter, and delta_flat across L2..L6.
+    let mut narrow_nonascii = vec![0u8; 32_768];
+    for (i, b) in narrow_nonascii.iter_mut().enumerate() {
+        *b = if i % 8 == 0 {
+            0x80
+        } else {
+            0x81 + ((i * 5 + (i >> 4)) % 27) as u8
+        };
+    }
+    let mut dflat = vec![0u8; 32_768];
+    for (i, b) in dflat.iter_mut().enumerate() {
+        let s = ((i * 13 + (i >> 3) * 7) & 31) as i8 - 16;
+        *b = s.cast_unsigned();
+    }
+    let mut nz_nonflat = vec![0u8; 40_000];
+    for (i, b) in nz_nonflat.iter_mut().enumerate() {
+        *b = if i % 9 == 0 {
+            0x00
+        } else if i % 10 == 0 {
+            0x40 + ((i / 10) % 24) as u8
+        } else {
+            let v = (i * 7 + (i >> 4)) % 32;
+            if v < 16 {
+                v as u8
+            } else {
+                (240 + (v - 16)) as u8
+            }
+        };
+    }
+    let mut fd_filter = vec![0u8; 48_000];
+    let mut fd_rng = 0x7711_5533u32;
+    for b in &mut fd_filter {
+        fd_rng ^= fd_rng << 13;
+        fd_rng ^= fd_rng >> 17;
+        fd_rng ^= fd_rng << 5;
+        *b = (fd_rng % 17) as u8;
+    }
+    for off in (500..24_000).step_by(96) {
+        for j in 0..8 {
+            narrow_nonascii[off + j] = 0x80 + (j as u8 % 14);
+            dflat[off + j] = (j as i8 - 4).cast_unsigned();
+        }
+    }
+    // Anchor match right before a dist > 1024 4B match and dist > 8192 5B match so misses == 0 guarantees step == 1.
+    fd_filter[13_800..13_810].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    fd_filter[14_000..14_010].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    fd_filter[14_010..14_012].copy_from_slice(&[12, 11]);
+    fd_filter[14_012..14_017].copy_from_slice(&[0, 5, 10, 15, 1]);
+    fd_filter[15_200..15_210].copy_from_slice(&[7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+    fd_filter[15_400..15_410].copy_from_slice(&[7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+    fd_filter[15_410..15_412].copy_from_slice(&[14, 13]);
+    fd_filter[15_412..15_417].copy_from_slice(&[0, 5, 10, 15, 2]); // dist = 1400 in (1024, 2048]
+    fd_filter[29_000..29_012].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    fd_filter[29_012..29_017].copy_from_slice(&[2, 7, 12, 4, 9]);
+    fd_filter[30_600..30_610].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    fd_filter[30_610..30_612].copy_from_slice(&[14, 13]);
+    fd_filter[30_612..30_617].copy_from_slice(&[2, 7, 12, 4, 9]); // dist = 1600 in (1024, 2048]
+    for lvl in [2, 3, 4, 5, 6] {
+        roundtrip(lvl, &narrow_nonascii, &mut scratch);
+        roundtrip(lvl, &dflat, &mut scratch);
+        roundtrip(lvl, &nz_nonflat, &mut scratch);
+        roundtrip(lvl, &fd_filter, &mut scratch);
+    }
+
+    // 4. `hc_pick_req_chain` (L5..L9): dense_ema >= 88 && match_ema >= 56 with !skewed & allow_len3.
+    let mut hc_dense = vec![0u8; 65_536];
+    for (i, b) in hc_dense.iter_mut().enumerate() {
+        *b = ((i * 37 + (i >> 6) * 23) % 140) as u8;
+    }
+    let seed_hc: [u8; 20] = core::array::from_fn(|j| ((j * 11 + 5) % 140) as u8);
+    hc_dense[200..220].copy_from_slice(&seed_hc);
+    for off in (1_000..60_000).step_by(24) {
+        hc_dense[off..off + 18].copy_from_slice(&seed_hc[..18]);
+    }
+    let mut hc_lowpeak = vec![0u8; 65_536];
+    for (i, b) in hc_lowpeak.iter_mut().enumerate() {
+        *b = if i % 8 == 0 {
+            0x80
+        } else {
+            0x81 + ((i * 31 + (i >> 5) * 19) % 85) as u8
+        };
+    }
+    let seed_lp: [u8; 18] = core::array::from_fn(|j| 0x81 + ((j * 13 + 3) % 85) as u8);
+    hc_lowpeak[200..218].copy_from_slice(&seed_lp);
+    for off in (1_200..60_000).step_by(28) {
+        hc_lowpeak[off..off + 16].copy_from_slice(&seed_lp[..16]);
+    }
+    for lvl in [5, 6, 7, 8, 9] {
+        roundtrip(lvl, &hc_dense, &mut scratch);
+        roundtrip(lvl, &hc_lowpeak, &mut scratch);
+    }
+
+    // 4b. `hc_pick_req_chain` with deferred short matches (`4..=5` bytes so `have_prev == true` at L5/L6)
+    // and L6 `fast_delta_hc` dense clusters (`2952`).
+    let mut hc_prev45 = vec![0u8; 48_000];
+    for (i, b) in hc_prev45.iter_mut().enumerate() {
+        *b = if i % 8 == 0 {
+            0x80
+        } else {
+            0x81 + ((i * 29 + (i >> 4) * 17) % 85) as u8
+        };
+    }
+    let seed8 = [0x80u8, 0x91, 0xA2, 0xB3, 0xC4, 0x85, 0x96, 0xA7];
+    let seed4 = [0x83u8, 0x94, 0xA5, 0xB6];
+    for off in (800..44_000).step_by(18) {
+        hc_prev45[off..off + 8].copy_from_slice(&seed8);
+        hc_prev45[off + 9..off + 13].copy_from_slice(&seed4);
+    }
+    let mut hc_fd6 = vec![0u8; 48_000];
+    for (i, b) in hc_fd6.iter_mut().enumerate() {
+        *b = ((i * 19 + (i >> 3) * 11) % 17) as u8;
+    }
+    let fd_seed9 = [0u8, 3, 6, 9, 12, 15, 2, 7, 11];
+    for off in (600..44_000).step_by(36) {
+        hc_fd6[off..off + 9].copy_from_slice(&fd_seed9);
+    }
+    let mut hc_mid = vec![0u8; 48_000];
+    for (i, b) in hc_mid.iter_mut().enumerate() {
+        *b = if i % 8 == 0 {
+            0x80
+        } else {
+            0x81 + ((i * 31 + (i >> 4) * 17) % 85) as u8
+        };
+    }
+    let mid_seed9 = [0x80u8, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0x82, 0x92, 0xA2];
+    for off in (800..3_200).step_by(32) {
+        hc_mid[off..off + 9].copy_from_slice(&mid_seed9);
+    }
+    let mid_seed7 = [0x80u8, 0x95, 0xA5, 0xB5, 0xC5, 0xD5, 0x85];
+    for off in (3_400..36_000).step_by(40) {
+        hc_mid[off..off + 7].copy_from_slice(&mid_seed7);
+        hc_mid[off + 8..off + 12].copy_from_slice(&seed4);
+    }
+    for lvl in [5, 6] {
+        roundtrip(lvl, &hc_prev45, &mut scratch);
+        roundtrip(lvl, &hc_fd6, &mut scratch);
+        roundtrip(lvl, &hc_mid, &mut scratch);
+    }
+
+    // 5. `L10..L12` BT: `skip_left > 0` with both `cw[m] < pw[m]` and `>` (`xor4 != 0`) and tail `pos = len - 258` with `l >= MAX_MATCH`.
+    let mut bt_extra = vec![0u8; 8_192];
+    for (i, b) in bt_extra.iter_mut().enumerate() {
+        *b = ((i * 29 + (i >> 3) * 17) & 0xFF) as u8;
+    }
+    let long258: [u8; 258] = core::array::from_fn(|j| ((j * 41 + 9) & 0xFF) as u8);
+    bt_extra[200..458].copy_from_slice(&long258);
+    let tail_258 = bt_extra.len() - 258;
+    bt_extra[tail_258..].copy_from_slice(&long258);
+    let mut bt_big2 = vec![0u8; 192_000];
+    let mut bz = 0xCAFE_1235u32;
+    for b in &mut bt_big2 {
+        bz ^= bz << 13;
+        bz ^= bz >> 17;
+        bz ^= bz << 5;
+        *b = (bz & 0xFF) as u8;
+    }
+    for pos in (1_000..190_000).step_by(650) {
+        if pos > 9_000 {
+            let src = pos - 5_700;
+            bt_big2.copy_within(src..src + 24, pos);
+        }
+    }
+    for lvl in [10, 11, 12] {
+        roundtrip(lvl, &bt_extra, &mut scratch);
+        roundtrip(lvl, &bt_big2, &mut scratch);
+    }
+
+    // 6. Exercise `emit_sequences_slow` / `emit_sequences_fast` buffer-overflow boundaries (`OutputBufferTooSmall`).
+    let mut ovf_in = Vec::with_capacity(2_048);
+    let mut orng = 0xDEAD_BEEFu32;
+    for k in 0..2_048usize {
+        orng ^= orng << 13;
+        orng ^= orng >> 17;
+        orng ^= orng << 5;
+        if (k % 128) >= 64 {
+            ovf_in.push(ovf_in[k - 64]);
+        } else {
+            ovf_in.push((orng & 0xFF) as u8);
+        }
+    }
+    let mut tiny_out = vec![0u8; 4_096];
+    for lvl in [2, 6, 9, 12] {
+        let mut comp = LibdeflateCompressor::new(lvl).unwrap();
+        let exact = comp.deflate_compress(&ovf_in, &mut tiny_out).unwrap();
+        for cap in 0..exact {
+            assert!(
+                comp.deflate_compress(&ovf_in, &mut tiny_out[..cap])
+                    .is_err()
+            );
+        }
+    }
+
+    // 7. `deflate.rs` `slide_window` early return (`feed_input` while `strstart <= buf_half`),
+    // `walk_match_chain` exhaustion + growing match `scan_end` update (`L721, L725`), and lazy `best_start >= max_len`.
+    {
+        use deflate_rs::deflate::{BitWriter, DeflateEngine};
+        use deflate_rs::{Flush, Strategy, ZlibEncoder, zlib_decompress};
+
+        let mut eng = DeflateEngine::new(4, 15, Strategy::Default).unwrap();
+        let full_w = vec![0x5Au8; 65_536];
+        assert_eq!(eng.feed_input(&full_w), 65_536);
+        assert_eq!(eng.feed_input(&full_w[..128]), 0);
+
+        let mut chain_in = Vec::with_capacity(8_192);
+        let mut k = 0u8;
+        while chain_in.len() + 32 < 8_192 {
+            chain_in.extend_from_slice(&[1, 2, 3]);
+            for j in 0..8u8 {
+                chain_in.push(10u8.wrapping_add(k.wrapping_mul(7)).wrapping_add(j));
+            }
+            if k % 16 == 14 {
+                chain_in.extend_from_slice(&[1, 2, 3, 11, 12, 13, 14, 15]);
+            }
+            k = k.wrapping_add(1);
+        }
+        let mut eng2 = DeflateEngine::new(4, 15, Strategy::Default).unwrap();
+        let mut bw = BitWriter::new();
+        eng2.feed_input(&chain_in);
+        eng2.compress_step(&mut bw, true, true);
+        bw.align_to_byte();
+        assert_eq!(
+            LibdeflateDecompressor::new()
+                .deflate_decompress_to_vec(&bw.buf, chain_in.len())
+                .unwrap(),
+            chain_in
+        );
+
+        let mut tail3 = vec![0u8; 512];
+        for (i, b) in tail3.iter_mut().enumerate() {
+            *b = ((i * 53 + (i >> 3) * 19) & 0xFF) as u8;
+        }
+        tail3[100..104].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        tail3[508..511].copy_from_slice(&[0xAA, 0xBB, 0xCC]);
+        let mut zenc = ZlibEncoder::new(6).unwrap();
+        let mut zout = vec![0u8; 1024];
+        let p = zenc.compress(&tail3, &mut zout, Flush::Finish).unwrap();
+        assert_eq!(zlib_decompress(&zout[..p.produced]).unwrap(), tail3);
+
+        // `inflate.rs:870` (`decode_fast` exiting with `finished_block == false` while `*out_pos + margin <= fast_limit`).
+        let mut comp6 = LibdeflateCompressor::new(6).unwrap();
+        let dyn_in: Vec<u8> = (0..8_192usize)
+            .map(|i| ((i % 47) ^ (i >> 6)) as u8)
+            .collect();
+        let dyn_c = comp6.deflate_compress_to_vec(&dyn_in);
+        let mut inf = deflate_rs::inflate::InflateEngine::new(15).unwrap();
+        let mut inf_out = vec![0u8; 16_384];
+        let mut ipos = 0usize;
+        let mut opos = 0usize;
+        while ipos < dyn_c.len() {
+            let end = (ipos + 64).min(dyn_c.len());
+            let (c, p, done) = inf
+                .decompress(&dyn_c[ipos..end], &mut inf_out[opos..])
+                .unwrap();
+            ipos += c;
+            opos += p;
+            if done {
+                break;
+            }
+            assert!(c > 0 || p > 0);
+        }
+        assert_eq!(&inf_out[..opos], &dyn_in[..]);
+    }
+
+    // 8. Additional Round-3 branch coverage:
+    // `CopyInline` dist 8..=31 (`m > 112`), `chunk_has_skewed_window` (false & true at L2),
+    // `LazyHt` `delta_flat + allow_len3` & `alpha_mode` variants across L2..L4,
+    // and L11/L12 BT `skip_depth` hash4 collisions (`cw[m] < pw[m]`).
+    {
+        // CopyInline dist=16 len=120 (> 112) with large incompressible tail so `fast_loop` stays active.
+        let mut ci120 = Vec::with_capacity(2_048);
+        let mut cr = 0x9182_7364u32;
+        let mut next_rand = || -> u8 {
+            cr ^= cr << 13;
+            cr ^= cr >> 17;
+            cr ^= cr << 5;
+            (cr & 0xFF) as u8
+        };
+        for _ in 0..128 {
+            ci120.push(next_rand());
+        }
+        let blk16: [u8; 16] = core::array::from_fn(|j| 0xA0 + j as u8);
+        for _ in 0..9 {
+            ci120.extend_from_slice(&blk16);
+        }
+        ci120.extend_from_slice(&blk16[..8]); // match len = 136 (clamped/120+ at dist = 16)
+        for _ in 0..1_024 {
+            ci120.push(next_rand());
+        }
+        roundtrip(6, &ci120, &mut scratch);
+
+        // Deterministic `chunk_has_skewed_window`: 12 distinct bytes (`min_len == 3` at L2),
+        // nibble L1 divergence ~1024 (`800 < div <= 1400`), both non-skewed & skewed window.
+        for skewed in [false, true] {
+            let mut dv = vec![0u8; 49_152];
+            for (i, b) in dv.iter_mut().enumerate() {
+                let half2 = i >= 24_576;
+                *b = if skewed && (30_720..32_768).contains(&i) {
+                    0x81 + (i % 4) as u8
+                } else if half2 && (i & 1) == 1 {
+                    0x81 + (((i >> 1) % 4) << 4) as u8
+                } else {
+                    0x01 + (((i + (i >> 5)) % 8) << 4) as u8
+                };
+            }
+            for off in (128..24_000).step_by(14) {
+                dv[off..off + 8].copy_from_slice(&[0x01, 0x11, 0x21, 0x31, 0x41, 0x51, 0x61, 0x71]);
+            }
+            for off in (25_000..48_800).step_by(14) {
+                if !skewed || !(30_700..32_800).contains(&off) {
+                    dv[off..off + 8]
+                        .copy_from_slice(&[0x01, 0x81, 0x21, 0x91, 0x41, 0xA1, 0x61, 0xB1]);
+                }
+            }
+            roundtrip(2, &dv, &mut scratch);
+        }
+
+        // Near-zero flat with narrow alphabet (`delta_flat && allow_len3`) across L2..L4,
+        // plus high-peak variants at L2 (`alpha_mode` 1, 3, 4, 5 coverage).
+        for k in [8u32, 10, 12] {
+            let mut df = vec![0u8; 32_768];
+            let mut rng = 0x55AA_1234u32 ^ k;
+            for b in &mut df {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                *b = ((rng % (2 * k)) as u8).wrapping_sub(k as u8);
+            }
+            for off in (512..30_000).step_by(48) {
+                for j in 0..8usize {
+                    df[off + j] = (j as u8).wrapping_sub(4);
+                }
+            }
+            for lvl in [2, 3, 4] {
+                roundtrip(lvl, &df, &mut scratch);
+            }
+        }
+        let mut skew_nz = vec![0u8; 32_768];
+        let mut skew_mid = vec![0u8; 32_768];
+        let mut skew_16 = vec![0u8; 32_768];
+        for i in 0..32_768usize {
+            let dom = (i % 5) < 2; // 40% peak
+            skew_nz[i] = if dom {
+                0x00
+            } else {
+                (((i * 7 + (i >> 5)) % 28) as u8).wrapping_sub(14)
+            };
+            skew_mid[i] = if dom {
+                0x42
+            } else {
+                0x10 + ((i * 11 + (i >> 4)) % 12) as u8
+            };
+            skew_16[i] = if dom {
+                0x80
+            } else {
+                0x81 + ((i * 7 + (i >> 5)) % 12) as u8
+            };
+        }
+        roundtrip(2, &skew_nz, &mut scratch);
+        roundtrip(2, &skew_mid, &mut scratch);
+        roundtrip(2, &skew_16, &mut scratch);
+
+        // Deterministic hash4_bt_u32 collision in `bt_collect_span` `skip_depth` (`cw[m] < pw[m]`).
+        let mut p_lo = 0u32;
+        let mut p_hi = 0u32;
+        let mut seen_by_h = vec![0u32; 1 << 16];
+        'find_coll: for a in 0x10u32..=0x1Fu32 {
+            for b in 0u32..=0xFF {
+                for c in 0u32..=0xFF {
+                    let v = a | (b << 8) | (c << 16) | (0x44u32 << 24);
+                    let h = ((v.wrapping_mul(0x1E35_A7BD)) >> 16) as usize;
+                    let prev = seen_by_h[h];
+                    if prev != 0 && (prev & 0xFF) < (v & 0xFF) {
+                        p_lo = prev;
+                        p_hi = v;
+                        break 'find_coll;
+                    }
+                    seen_by_h[h] = v;
+                }
+            }
+        }
+        assert_ne!(p_lo, 0);
+        let lo_bytes = p_lo.to_le_bytes();
+        let hi_bytes = p_hi.to_le_bytes();
+        let mut bt_coll = vec![0u8; 65_536];
+        let mut br = 0xCAFE_BABEu32;
+        for b in &mut bt_coll {
+            br ^= br << 13;
+            br ^= br >> 17;
+            br ^= br << 5;
+            *b = (br & 0xFF) as u8;
+        }
+        bt_coll[3_000..3_004].copy_from_slice(&lo_bytes);
+        let mut blk_hi = [0u8; 258];
+        for (j, ch) in blk_hi.chunks_exact_mut(4).enumerate() {
+            if j == 2 {
+                ch.copy_from_slice(&hi_bytes);
+            } else {
+                ch.copy_from_slice(&[0x22u8.wrapping_add(j as u8), 0xA1, 0xB2, 0xC3]);
+            }
+        }
+        bt_coll[1_000..1_258].copy_from_slice(&blk_hi);
+        bt_coll[5_000..5_258].copy_from_slice(&blk_hi);
+        for lvl in [11, 12] {
+            roundtrip(lvl, &bt_coll, &mut scratch);
+        }
+
+        // `chunk_has_skewed_window` true (`div <= 1400`, window `w=5` covers `34_377..35_401`, `nib[8] == 512 >= 420`).
+        let mut dv_true = vec![0u8; 49_152];
+        for (i, b) in dv_true.iter_mut().enumerate() {
+            let half2 = i >= 24_576;
+            *b = if (34_000..36_000).contains(&i) {
+                if (i & 1) == 0 {
+                    0x81 + ((i >> 1) % 4) as u8
+                } else {
+                    0x01 + (((i >> 1) % 8) << 4) as u8
+                }
+            } else if half2 && (i & 1) == 1 {
+                0x81 + (((i >> 1) % 4) << 4) as u8
+            } else {
+                0x01 + (((i + (i >> 5)) % 8) << 4) as u8
+            };
+        }
+        for off in (128..24_000).step_by(14) {
+            dv_true[off..off + 8]
+                .copy_from_slice(&[0x01, 0x11, 0x21, 0x31, 0x41, 0x51, 0x61, 0x71]);
+        }
+        for off in (25_000..48_800).step_by(14) {
+            if !(33_980..36_020).contains(&off) {
+                dv_true[off..off + 8]
+                    .copy_from_slice(&[0x01, 0x81, 0x21, 0x91, 0x41, 0xA1, 0x61, 0xB1]);
+            }
+        }
+        roundtrip(2, &dv_true, &mut scratch);
+
+        // `emit_sequences_slow` literal-loop & bit-flush overflow boundaries (`2544, 2579, 2596`).
+        let mut ovf_lit = Vec::with_capacity(2_048);
+        for _ in 0..16 {
+            ovf_lit.extend_from_slice(
+                b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n",
+            );
+        }
+        let mut or2 = 0x517C_C1B7u32;
+        while ovf_lit.len() < 2_048 {
+            or2 ^= or2 << 13;
+            or2 ^= or2 >> 17;
+            or2 ^= or2 << 5;
+            ovf_lit.push((or2 & 0xFF) as u8);
+        }
+        let mut obuf = vec![0u8; 4_096];
+        for lvl in [2, 6, 9, 12] {
+            let mut comp = LibdeflateCompressor::new(lvl).unwrap();
+            let exact = comp.deflate_compress(&ovf_lit, &mut obuf).unwrap();
+            for cap in exact.saturating_sub(96)..exact {
+                assert!(comp.deflate_compress(&ovf_lit, &mut obuf[..cap]).is_err());
+            }
+        }
+
+        // `hc_pick_req_chain` intermediate `dense_ema in 88..111` at L5 & `fast_delta_hc` at L5.
+        let mut hc_mid2 = vec![0u8; 48_000];
+        for (i, b) in hc_mid2.iter_mut().enumerate() {
+            *b = if i % 8 == 0 {
+                0x80
+            } else {
+                0x81 + ((i * 31 + (i >> 4) * 19) % 85) as u8
+            };
+        }
+        let seed8b = [0x80u8, 0x91, 0xA2, 0xB3, 0xC4, 0x85, 0x96, 0xA7];
+        let seed4b = [0x83u8, 0x94, 0xA5, 0xB6];
+        for off in (800..44_000).step_by(24) {
+            hc_mid2[off..off + 8].copy_from_slice(&seed8b);
+            hc_mid2[off + 11..off + 15].copy_from_slice(&seed4b);
+        }
+        let mut fd5 = vec![0u8; 48_000];
+        for (i, ch) in fd5.chunks_exact_mut(4).enumerate() {
+            ch[0] = 0x10;
+            ch[1] = 0x20;
+            ch[2] = ((i * 19) & 0xFF) as u8;
+            ch[3] = ((i * 37 + (i >> 5)) & 0xFF) as u8;
+        }
+        for off in (800..44_000).step_by(32) {
+            let blk = [0x10u8, 0x20, 0x33, 0x44, 0x10, 0x20, 0x55, 0x66];
+            fd5[off..off + 8].copy_from_slice(&blk);
+        }
+        for lvl in [5, 6] {
+            roundtrip(lvl, &hc_mid2, &mut scratch);
+            roundtrip(lvl, &fd5, &mut scratch);
+        }
+    }
+}

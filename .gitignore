@@ -6,6 +6,7 @@
 **/*.profdata
 **/*.gcno
 **/*.gcda
+/fuzz/target/
 /fuzz/corpus/
 /fuzz/artifacts/
 __pycache__/

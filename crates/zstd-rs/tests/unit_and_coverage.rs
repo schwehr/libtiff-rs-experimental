@@ -2924,3 +2924,555 @@ fn coverage_round1_tail_regions() {
     f_short.extend_from_slice(&short_seq_blk);
     assert!(decompress(&f_short).is_err());
 }
+
+#[test]
+fn round2_bounds_guards_fse_and_sequences_safe_s1t02_r2_001() {
+    // 1. fse::decompress_2state on an empty FseTable must reject cleanly without panic/OOB.
+    let empty_fse = FseTable::empty();
+    let mut out = Vec::new();
+    assert!(decompress_2state(&[0x01, 0x01], &empty_fse, 64, &mut out).is_err());
+
+    // 2. FseTable::decode_header_into with max_symbol > 255 must error cleanly.
+    let mut hdr_tbl = FseTable::empty();
+    assert!(hdr_tbl.decode_header_into(&[0u8; 8], 256, 9).is_err());
+
+    // 3. normalize_counts with table_log > FSE_MAX_TABLELOG (15) must return None cleanly.
+    assert!(normalize_counts(&[4, 4], 16).is_none());
+
+    // 4. encode_sequences with offset > u32::MAX - 3 errors cleanly, and encode_offset_with_rep
+    // saturates cleanly without overflow/wrap on u32::MAX.
+    for bad_off in [u32::MAX - 2, u32::MAX - 1, u32::MAX] {
+        let mut rep = INITIAL_REPCODES;
+        let mut encoded = Vec::new();
+        let bad_seq = [Sequence {
+            lit_length: 1,
+            match_length: 3,
+            offset: bad_off,
+        }];
+        assert!(encode_sequences(&bad_seq, &mut rep, &mut encoded).is_err());
+    }
+    let mut sat_rep = INITIAL_REPCODES;
+    assert_eq!(encode_offset_with_rep(u32::MAX, 1, &mut sat_rep), u32::MAX);
+    assert_eq!(sat_rep[0], u32::MAX);
+}
+
+#[test]
+fn round2_extra_coverage_decompress_compress_frame() {
+    // 1. Multi-block 4-stream Compressed -> 4-stream Treeless literals frame (decompress.rs:187-191).
+    let lits1: Vec<u8> = (0..512).map(|i| ((i * 7) % 13) as u8).collect();
+    let lits2: Vec<u8> = (0..512).map(|i| ((i * 11) % 13) as u8).collect();
+    let mut counts = [0u32; 256];
+    for &b in &lits1 {
+        counts[usize::from(b)] += 1;
+    }
+    let ct = HuffmanCTable::from_counts(&counts).unwrap();
+    let mut blk1 = Vec::new();
+    let mut lit_body1 = Vec::new();
+    ct.write_description(&mut lit_body1);
+    ct.compress_4_stream(&lits1, &mut lit_body1).unwrap();
+    write_compressed_literals_header(&mut blk1, false, true, lits1.len(), lit_body1.len());
+    blk1.extend_from_slice(&lit_body1);
+    blk1.push(0); // nb_seq = 0
+
+    let mut blk2 = Vec::new();
+    let mut lit_body2 = Vec::new();
+    ct.compress_4_stream(&lits2, &mut lit_body2).unwrap();
+    write_compressed_literals_header(&mut blk2, true, true, lits2.len(), lit_body2.len());
+    blk2.extend_from_slice(&lit_body2);
+    blk2.push(0); // nb_seq = 0
+
+    let mut frame_4t = Vec::new();
+    write_frame_header(
+        &mut frame_4t,
+        Some((lits1.len() + lits2.len()) as u64),
+        65_536,
+        0,
+        false,
+        true,
+    );
+    write_block_header(&mut frame_4t, false, BlockType::Compressed, blk1.len());
+    frame_4t.extend_from_slice(&blk1);
+    write_block_header(&mut frame_4t, true, BlockType::Compressed, blk2.len());
+    frame_4t.extend_from_slice(&blk2);
+    let mut expected_4t = lits1;
+    expected_4t.extend_from_slice(&lits2);
+    assert_eq!(decompress(&frame_4t).unwrap(), expected_4t);
+
+    // 2. Decoded size exceeding Frame_Content_Size in Raw/RLE/Compressed blocks (decompress.rs:527-529).
+    let mut f_over = Vec::new();
+    write_frame_header(&mut f_over, Some(8), 1024, 0, false, false);
+    write_block_header(&mut f_over, true, BlockType::Rle, 16);
+    f_over.push(b'Q');
+    assert!(decompress(&f_over).is_err());
+
+    let mut blk_seq_over = Vec::new();
+    write_raw_or_rle_literals_header(&mut blk_seq_over, true, 4);
+    blk_seq_over.push(b'Z');
+    let mut r_so = INITIAL_REPCODES;
+    encode_sequences(
+        &[Sequence {
+            lit_length: 4,
+            match_length: 10,
+            offset: 1,
+        }],
+        &mut r_so,
+        &mut blk_seq_over,
+    )
+    .unwrap();
+    let mut f_seq_over = Vec::new();
+    write_frame_header(&mut f_seq_over, Some(6), 1024, 0, false, false);
+    write_block_header(
+        &mut f_seq_over,
+        true,
+        BlockType::Compressed,
+        blk_seq_over.len(),
+    );
+    f_seq_over.extend_from_slice(&blk_seq_over);
+    assert!(decompress(&f_seq_over).is_err());
+
+    // 3. ZstdCCtx::compress_into exact-slice, small-slice, and fast compress_bound paths + >256K L1.
+    let small_in = b"hello zstd exact slice path testing repeated hello zstd!".repeat(3);
+    let comp_ref = zstd_rs::compress(&small_in, 3).unwrap();
+    let mut cctx = zstd_rs::ZstdCCtx::new();
+    let mut exact_dst = vec![0u8; comp_ref.len()];
+    let n_exact = cctx.compress_into(&small_in, &mut exact_dst, 3).unwrap();
+    assert_eq!(&exact_dst[..n_exact], &comp_ref[..]);
+    let mut too_small = vec![0u8; comp_ref.len() - 1];
+    assert!(matches!(
+        cctx.compress_into(&small_in, &mut too_small, 3),
+        Err(Error::DstTooSmall { .. })
+    ));
+    let mut bound_dst = vec![0u8; zstd_rs::compress_bound(small_in.len())];
+    let n_bound = cctx.compress_into(&small_in, &mut bound_dst, 3).unwrap();
+    assert_eq!(decompress(&bound_dst[..n_bound]).unwrap(), small_in);
+
+    // >256K L1 default window (1<<19) and clamped window (< 1<<19) hitting both (7,14,5,true) arms.
+    let big_l1: Vec<u8> = (0..300 * 1024)
+        .map(|i| ((i / 7) ^ (i & 31)) as u8)
+        .collect();
+    let c_big_l1 = zstd_rs::compress(&big_l1, 1).unwrap();
+    assert_eq!(decompress(&c_big_l1).unwrap(), big_l1);
+    let c_big_l1_smallwin = zstd_rs::compress_with_options(
+        &big_l1,
+        zstd_rs::CompressOptions {
+            level: 1,
+            window_size: Some(1 << 17),
+            ..zstd_rs::CompressOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(decompress(&c_big_l1_smallwin).unwrap(), big_l1);
+
+    // 4. frame.rs find_frame_compressed_size truncated edge cases.
+    let mut skip = Vec::new();
+    write_skippable_frame(&mut skip, 0, b"abcd").unwrap();
+    assert_eq!(find_frame_compressed_size(&skip).unwrap(), skip.len());
+    assert!(find_frame_compressed_size(&skip[..5]).is_err());
+    assert!(find_frame_compressed_size(&skip[..skip.len() - 1]).is_err());
+
+    let c_chk = zstd_rs::compress_with_options(
+        b"checksum frame truncation test data",
+        zstd_rs::CompressOptions {
+            level: 1,
+            checksum: true,
+            ..zstd_rs::CompressOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(find_frame_compressed_size(&c_chk).unwrap(), c_chk.len());
+    assert!(find_frame_compressed_size(&c_chk[..c_chk.len() - 1]).is_err());
+    assert!(find_frame_compressed_size(&c_chk[..8]).is_err());
+
+    // 5. decompress.rs remaining paths: under-FCS end check (527-529), 1-stream Compressed->Treeless,
+    // Decoder builder methods (.with_max_output_size / .with_max_window_size / .with_dict), and error paths.
+    let mut f_under = Vec::new();
+    write_frame_header(&mut f_under, Some(100), 1024, 0, false, false);
+    write_block_header(&mut f_under, true, BlockType::Rle, 16);
+    f_under.push(b'Z');
+    assert!(decompress(&f_under).is_err());
+
+    let mut f_under_raw = Vec::new();
+    write_frame_header(&mut f_under_raw, Some(100), 1024, 0, false, false);
+    write_block_header(&mut f_under_raw, true, BlockType::Raw, 8);
+    f_under_raw.extend_from_slice(b"12345678");
+    assert!(decompress(&f_under_raw).is_err());
+
+    // Treeless with no prior Huffman table (valid jump table >= 6 bytes) -> error.
+    let mut blk_bad_treeless = Vec::new();
+    write_compressed_literals_header(&mut blk_bad_treeless, true, true, 16, 8);
+    blk_bad_treeless.extend_from_slice(&[0u8; 8]);
+    let mut f_bad_tl = Vec::new();
+    write_frame_header(&mut f_bad_tl, None, 1024, 0, false, false);
+    write_block_header(
+        &mut f_bad_tl,
+        true,
+        BlockType::Compressed,
+        blk_bad_treeless.len(),
+    );
+    f_bad_tl.extend_from_slice(&blk_bad_treeless);
+    assert!(decompress(&f_bad_tl).is_err());
+
+    // Block exceeding block_size_max (window_size=1024): Rle header > 1024 (421) and Compressed sequences > 1024 (527-529).
+    let mut f_blk_over = Vec::new();
+    write_frame_header(&mut f_blk_over, None, 1024, 0, false, false);
+    write_block_header(&mut f_blk_over, true, BlockType::Rle, 1500);
+    f_blk_over.push(b'W');
+    assert!(decompress(&f_blk_over).is_err());
+
+    let mut blk_exp_over = Vec::new();
+    write_raw_or_rle_literals_header(&mut blk_exp_over, true, 4);
+    blk_exp_over.push(b'W');
+    let mut r_eo = INITIAL_REPCODES;
+    encode_sequences(
+        &[Sequence {
+            lit_length: 4,
+            match_length: 1200,
+            offset: 1,
+        }],
+        &mut r_eo,
+        &mut blk_exp_over,
+    )
+    .unwrap();
+    let mut f_exp_over = Vec::new();
+    write_frame_header(&mut f_exp_over, None, 1024, 0, false, false);
+    write_block_header(
+        &mut f_exp_over,
+        true,
+        BlockType::Compressed,
+        blk_exp_over.len(),
+    );
+    f_exp_over.extend_from_slice(&blk_exp_over);
+    assert!(decompress(&f_exp_over).is_err());
+
+    // Compressed literals with comp_size < header / zero comp_size -> error (decompress.rs:178, 220, 227).
+    let mut blk_bad_comp = Vec::new();
+    write_compressed_literals_header(&mut blk_bad_comp, false, false, 16, 0);
+    let mut f_bad_comp = Vec::new();
+    write_frame_header(&mut f_bad_comp, None, 1024, 0, false, false);
+    write_block_header(
+        &mut f_bad_comp,
+        true,
+        BlockType::Compressed,
+        blk_bad_comp.len(),
+    );
+    f_bad_comp.extend_from_slice(&blk_bad_comp);
+    assert!(decompress(&f_bad_comp).is_err());
+
+    let mut blk_bad_comp2 = Vec::new();
+    write_compressed_literals_header(&mut blk_bad_comp2, false, false, 16, 2);
+    blk_bad_comp2.extend_from_slice(&[130u8, 0]); // direct weights declaring 3 weights (needs 2 bytes after header byte) -> EOF inside desc
+    let mut f_bad_comp2 = Vec::new();
+    write_frame_header(&mut f_bad_comp2, None, 1024, 0, false, false);
+    write_block_header(
+        &mut f_bad_comp2,
+        true,
+        BlockType::Compressed,
+        blk_bad_comp2.len(),
+    );
+    f_bad_comp2.extend_from_slice(&blk_bad_comp2);
+    assert!(decompress(&f_bad_comp2).is_err());
+
+    // 1-stream Compressed -> 1-stream Treeless + Decoder builder methods.
+    let mut sl1 = vec![b'a'; 128];
+    sl1[0] = b'b';
+    sl1[1] = b'c';
+    let mut sc1 = [0u32; 256];
+    for &b in &sl1 {
+        sc1[usize::from(b)] += 1;
+    }
+    let ct1 = HuffmanCTable::from_counts(&sc1).unwrap();
+    let mut b1 = Vec::new();
+    let mut lb1 = Vec::new();
+    ct1.write_description(&mut lb1);
+    ct1.compress_1_stream(&sl1, &mut lb1);
+    write_compressed_literals_header(&mut b1, false, false, sl1.len(), lb1.len());
+    b1.extend_from_slice(&lb1);
+    b1.push(0);
+
+    let mut b2 = Vec::new();
+    let mut lb2 = Vec::new();
+    ct1.compress_1_stream(&sl1, &mut lb2);
+    write_compressed_literals_header(&mut b2, true, false, sl1.len(), lb2.len());
+    b2.extend_from_slice(&lb2);
+    b2.push(0);
+
+    let mut f_1t = Vec::new();
+    write_frame_header(
+        &mut f_1t,
+        Some((sl1.len() * 2) as u64),
+        1024,
+        0,
+        false,
+        true,
+    );
+    write_block_header(&mut f_1t, false, BlockType::Compressed, b1.len());
+    f_1t.extend_from_slice(&b1);
+    write_block_header(&mut f_1t, true, BlockType::Compressed, b2.len());
+    f_1t.extend_from_slice(&b2);
+    let mut dec = zstd_rs::Decoder::new(&f_1t[..])
+        .with_max_output_size(Some(1 << 20))
+        .with_max_window_size(1 << 20)
+        .with_dict(&[])
+        .unwrap();
+    let mut out_dec = Vec::new();
+    std::io::Read::read_to_end(&mut dec, &mut out_dec).unwrap();
+    let mut exp_1t = sl1.clone();
+    exp_1t.extend_from_slice(&sl1);
+    assert_eq!(out_dec, exp_1t);
+
+    // 4-stream Compressed literals with regen_size = 32 (< 256) valid & corrupt errors (decompress.rs:187-191).
+    let mut b_4s = Vec::new();
+    let mut lb_4s = Vec::new();
+    ct1.write_description(&mut lb_4s);
+    ct1.compress_4_stream(&sl1[..32], &mut lb_4s).unwrap();
+    write_compressed_literals_header(&mut b_4s, false, true, 32, lb_4s.len());
+    b_4s.extend_from_slice(&lb_4s);
+    b_4s.push(0);
+    let mut f_4s = Vec::new();
+    write_frame_header(&mut f_4s, Some(32), 1024, 0, false, false);
+    write_block_header(&mut f_4s, true, BlockType::Compressed, b_4s.len());
+    f_4s.extend_from_slice(&b_4s);
+    assert_eq!(decompress(&f_4s).unwrap(), &sl1[..32]);
+
+    let mut lb_bad32 = Vec::new();
+    ct1.write_description(&mut lb_bad32);
+    lb_bad32.extend_from_slice(&[0u8; 8]);
+    let mut b_c32_bad = Vec::new();
+    write_compressed_literals_header(&mut b_c32_bad, false, true, 32, lb_bad32.len());
+    b_c32_bad.extend_from_slice(&lb_bad32);
+    b_c32_bad.push(0);
+    let mut f_c32_bad = Vec::new();
+    write_frame_header(&mut f_c32_bad, None, 1024, 0, false, false);
+    write_block_header(&mut f_c32_bad, true, BlockType::Compressed, b_c32_bad.len());
+    f_c32_bad.extend_from_slice(&b_c32_bad);
+    assert!(decompress(&f_c32_bad).is_err());
+
+    // 4-stream Compressed (>=4096) & Treeless (>=2048 valid+bad and >=256) coverage (decompress.rs:178, 214-220, 227).
+    let sl2048: Vec<u8> = (0..2048)
+        .map(|i| match i % 4 {
+            0 => b'b',
+            1 => b'c',
+            _ => b'a',
+        })
+        .collect();
+    let mut lb_t2048 = Vec::new();
+    ct1.compress_4_stream(&sl2048, &mut lb_t2048).unwrap();
+    let mut b_t2048 = Vec::new();
+    write_compressed_literals_header(&mut b_t2048, true, true, 2048, lb_t2048.len());
+    b_t2048.extend_from_slice(&lb_t2048);
+    b_t2048.push(0);
+    let mut f_t2048 = Vec::new();
+    write_frame_header(
+        &mut f_t2048,
+        Some((sl1.len() + 2048) as u64),
+        4096,
+        0,
+        false,
+        false,
+    );
+    write_block_header(&mut f_t2048, false, BlockType::Compressed, b1.len());
+    f_t2048.extend_from_slice(&b1);
+    write_block_header(&mut f_t2048, true, BlockType::Compressed, b_t2048.len());
+    f_t2048.extend_from_slice(&b_t2048);
+    let mut exp_t2048 = sl1.clone();
+    exp_t2048.extend_from_slice(&sl2048);
+    assert_eq!(decompress(&f_t2048).unwrap(), exp_t2048);
+
+    // Trigger compress.rs::match_len_tail (chunks_exact(8) loop and trailing byte mismatch across strategies).
+    let mut ml_buf = Vec::with_capacity(4096);
+    for i in 0..400u16 {
+        ml_buf.push((i as u8).wrapping_mul(37).wrapping_add(11));
+    }
+    let pat24: Vec<u8> = (0..25u8)
+        .map(|i| i.wrapping_mul(13).wrapping_add(3))
+        .collect();
+    ml_buf.extend_from_slice(&pat24);
+    for i in 0..120u8 {
+        ml_buf.push(i ^ 0x5A);
+    }
+    ml_buf.extend_from_slice(&pat24[..23]);
+    ml_buf.push(0xFE);
+    for i in 0..80u8 {
+        ml_buf.push(i.wrapping_mul(7));
+    }
+    for lvl in [-1, 1, 3, 15] {
+        let comp = zstd_rs::compress(&ml_buf, lvl).unwrap();
+        assert_eq!(decompress(&comp).unwrap(), ml_buf);
+    }
+
+    let mut lb_bad4 = Vec::new();
+    ct1.write_description(&mut lb_bad4);
+    lb_bad4.extend_from_slice(&[0u8; 8]);
+    let mut b_c4096 = Vec::new();
+    write_compressed_literals_header(&mut b_c4096, false, true, 4096, lb_bad4.len());
+    b_c4096.extend_from_slice(&lb_bad4);
+    b_c4096.push(0);
+    let mut f_c4096 = Vec::new();
+    write_frame_header(&mut f_c4096, None, 4096, 0, false, false);
+    write_block_header(&mut f_c4096, true, BlockType::Compressed, b_c4096.len());
+    f_c4096.extend_from_slice(&b_c4096);
+    assert!(decompress(&f_c4096).is_err());
+
+    for t_regen in [2048usize, 300] {
+        let mut bt_bad = Vec::new();
+        write_compressed_literals_header(&mut bt_bad, true, true, t_regen, 8);
+        bt_bad.extend_from_slice(&[0u8; 8]);
+        bt_bad.push(0);
+        let mut f_tbad = Vec::new();
+        write_frame_header(&mut f_tbad, None, 4096, 0, false, false);
+        write_block_header(&mut f_tbad, false, BlockType::Compressed, b1.len());
+        f_tbad.extend_from_slice(&b1);
+        write_block_header(&mut f_tbad, true, BlockType::Compressed, bt_bad.len());
+        f_tbad.extend_from_slice(&bt_bad);
+        assert!(decompress(&f_tbad).is_err());
+    }
+    assert!(zstd_rs::compress_with_dict(b"abc", b"\x37\xA4\x30\xEC\x01", 3).is_err());
+    assert!(zstd_rs::find_frame_compressed_size(&[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00]).is_err());
+
+    // Compressed block decoding more bytes than declared Frame_Content_Size (decompress.rs:527-529).
+    let mut b_over_fcs = Vec::new();
+    write_raw_or_rle_literals_header(&mut b_over_fcs, false, 20);
+    b_over_fcs.extend_from_slice(&[b'Z'; 20]);
+    b_over_fcs.push(0);
+    let mut f_over_fcs = Vec::new();
+    write_frame_header(&mut f_over_fcs, Some(10), 1024, 0, false, false);
+    write_block_header(
+        &mut f_over_fcs,
+        true,
+        BlockType::Compressed,
+        b_over_fcs.len(),
+    );
+    f_over_fcs.extend_from_slice(&b_over_fcs);
+    assert!(decompress(&f_over_fcs).is_err());
+}
+
+#[test]
+fn round3_safe_s1t02_r3_001_and_conf_r3_001() {
+    // 1. SAFE-S1T02-R3-001: Frame A 'Z'*100 (compressed literals populating TLS literals_buf + tail)
+    // followed by Frame B decompress_into must NEVER leak 'Z' or touch dst[written..].
+    let frame_a = zstd_rs::compress(&[b'Z'; 100], 3).unwrap();
+    assert_eq!(decompress(&frame_a).unwrap(), vec![b'Z'; 100]);
+
+    let mut plain_b = Vec::with_capacity(8192);
+    for i in 0..8192usize {
+        plain_b.push(b'A' + ((i * 7 + (i >> 5)) % 26) as u8);
+    }
+    let frame_b_fcs = zstd_rs::compress(&plain_b, 5).unwrap();
+    let mut dst_fcs = vec![0xA5u8; plain_b.len() + 64];
+    let n_fcs = zstd_rs::decompress_into(&frame_b_fcs, &mut dst_fcs).unwrap();
+    assert_eq!(n_fcs, plain_b.len());
+    assert_eq!(&dst_fcs[..n_fcs], &plain_b[..]);
+    assert!(
+        dst_fcs[n_fcs..].iter().all(|&b| b == 0xA5),
+        "decompress_into touched dst[written..] with FCS present"
+    );
+
+    // Same Frame B with unknown FCS (None) via streaming Encoder with pledged None.
+    let mut enc_none = Encoder::new(Vec::new(), 5);
+    enc_none.write_all(&plain_b).unwrap();
+    let frame_b_none = enc_none.finish().unwrap();
+    assert!(frame_content_size(&frame_b_none).unwrap().is_none());
+    let _ = decompress(&frame_a).unwrap();
+    let mut dst_none = vec![0x5Au8; plain_b.len() + 64];
+    let n_none = zstd_rs::decompress_into(&frame_b_none, &mut dst_none).unwrap();
+    assert_eq!(n_none, plain_b.len());
+    assert_eq!(&dst_none[..n_none], &plain_b[..]);
+    assert!(
+        dst_none[n_none..].iter().all(|&b| b == 0x5A),
+        "decompress_into touched dst[written..] without FCS"
+    );
+
+    // 2. SAFE-S1T02-R3-001: WIDE_LL corrupt sequence (ll_m = 31 > 20 real literals) rejected
+    // cleanly even after Frame A 'Z'*100 populated TLS literals_buf.
+    let _ = decompress(&frame_a).unwrap();
+    let mut corrupt_wide = Vec::new();
+    write_frame_header(&mut corrupt_wide, None, 4096, 0, false, false);
+    // Block 0: 16-byte RLE priming out_p >= 8 so Block 1 enters exec_fast_sequences_no_dict.
+    write_block_header(&mut corrupt_wide, false, BlockType::Rle, 16);
+    corrupt_wide.push(b'P');
+    // Block 1: Compressed block with 20 compressed Huffman literals + RLE WIDE_LL sequences (ll_m=31).
+    let lits20: Vec<u8> = (0..20).map(|i| b'a' + (i % 4) as u8).collect();
+    let mut lcounts = [0u32; 256];
+    for &b in &lits20 {
+        lcounts[usize::from(b)] += 1;
+    }
+    let hct = HuffmanCTable::from_counts(&lcounts).unwrap();
+    let mut l_comp = Vec::new();
+    hct.write_description(&mut l_comp);
+    hct.compress_4_stream(&lits20, &mut l_comp).unwrap();
+    let mut blk1 = Vec::new();
+    write_compressed_literals_header(&mut blk1, false, true, lits20.len(), l_comp.len());
+    blk1.extend_from_slice(&l_comp);
+    // Sequences: nb_seq=2, modes: LL=RLE(1), OF=RLE(1), ML=RLE(1) -> (1<<6)|(1<<4)|(1<<2) = 0x54.
+    blk1.push(2);
+    blk1.push(0x54);
+    blk1.push(23); // LL code 23: base=28, extra=2 bits (val 3 -> ll_m=31)
+    blk1.push(1); // OF code 1: base=2, extra=1 bit (val 0 -> offset=2 -> off-1=1)
+    blk1.push(0); // ML code 0: base=3, extra=0 bits
+    let mut bw = BitWriterRev::new();
+    bw.write_bits(0, 1); // seq 0 OF extra (1 bit)
+    bw.write_bits(3, 2); // seq 0 LL extra (2 bits -> 28+3=31)
+    bw.write_bits(0, 1); // seq 1 OF extra
+    bw.write_bits(3, 2); // seq 1 LL extra
+    let mut seq_bits = Vec::new();
+    bw.finish_into(&mut seq_bits);
+    blk1.extend_from_slice(&seq_bits);
+    write_block_header(&mut corrupt_wide, true, BlockType::Compressed, blk1.len());
+    corrupt_wide.extend_from_slice(&blk1);
+    let mut wide_dst = vec![0x33u8; 256];
+    assert!(zstd_rs::decompress_into(&corrupt_wide, &mut wide_dst).is_err());
+
+    // Unpadded LitSource::Payload (Raw literals=20) with corrupt WIDE_LL sequence (ll_m=31 > 20).
+    let mut blk_raw_bad = Vec::new();
+    write_raw_or_rle_literals_header(&mut blk_raw_bad, false, lits20.len());
+    blk_raw_bad.extend_from_slice(&lits20);
+    blk_raw_bad.push(2);
+    blk_raw_bad.push(0x54);
+    blk_raw_bad.push(23);
+    blk_raw_bad.push(1);
+    blk_raw_bad.push(0);
+    blk_raw_bad.extend_from_slice(&seq_bits);
+    let mut corrupt_payload = Vec::new();
+    write_frame_header(&mut corrupt_payload, None, 4096, 0, false, false);
+    write_block_header(&mut corrupt_payload, false, BlockType::Rle, 16);
+    corrupt_payload.push(b'P');
+    write_block_header(
+        &mut corrupt_payload,
+        true,
+        BlockType::Compressed,
+        blk_raw_bad.len(),
+    );
+    corrupt_payload.extend_from_slice(&blk_raw_bad);
+    assert!(zstd_rs::decompress_into(&corrupt_payload, &mut wide_dst).is_err());
+
+    // 3. S1-T02-CONF-R3-001: 24 MiB (3 MiB random * 8) at level 19 roundtrips and deduplicates.
+    let mut rand3 = vec![0u8; 3 << 20];
+    let mut x = 0x1234_5678_9ABC_DEF0u64;
+    for ch in rand3.chunks_exact_mut(8) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        ch.copy_from_slice(&x.to_le_bytes());
+    }
+    let mut big24 = Vec::with_capacity(24 << 20);
+    for _ in 0..8 {
+        big24.extend_from_slice(&rand3);
+    }
+    let comp24 = zstd_rs::compress(&big24, 19).unwrap();
+    assert!(
+        comp24.len() < 3_300_000,
+        "24 MiB L19 failed cross-block dedup: {} bytes",
+        comp24.len()
+    );
+    assert_eq!(decompress(&comp24).unwrap(), big24);
+
+    // 4. Distinct strategy coverage across levels 1..=19 on >64 KiB structured payload (incl. RowGreedy L5, BtLazy2 L13..15).
+    let mut pat70k = Vec::with_capacity(72 * 1024);
+    for i in 0..(72 * 1024) {
+        pat70k.push(((i * 17) ^ (i >> 6) ^ (i % 97)) as u8);
+    }
+    for lvl in [1, 2, 4, 5, 6, 9, 13, 15, 19] {
+        let c = zstd_rs::compress(&pat70k, lvl).unwrap();
+        assert_eq!(decompress(&c).unwrap(), pat70k, "level {lvl} mismatch");
+    }
+}

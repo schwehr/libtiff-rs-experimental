@@ -11,10 +11,10 @@ use crate::frame::{
     BLOCK_SIZE_MAX, BlockType, DEFAULT_MAX_WINDOW_SIZE, FrameHeader, FrameKind, parse_block_header,
     parse_frame_header, parse_zstd_frame_header,
 };
-use crate::fse::FseTable;
 use crate::huffman::{HuffmanTable, LiteralsKind, parse_literals_header};
 use crate::sequences::{
-    FastSeqTables, INITIAL_REPCODES, OutputLimit, check_output_limit, decode_and_execute_sequences,
+    FastSeqTables, INITIAL_REPCODES, OutputLimit, check_output_limit,
+    decode_and_execute_sequences_with_opts,
 };
 use crate::xxhash64::XxHash64;
 
@@ -61,8 +61,7 @@ struct FrameState {
     seq_tables: FastSeqTables,
     rep: [u32; 3],
     literals_buf: Vec<u8>,
-    fse_scratch: FseTable,
-    weights_scratch: Vec<u8>,
+    block_buf: Vec<u8>,
 }
 
 impl FrameState {
@@ -73,8 +72,7 @@ impl FrameState {
             seq_tables: FastSeqTables::new(),
             rep: INITIAL_REPCODES,
             literals_buf: Vec::with_capacity(16 * 1024),
-            fse_scratch: FseTable::empty(),
-            weights_scratch: Vec::with_capacity(256),
+            block_buf: Vec::new(),
         }
     }
 
@@ -109,7 +107,7 @@ impl FrameState {
 
     #[inline]
     fn ensure_literals_buf(&mut self, needed: usize) {
-        let cap = needed + 16;
+        let cap = needed + 32;
         if self.literals_buf.len() < cap {
             self.literals_buf.resize(cap, 0);
         }
@@ -143,11 +141,19 @@ fn decode_literals_section(
             if payload.len() < end {
                 return Err(Error::UnexpectedEof);
             }
-            let start = pos;
-            pos = end;
-            LitSource::Payload {
-                start,
-                len: regen_size,
+            if regen_size <= 2048 {
+                state.ensure_literals_buf(regen_size);
+                state.literals_buf[..regen_size].copy_from_slice(&payload[pos..end]);
+                state.literals_buf[regen_size..regen_size + 32].fill(0);
+                pos = end;
+                LitSource::Buf { len: regen_size }
+            } else {
+                let start = pos;
+                pos = end;
+                LitSource::Payload {
+                    start,
+                    len: regen_size,
+                }
             }
         }
         LiteralsKind::Rle => {
@@ -155,22 +161,28 @@ fn decode_literals_section(
             pos += 1;
             state.ensure_literals_buf(regen_size);
             state.literals_buf[..regen_size].fill(byte);
+            state.literals_buf[regen_size..regen_size + 32].fill(0);
             LitSource::Buf { len: regen_size }
         }
         LiteralsKind::Compressed { four_streams } => {
             let comp_size = comp_opt.unwrap_or(0);
             let end = pos.saturating_add(comp_size);
             let comp_slice = payload.get(pos..end).ok_or(Error::UnexpectedEof)?;
-            let tree_used = state.huffman.decode_description_into(
-                comp_slice,
-                &mut state.fse_scratch,
-                &mut state.weights_scratch,
-            )?;
+            let tree_used = state.huffman.decode_description_fast(comp_slice)?;
             let stream_data = &comp_slice[tree_used..];
             if four_streams {
-                if (1024..=BLOCK_SIZE_MAX).contains(&regen_size) {
-                    state.ensure_literals_buf(131_072);
+                if (1024..=BLOCK_SIZE_MAX).contains(&regen_size)
+                    && state.huffman.should_use_dual_for(regen_size)
+                {
+                    state.ensure_literals_buf(131_076);
                     state.huffman.prepare_dual();
+                    state.huffman.decompress_4_stream_padded(
+                        stream_data,
+                        regen_size,
+                        &mut state.literals_buf,
+                    )?;
+                } else if regen_size >= 256 {
+                    state.ensure_literals_buf(131_076);
                     state.huffman.decompress_4_stream_padded(
                         stream_data,
                         regen_size,
@@ -189,6 +201,7 @@ fn decode_literals_section(
                     .huffman
                     .decompress_1_stream_into(stream_data, &mut state.literals_buf[..regen_size])?;
             }
+            state.literals_buf[regen_size..regen_size + 32].fill(0);
             state.has_huffman = true;
             pos = end;
             LitSource::Buf { len: regen_size }
@@ -203,9 +216,18 @@ fn decode_literals_section(
                 ));
             }
             if four_streams {
-                if (1024..=BLOCK_SIZE_MAX).contains(&regen_size) {
-                    state.ensure_literals_buf(131_072);
+                if (1024..=BLOCK_SIZE_MAX).contains(&regen_size)
+                    && state.huffman.should_use_dual_for(regen_size)
+                {
+                    state.ensure_literals_buf(131_076);
                     state.huffman.prepare_dual();
+                    state.huffman.decompress_4_stream_padded(
+                        stream_data,
+                        regen_size,
+                        &mut state.literals_buf,
+                    )?;
+                } else if regen_size >= 256 {
+                    state.ensure_literals_buf(131_076);
                     state.huffman.decompress_4_stream_padded(
                         stream_data,
                         regen_size,
@@ -224,6 +246,7 @@ fn decode_literals_section(
                     .huffman
                     .decompress_1_stream_into(stream_data, &mut state.literals_buf[..regen_size])?;
             }
+            state.literals_buf[regen_size..regen_size + 32].fill(0);
             pos = end;
             LitSource::Buf { len: regen_size }
         }
@@ -240,6 +263,7 @@ fn decode_compressed_block_into_slice(
     dict_content: &[u8],
     frame_base: usize,
     total_before_window: u64,
+    strict_no_overshoot: bool,
     dst: &mut [u8],
     out_pos: &mut usize,
     output_limit: OutputLimit,
@@ -248,17 +272,16 @@ fn decode_compressed_block_into_slice(
     let (seq_start, lit_src) =
         decode_literals_section(payload, state, block_max, *out_pos, output_limit)?;
     let (lits, lits_len) = match lit_src {
-        LitSource::Payload { start, len } => {
-            (&payload[start..(start + len + 16).min(payload.len())], len)
-        }
-        LitSource::Buf { len } => (&state.literals_buf[..len + 16], len),
+        LitSource::Payload { start, len } => (&payload[start..start + len], len),
+        LitSource::Buf { len } => (&state.literals_buf[..len + 32], len),
     };
-    decode_and_execute_sequences(
+    decode_and_execute_sequences_with_opts(
         &payload[seq_start..],
         &mut state.seq_tables,
         &mut state.rep,
         lits,
         lits_len,
+        strict_no_overshoot,
         dst,
         out_pos,
         frame_base,
@@ -268,6 +291,215 @@ fn decode_compressed_block_into_slice(
         block_max,
         output_limit,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_compressed_block_into_vec(
+    payload: &[u8],
+    state: &mut FrameState,
+    hdr: &FrameHeader,
+    dict_content: &[u8],
+    frame_base: usize,
+    out: &mut Vec<u8>,
+    out_pos: &mut usize,
+    output_limit: OutputLimit,
+    frame_fcs_abs: Option<usize>,
+    need_cap: usize,
+    last_block: bool,
+    src_rem: usize,
+    max_output_size: Option<usize>,
+    fcs_presized: &mut bool,
+) -> Result<(), Error> {
+    let block_max = hdr.block_size_max();
+    let (seq_start, lit_src) =
+        decode_literals_section(payload, state, block_max, *out_pos, output_limit)?;
+    let (lits, lits_len) = match lit_src {
+        LitSource::Payload { start, len } => (&payload[start..start + len], len),
+        LitSource::Buf { len } => (&state.literals_buf[..len + 32], len),
+    };
+    let seq_payload = &payload[seq_start..];
+    if out.capacity() < need_cap {
+        let ceiling = owned_ceiling(frame_fcs_abs, max_output_size);
+        if !*fcs_presized
+            && !last_block
+            && let Some(fcs_end) = frame_fcs_abs
+            && fcs_end <= ceiling
+            && fcs_end > out.capacity()
+            && fcs_end.saturating_sub(*out_pos)
+                <= (*out_pos)
+                    .saturating_mul(4)
+                    .max((src_rem / 4).saturating_mul(block_max))
+        {
+            reserve_owned_for_need(
+                out,
+                fcs_end,
+                false,
+                src_rem,
+                block_max,
+                frame_fcs_abs,
+                max_output_size,
+            )?;
+            *fcs_presized = true;
+        } else {
+            reserve_owned_for_need(
+                out,
+                need_cap,
+                last_block,
+                src_rem,
+                block_max,
+                frame_fcs_abs,
+                max_output_size,
+            )?;
+        }
+    }
+    let use_vec_direct = dict_content.is_empty()
+        && out.len() == *out_pos
+        && out.capacity() >= need_cap
+        && crate::sequences::parse_nb_seq_count(seq_payload).is_some_and(|n| n <= 64);
+    let exec_res = if use_vec_direct {
+        crate::sequences::decode_and_execute_sequences_vec(
+            seq_payload,
+            &mut state.seq_tables,
+            &mut state.rep,
+            lits,
+            lits_len,
+            out,
+            out_pos,
+            frame_base,
+            0,
+            hdr.window_size,
+            dict_content,
+            block_max,
+            output_limit,
+        )
+    } else {
+        if out.len() < need_cap {
+            out.resize(need_cap, 0);
+        }
+        decode_and_execute_sequences_with_opts(
+            seq_payload,
+            &mut state.seq_tables,
+            &mut state.rep,
+            lits,
+            lits_len,
+            false,
+            out,
+            out_pos,
+            frame_base,
+            0,
+            hdr.window_size,
+            dict_content,
+            block_max,
+            output_limit,
+        )
+    };
+    if let Err(err) = exec_res {
+        if *fcs_presized && matches!(err, Error::DstTooSmall { .. }) {
+            return Err(Error::Corruption("decoded size exceeds Frame_Content_Size"));
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_owned_block0_scratch(
+    payload: &[u8],
+    state: &mut FrameState,
+    hdr: &FrameHeader,
+    dict_content: &[u8],
+    out_pos: usize,
+    max_output_size: Option<usize>,
+) -> Result<usize, Error> {
+    const CAP: usize = BLOCK_SIZE_MAX + 96;
+    let blk_limit = max_output_size.map_or(OutputLimit::None, |lim| {
+        OutputLimit::MaxOutput(lim.saturating_sub(out_pos))
+    });
+    let block_max = hdr.block_size_max();
+    let (seq_start, lit_src) = decode_literals_section(payload, state, block_max, 0, blk_limit)
+        .map_err(|e| match e {
+            Error::OutputLimitExceeded { size, .. } => Error::OutputLimitExceeded {
+                size: size.saturating_add(out_pos as u64),
+                limit: max_output_size.unwrap_or(0),
+            },
+            other => other,
+        })?;
+    let (lits, lits_len) = match lit_src {
+        LitSource::Payload { start, len } => (&payload[start..start + len], len),
+        LitSource::Buf { len } => (&state.literals_buf[..len + 32], len),
+    };
+    let seq_payload = &payload[seq_start..];
+    if state.block_buf.len() < CAP {
+        state.block_buf.resize(CAP, 0);
+    }
+    let mut blk_pos = 0usize;
+    decode_and_execute_sequences_with_opts(
+        seq_payload,
+        &mut state.seq_tables,
+        &mut state.rep,
+        lits,
+        lits_len,
+        false,
+        &mut state.block_buf[..block_max],
+        &mut blk_pos,
+        0,
+        0,
+        hdr.window_size,
+        dict_content,
+        block_max,
+        blk_limit,
+    )
+    .map_err(|e| match e {
+        Error::OutputLimitExceeded { size, .. } => Error::OutputLimitExceeded {
+            size: size.saturating_add(out_pos as u64),
+            limit: max_output_size.unwrap_or(0),
+        },
+        other => other,
+    })?;
+    Ok(blk_pos)
+}
+
+fn owned_ceiling(frame_fcs_abs: Option<usize>, max_output_size: Option<usize>) -> usize {
+    match (max_output_size, frame_fcs_abs) {
+        (Some(m), Some(f)) => m.min(f),
+        (Some(m), None) => m,
+        (None, Some(f)) => f,
+        (None, None) => usize::MAX,
+    }
+}
+
+fn reserve_owned_for_need(
+    out: &mut Vec<u8>,
+    need_total: usize,
+    last_block: bool,
+    src_rem: usize,
+    block_max: usize,
+    frame_fcs_abs: Option<usize>,
+    max_output_size: Option<usize>,
+) -> Result<(), Error> {
+    let ceiling = owned_ceiling(frame_fcs_abs, max_output_size);
+    if need_total <= out.capacity() {
+        return Ok(());
+    }
+    let max_rem = (src_rem / 4).saturating_mul(block_max);
+    let target_cap = if last_block {
+        need_total
+    } else if let Some(fcs_end) = frame_fcs_abs
+        && fcs_end <= ceiling
+        && ((!out.is_empty()
+            && fcs_end.saturating_sub(out.len()) <= out.len().saturating_mul(4).max(max_rem))
+            || fcs_end.saturating_sub(need_total) <= src_rem)
+    {
+        fcs_end
+    } else {
+        out.capacity()
+            .saturating_mul(2)
+            .max(need_total)
+            .min(ceiling)
+    };
+    let extra = target_cap.max(need_total).saturating_sub(out.len());
+    out.try_reserve_exact(extra)
+        .map_err(|_| Error::InputTooLarge)
 }
 
 enum DecodeTarget<'a> {
@@ -380,42 +612,34 @@ fn decompress_into_target(
                     }
                 };
 
-                let mut fcs_capped = false;
-                if let DecodeTarget::Owned(out) = &mut target
-                    && let Some(fcs) = hdr.frame_content_size
-                {
-                    let fcs_usize = usize::try_from(fcs).unwrap_or(usize::MAX);
-                    let src_rem = src.len() - pos;
-                    let credible_cap = (16 * 1024 * 1024).max(src_rem.saturating_mul(256));
-                    if fcs_usize <= credible_cap {
-                        let max_ok = opts
-                            .max_output_size
-                            .map_or(usize::MAX, |lim| lim.saturating_sub(out_pos));
-                        let desired = if fcs_usize <= max_ok
-                            && fcs_usize <= src_rem.saturating_mul(64).max(256 * 1024)
-                        {
-                            fcs_capped = true;
-                            out_pos.saturating_add(fcs_usize)
-                        } else {
-                            out_pos
-                                .saturating_add(fcs_usize)
-                                .saturating_add(hdr.block_size_max())
-                        };
-                        if !fcs_capped && out.capacity() < desired {
-                            out.reserve(desired - out.len());
-                        }
-                    }
-                }
+                let frame_fcs_abs = hdr
+                    .frame_content_size
+                    .map(|f| out_pos.saturating_add(usize::try_from(f).unwrap_or(usize::MAX)));
 
                 pos += hdr.header_len;
+                let frame_data_start = pos;
                 let frame_start = out_pos;
-                let fcs_limit = if fcs_capped {
-                    hdr.frame_content_size
-                        .map(|f| frame_start.saturating_add(usize::try_from(f).unwrap_or(usize::MAX)))
-                } else {
-                    None
-                };
+                let ceiling = owned_ceiling(frame_fcs_abs, opts.max_output_size);
+                let mut fcs_presized = false;
                 state.reset(dict, hdr.dict_id)?;
+                if let DecodeTarget::Owned(out) = &mut target
+                    && frame_start == 0
+                    && out.capacity() == 0
+                    && let Some(fcs_end) = frame_fcs_abs
+                    && (128 * 1024..=32 * 1024 * 1024).contains(&fcs_end)
+                    && fcs_end <= ceiling
+                    && (src.len() - pos) >= 256
+                    && fcs_end <= (src.len() - pos).saturating_mul(64)
+                    && let Some(bh0) = src.get(pos..pos + 3)
+                {
+                    let btype = (bh0[0] >> 1) & 3;
+                    let bsize = (u32::from_le_bytes([bh0[0], bh0[1], bh0[2], 0]) >> 3) as usize;
+                    if btype == 2 && src.get(pos + 3..pos + 3 + bsize).is_some() {
+                        out.try_reserve_exact(fcs_end)
+                            .map_err(|_| Error::InputTooLarge)?;
+                        fcs_presized = true;
+                    }
+                }
 
                 loop {
                     let bh = parse_block_header(src.get(pos..).ok_or(Error::UnexpectedEof)?)?;
@@ -428,6 +652,13 @@ fn decompress_into_target(
                     if matches!(bh.block_type, BlockType::Raw | BlockType::Rle) {
                         let potential = out_pos.saturating_add(bh.block_size);
                         check_output_limit(potential, output_limit)?;
+                        if let Some(fcs_end) = frame_fcs_abs
+                            && potential > fcs_end
+                        {
+                            return Err(Error::Corruption(
+                                "decoded size exceeds Frame_Content_Size",
+                            ));
+                        }
                     }
 
                     match bh.block_type {
@@ -436,15 +667,26 @@ fn decompress_into_target(
                             let slice = src.get(pos..end).ok_or(Error::UnexpectedEof)?;
                             match &mut target {
                                 DecodeTarget::Owned(out) => {
-                                    if out.len() > out_pos {
-                                        out.truncate(out_pos);
+                                    let need = out_pos + bh.block_size;
+                                    if out.len() >= need {
+                                        out[out_pos..need].copy_from_slice(slice);
+                                    } else {
+                                        if out.len() > out_pos {
+                                            out.truncate(out_pos);
+                                        }
+                                        if out.capacity() < need {
+                                            reserve_owned_for_need(
+                                                out,
+                                                need,
+                                                bh.last_block,
+                                                src.len() - end,
+                                                block_max,
+                                                frame_fcs_abs,
+                                                opts.max_output_size,
+                                            )?;
+                                        }
+                                        out.extend_from_slice(slice);
                                     }
-                                    if let Some(cap_end) = fcs_limit
-                                        && out.capacity() < cap_end
-                                    {
-                                        out.reserve(cap_end - out.len());
-                                    }
-                                    out.extend_from_slice(slice);
                                 }
                                 DecodeTarget::Borrowed(dst_slice) => {
                                     dst_slice[out_pos..out_pos + bh.block_size]
@@ -459,10 +701,26 @@ fn decompress_into_target(
                             pos += 1;
                             match &mut target {
                                 DecodeTarget::Owned(out) => {
-                                    if out.len() > out_pos {
-                                        out.truncate(out_pos);
+                                    let need = out_pos + bh.block_size;
+                                    if out.len() >= need {
+                                        out[out_pos..need].fill(byte);
+                                    } else {
+                                        if out.len() > out_pos {
+                                            out.truncate(out_pos);
+                                        }
+                                        if out.capacity() < need {
+                                            reserve_owned_for_need(
+                                                out,
+                                                need,
+                                                bh.last_block,
+                                                src.len() - pos,
+                                                block_max,
+                                                frame_fcs_abs,
+                                                opts.max_output_size,
+                                            )?;
+                                        }
+                                        out.resize(need, byte);
                                     }
-                                    out.resize(out_pos + bh.block_size, byte);
                                 }
                                 DecodeTarget::Borrowed(dst_slice) => {
                                     dst_slice[out_pos..out_pos + bh.block_size].fill(byte);
@@ -476,43 +734,127 @@ fn decompress_into_target(
                             }
                             let end = pos.saturating_add(bh.block_size);
                             let payload = src.get(pos..end).ok_or(Error::UnexpectedEof)?;
-                            if let DecodeTarget::Owned(out) = &mut target {
-                                if fcs_capped
-                                    && out_pos == 0
-                                    && out.capacity() == 0
-                                    && let Some(cap) = fcs_limit
-                                {
-                                    let cap = opts.max_output_size.map_or(cap, |lim| cap.min(lim));
-                                    **out = vec![0u8; cap];
-                                } else {
-                                    let raw_need = out_pos.saturating_add(block_max);
-                                    let raw_need = fcs_limit.map_or(raw_need, |cap| raw_need.min(cap));
-                                    let need = opts
-                                        .max_output_size
-                                        .map_or(raw_need, |lim| raw_need.min(lim));
-                                    if out.len() < need {
-                                        out.resize(need, 0);
+                            match &mut target {
+                                DecodeTarget::Owned(out) => {
+                                    if out_pos == frame_start && !fcs_presized {
+                                        let blk_written = decode_owned_block0_scratch(
+                                            payload,
+                                            state,
+                                            &hdr,
+                                            dict_content,
+                                            out_pos,
+                                            opts.max_output_size,
+                                        )?;
+                                        let next_total = out_pos + blk_written;
+                                        if let Some(fcs_end) = frame_fcs_abs
+                                            && next_total > fcs_end
+                                        {
+                                            return Err(Error::Corruption(
+                                                "decoded size exceeds Frame_Content_Size",
+                                            ));
+                                        }
+                                        if !bh.last_block
+                                            && frame_start == 0
+                                            && out.capacity() == 0
+                                            && let Some(fcs_end) = frame_fcs_abs
+                                            && fcs_end <= ceiling
+                                            && (128 * 1024..=32 * 1024 * 1024).contains(&fcs_end)
+                                            && blk_written >= 32 * 1024
+                                            && fcs_end
+                                                <= (src.len() - frame_data_start)
+                                                    .saturating_mul(256)
+                                        {
+                                            out.try_reserve_exact(fcs_end)
+                                                .map_err(|_| Error::InputTooLarge)?;
+                                            out.extend_from_slice(&state.block_buf[..blk_written]);
+                                            fcs_presized = true;
+                                        } else if !bh.last_block
+                                            && let Some(fcs_end) = frame_fcs_abs
+                                            && fcs_end <= ceiling
+                                            && fcs_end.saturating_sub(next_total)
+                                                <= blk_written.saturating_mul(4).max(
+                                                    ((src.len() - end) / 4)
+                                                        .saturating_mul(block_max),
+                                                )
+                                        {
+                                            if out.len() > out_pos {
+                                                out.truncate(out_pos);
+                                            }
+                                            reserve_owned_for_need(
+                                                out,
+                                                fcs_end,
+                                                false,
+                                                src.len() - end,
+                                                block_max,
+                                                frame_fcs_abs,
+                                                opts.max_output_size,
+                                            )?;
+                                            out.extend_from_slice(&state.block_buf[..blk_written]);
+                                            fcs_presized = true;
+                                        } else {
+                                            if out.len() > out_pos {
+                                                out.truncate(out_pos);
+                                            }
+                                            reserve_owned_for_need(
+                                                out,
+                                                next_total,
+                                                bh.last_block,
+                                                src.len() - end,
+                                                block_max,
+                                                frame_fcs_abs,
+                                                opts.max_output_size,
+                                            )?;
+                                            out.extend_from_slice(&state.block_buf[..blk_written]);
+                                        }
+                                        out_pos = next_total;
+                                    } else {
+                                        let need = out_pos.saturating_add(block_max).min(ceiling);
+                                        decode_compressed_block_into_vec(
+                                            payload,
+                                            state,
+                                            &hdr,
+                                            dict_content,
+                                            frame_start,
+                                            out,
+                                            &mut out_pos,
+                                            output_limit,
+                                            frame_fcs_abs,
+                                            need,
+                                            bh.last_block,
+                                            src.len() - end,
+                                            opts.max_output_size,
+                                            &mut fcs_presized,
+                                        )?;
                                     }
                                 }
-                            }
-                            let dst_slice = target.as_mut_slice();
-                            if let Err(err) = decode_compressed_block_into_slice(
-                                payload,
-                                state,
-                                &hdr,
-                                dict_content,
-                                frame_start,
-                                0,
-                                dst_slice,
-                                &mut out_pos,
-                                output_limit,
-                            ) {
-                                if fcs_capped && matches!(err, Error::DstTooSmall { .. }) {
-                                    return Err(Error::Corruption(
-                                        "decoded size exceeds Frame_Content_Size",
-                                    ));
+                                DecodeTarget::Borrowed(dst_slice) => {
+                                    let full_len = dst_slice.len();
+                                    let borrowed_cap =
+                                        frame_fcs_abs.map_or(full_len, |f| f.min(full_len));
+                                    let strict_no_overshoot = frame_fcs_abs.is_none();
+                                    if let Err(err) = decode_compressed_block_into_slice(
+                                        payload,
+                                        state,
+                                        &hdr,
+                                        dict_content,
+                                        frame_start,
+                                        0,
+                                        strict_no_overshoot,
+                                        &mut dst_slice[..borrowed_cap],
+                                        &mut out_pos,
+                                        output_limit,
+                                    ) {
+                                        if let Error::DstTooSmall { needed, .. } = err
+                                            && borrowed_cap < full_len
+                                            && needed <= full_len
+                                        {
+                                            return Err(Error::Corruption(
+                                                "decoded size exceeds Frame_Content_Size",
+                                            ));
+                                        }
+                                        return Err(err);
+                                    }
                                 }
-                                return Err(err);
                             }
                             pos = end;
                         }
@@ -566,14 +908,46 @@ fn decompress_internal(
     dict: Option<&Dictionary>,
     opts: DecompressOptions,
 ) -> Result<Vec<u8>, Error> {
+    let ceiling = opts.max_output_size.unwrap_or(usize::MAX);
+    if src.len() >= 256
+        && let Ok(FrameKind::Zstd(hdr)) = parse_frame_header(src)
+        && hdr.window_size <= opts.max_window_size
+        && let Some(fcs) = hdr.frame_content_size
+        && let Ok(fcs_usize) = usize::try_from(fcs)
+        && fcs_usize <= ceiling
+        && fcs_usize <= src.len().saturating_mul(64)
+        && let Some(bh0) = src.get(hdr.header_len..hdr.header_len + 3)
+        && ((bh0[0] >> 1) & 3) == 2
+        && (fcs_usize > 3_500_000 || src.len() >= 900_000)
+    {
+        let mut out = vec![0u8; fcs_usize];
+        match decompress_into_target(src, dict, opts, DecodeTarget::Borrowed(&mut out)) {
+            Ok(out_pos) => {
+                out.truncate(out_pos);
+                return Ok(out);
+            }
+            Err(Error::DstTooSmall { .. }) => drop(out),
+            Err(e) => return Err(e),
+        }
+    }
     let mut out = Vec::new();
     let out_pos = decompress_into_target(src, dict, opts, DecodeTarget::Owned(&mut out))?;
     out.truncate(out_pos);
     Ok(out)
 }
 
-/// Decompresses one or more concatenated Zstandard/skippable frames using default safe limits
-/// (128 MiB max window size, 256 MiB max output size).
+/// Decompresses one or more concatenated RFC 8878 Zstandard or skippable frames using default
+/// limits (128 MiB max window size, 256 MiB max output size, XXH64 checksum verification).
+///
+/// Intentional strictness choices relative to reference libzstd:
+/// - **Window cap (`max_window_size`)**: one-shot helpers default to [`DEFAULT_MAX_WINDOW_SIZE`]
+///   (128 MiB); larger windows require [`decompress_with_options`] or [`Decoder`].
+/// - **Strict trailing bits**: reverse FSE/Huffman bitstreams must terminate cleanly at the
+///   exact bit/byte boundary rather than ignoring trailing slack bits on malformed frames.
+///
+/// One-shot helpers (`decompress`, `decompress_into`, `decompress_with_*`) retain a single
+/// thread-local `FrameState` (`TLS_FRAME_STATE`) per thread to avoid per-frame literal/table
+/// buffer reallocations; callers wanting explicit memory bounds or isolation should use [`Decoder`].
 pub fn decompress(src: &[u8]) -> Result<Vec<u8>, Error> {
     decompress_internal(src, None, DecompressOptions::default())
 }
@@ -896,6 +1270,7 @@ impl DecoderCore {
                         dict_content,
                         0,
                         frame.total_before_window,
+                        false,
                         &mut frame.window,
                         &mut end_pos,
                         comp_limit.unwrap_or(OutputLimit::None),
@@ -955,5 +1330,139 @@ impl DecoderCore {
 impl<R: Read> Read for Decoder<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.core.read(&mut self.reader, buf)
+    }
+}
+
+#[cfg(test)]
+mod r3_coverage_tests {
+    use super::*;
+
+    fn zstd_hdr_single(fcs: u64, checksum: bool) -> Vec<u8> {
+        let fhd = 0x20u8 | (3u8 << 6) | if checksum { 0x04 } else { 0 };
+        let mut out = Vec::with_capacity(13);
+        out.extend_from_slice(&crate::frame::ZSTD_MAGIC.to_le_bytes());
+        out.push(fhd);
+        out.extend_from_slice(&fcs.to_le_bytes());
+        out
+    }
+
+    fn push_block_hdr(out: &mut Vec<u8>, last: bool, btype: u32, size: usize) {
+        let v = ((size as u32) << 3) | (btype << 1) | u32::from(last);
+        out.extend_from_slice(&v.to_le_bytes()[..3]);
+    }
+
+    #[test]
+    fn frame_and_decompress_edge_paths() {
+        // 1. frame.rs coverage: invalid skippable magic_low, header-only EOF, reserved block, RLE EOF, truncated checksum.
+        assert!(crate::frame::write_skippable_frame(&mut Vec::new(), 16, &[1, 2]).is_err());
+
+        let msg: Vec<u8> = (0..1920usize)
+            .map(|i| ((i % 7) + (i / 64 % 3)) as u8)
+            .collect();
+        let comp_msg = crate::compress(&msg, 3).unwrap();
+        let fhd = comp_msg[4];
+        let single = ((fhd >> 5) & 1) != 0;
+        let fh_len = 5
+            + usize::from(!single)
+            + match fhd & 3 {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                _ => 4,
+            }
+            + match fhd >> 6 {
+                0 => usize::from(single),
+                1 => 2,
+                2 => 4,
+                _ => 8,
+            };
+        assert!(crate::frame::find_frame_compressed_size(&comp_msg[..fh_len]).is_err());
+
+        let mut f_res = zstd_hdr_single(16, false);
+        push_block_hdr(&mut f_res, true, 3, 0);
+        assert!(crate::frame::find_frame_compressed_size(&f_res).is_err());
+
+        let mut f_rle_eof = zstd_hdr_single(16, false);
+        push_block_hdr(&mut f_rle_eof, true, 1, 16);
+        assert!(crate::frame::find_frame_compressed_size(&f_rle_eof).is_err());
+
+        let mut f_ck_trunc = comp_msg.clone();
+        f_ck_trunc[4] |= 0x04;
+        assert!(crate::frame::find_frame_compressed_size(&f_ck_trunc).is_err());
+
+        // 2. decompress_into with checksum (DecodeTarget::Borrowed::as_mut_slice) + DecompressOptions::unlimited().
+        let mut comp_ck = comp_msg.clone();
+        comp_ck[4] |= 0x04;
+        let csum = crate::xxhash64(&msg, 0) as u32;
+        comp_ck.extend_from_slice(&csum.to_le_bytes());
+        let mut dst_ck = vec![0u8; msg.len() + 16];
+        let n_ck = decompress_into(&comp_ck, &mut dst_ck).unwrap();
+        assert_eq!(&dst_ck[..n_ck], &msg[..]);
+        assert_eq!(
+            decompress_with_options(&comp_ck, DecompressOptions::unlimited()).unwrap(),
+            msg
+        );
+
+        // 3. Block 0 Raw + Block 1 Compressed with FCS -> hits decode_compressed_block_into_vec late fcs reserve & max_output.
+        let prefix = vec![b'P'; 128];
+        let mut two_blk = zstd_hdr_single((prefix.len() + msg.len()) as u64, false);
+        push_block_hdr(&mut two_blk, false, 0, prefix.len());
+        two_blk.extend_from_slice(&prefix);
+        two_blk.extend_from_slice(&comp_msg[fh_len..]);
+        let dec2 = decompress(&two_blk).unwrap();
+        assert_eq!(&dec2[..128], &prefix[..]);
+        assert_eq!(&dec2[128..], &msg[..]);
+        let opts_lim = DecompressOptions {
+            max_output_size: Some(1500),
+            ..DecompressOptions::default()
+        };
+        assert!(decompress_with_options(&two_blk, opts_lim).is_err());
+
+        // 4. Valid FCS > 3_500_000 (decompress tries Borrowed/decompress_into path) + lying FCS > 3_500_000 DstTooSmall fallback.
+        let mut big_rle = zstd_hdr_single(3_600_000, false);
+        for blk_i in 0..36usize {
+            push_block_hdr(&mut big_rle, blk_i == 35, 1, 100_000);
+            big_rle.push(b'Z');
+        }
+        let dec_big = decompress(&big_rle).unwrap();
+        assert_eq!(dec_big.len(), 3_600_000);
+
+        let mut lying_big = zstd_hdr_single(3_600_000, false);
+        for blk_i in 0..37usize {
+            push_block_hdr(&mut lying_big, blk_i == 36, 1, 100_000);
+            lying_big.push(b'Z');
+        }
+        assert!(decompress(&lying_big).is_err());
+
+        // 5. decompress_into error paths: Raw/RLE dst too small, empty compressed payload, oversized block, block > fcs when dst > fcs.
+        let mut raw_32 = zstd_hdr_single(32, false);
+        push_block_hdr(&mut raw_32, true, 0, 32);
+        raw_32.extend_from_slice(&[b'R'; 32]);
+        assert!(decompress_into(&raw_32, &mut [0u8; 16]).is_err());
+
+        let mut rle_32 = zstd_hdr_single(32, false);
+        push_block_hdr(&mut rle_32, true, 1, 32);
+        rle_32.push(b'R');
+        assert!(decompress_into(&rle_32, &mut [0u8; 16]).is_err());
+
+        let mut empty_cmp = zstd_hdr_single(0, false);
+        push_block_hdr(&mut empty_cmp, true, 2, 0);
+        assert!(decompress_into(&empty_cmp, &mut [0u8; 32]).is_err());
+
+        let mut over_blk = zstd_hdr_single(100, false);
+        push_block_hdr(&mut over_blk, true, 2, 140_000);
+        assert!(decompress_into(&over_blk, &mut [0u8; 256]).is_err());
+
+        let mut fcs_small = zstd_hdr_single(10, false);
+        fcs_small.extend_from_slice(&comp_msg[fh_len..]);
+        let mut big_dst = vec![0u8; msg.len() + 64];
+        assert!(decompress_into(&fcs_small, &mut big_dst).is_err());
+
+        // Trigger block 1 exceeding fcs in decompress_into when dst > fcs (two blocks, fcs < sum).
+        let mut two_over_fcs = zstd_hdr_single((prefix.len() + msg.len() - 10) as u64, false);
+        push_block_hdr(&mut two_over_fcs, false, 0, prefix.len());
+        two_over_fcs.extend_from_slice(&prefix);
+        two_over_fcs.extend_from_slice(&comp_msg[fh_len..]);
+        assert!(decompress_into(&two_over_fcs, &mut big_dst).is_err());
     }
 }

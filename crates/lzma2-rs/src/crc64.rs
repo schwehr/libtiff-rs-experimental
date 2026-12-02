@@ -34,6 +34,7 @@ impl Crc32Hasher {
     }
 
     /// Feed a slice of bytes into the CRC-32 state.
+    #[inline]
     pub fn update(&mut self, data: &[u8]) {
         self.state = crc32_ieee(self.state, data);
     }
@@ -59,6 +60,7 @@ impl Crc64Hasher {
     }
 
     /// Feed a slice of bytes into the CRC-64 state.
+    #[inline]
     pub fn update(&mut self, data: &[u8]) {
         self.state = crc64_ecma182(self.state, data);
     }

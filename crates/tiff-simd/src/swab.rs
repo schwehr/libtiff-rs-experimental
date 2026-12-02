@@ -375,6 +375,145 @@ pub fn swab_triples(data: &mut [u8]) {
     }
 }
 
+/// Swap byte order of unaligned 16-bit elements in a byte slice using the detected [`SimdLevel`].
+#[inline]
+pub fn swab_u16_bytes(data: &mut [u8]) {
+    swab_u16_bytes_with_level(data, SimdLevel::detect());
+}
+
+/// Swap byte order of unaligned 16-bit elements in a byte slice using an explicit [`SimdLevel`].
+pub fn swab_u16_bytes_with_level(data: &mut [u8], level: SimdLevel) {
+    let n = data.len() & !1;
+    if n == 0 {
+        return;
+    }
+    let slice = &mut data[..n];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if level == SimdLevel::Avx2 && n >= 32 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: `avx2` CPU support checked above; `slice` uniquely owns `n` bytes (`n <= isize::MAX`, even).
+            unsafe { avx2_swab_bytes(n, slice.as_mut_ptr(), 2) };
+            return;
+        }
+        if matches!(level, SimdLevel::Sse41 | SimdLevel::Avx2)
+            && n >= 16
+            && std::is_x86_feature_detected!("sse4.1")
+            && std::is_x86_feature_detected!("ssse3")
+        {
+            // SAFETY: `sse4.1` and `ssse3` CPU support checked above; `slice` uniquely owns `n` bytes.
+            unsafe { ssse3_swab_bytes(n, slice.as_mut_ptr(), 2) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if level == SimdLevel::Neon && n >= 16 && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: `neon` CPU support checked immediately above; `slice` is uniquely borrowed.
+        unsafe { neon_swab_u16_bytes(slice) };
+        return;
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = level;
+    let mut chunks8 = slice.chunks_exact_mut(8);
+    for chunk in &mut chunks8 {
+        let v = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let swapped = ((v & 0x00FF_00FF_00FF_00FF) << 8) | ((v & 0xFF00_FF00_FF00_FF00) >> 8);
+        chunk.copy_from_slice(&swapped.to_ne_bytes());
+    }
+    for c in chunks8.into_remainder().chunks_exact_mut(2) {
+        c.swap(0, 1);
+    }
+}
+
+/// Swap byte order of unaligned 32-bit elements in a byte slice using the detected [`SimdLevel`].
+#[inline]
+pub fn swab_u32_bytes(data: &mut [u8]) {
+    swab_u32_bytes_with_level(data, SimdLevel::detect());
+}
+
+/// Swap byte order of unaligned 32-bit elements in a byte slice using an explicit [`SimdLevel`].
+pub fn swab_u32_bytes_with_level(data: &mut [u8], level: SimdLevel) {
+    let n = data.len() & !3;
+    if n == 0 {
+        return;
+    }
+    let slice = &mut data[..n];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if level == SimdLevel::Avx2 && n >= 32 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: `avx2` CPU support checked above; `slice` uniquely owns `n` bytes (`n % 4 == 0`).
+            unsafe { avx2_swab_bytes(n, slice.as_mut_ptr(), 4) };
+            return;
+        }
+        if matches!(level, SimdLevel::Sse41 | SimdLevel::Avx2)
+            && n >= 16
+            && std::is_x86_feature_detected!("sse4.1")
+            && std::is_x86_feature_detected!("ssse3")
+        {
+            // SAFETY: `sse4.1` and `ssse3` CPU support checked above; `slice` uniquely owns `n` bytes.
+            unsafe { ssse3_swab_bytes(n, slice.as_mut_ptr(), 4) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if level == SimdLevel::Neon && n >= 16 && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: `neon` CPU support checked immediately above; `slice` is uniquely borrowed.
+        unsafe { neon_swab_u32_bytes(slice) };
+        return;
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = level;
+    for c in slice.chunks_exact_mut(4) {
+        let v = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]).swap_bytes();
+        c.copy_from_slice(&v.to_ne_bytes());
+    }
+}
+
+/// Swap byte order of unaligned 64-bit elements in a byte slice using the detected [`SimdLevel`].
+#[inline]
+pub fn swab_u64_bytes(data: &mut [u8]) {
+    swab_u64_bytes_with_level(data, SimdLevel::detect());
+}
+
+/// Swap byte order of unaligned 64-bit elements in a byte slice using an explicit [`SimdLevel`].
+pub fn swab_u64_bytes_with_level(data: &mut [u8], level: SimdLevel) {
+    let n = data.len() & !7;
+    if n == 0 {
+        return;
+    }
+    let slice = &mut data[..n];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if level == SimdLevel::Avx2 && n >= 32 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: `avx2` CPU support checked above; `slice` uniquely owns `n` bytes (`n % 8 == 0`).
+            unsafe { avx2_swab_bytes(n, slice.as_mut_ptr(), 8) };
+            return;
+        }
+        if matches!(level, SimdLevel::Sse41 | SimdLevel::Avx2)
+            && n >= 16
+            && std::is_x86_feature_detected!("sse4.1")
+            && std::is_x86_feature_detected!("ssse3")
+        {
+            // SAFETY: `sse4.1` and `ssse3` CPU support checked above; `slice` uniquely owns `n` bytes.
+            unsafe { ssse3_swab_bytes(n, slice.as_mut_ptr(), 8) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if level == SimdLevel::Neon && n >= 16 && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: `neon` CPU support checked immediately above; `slice` is uniquely borrowed.
+        unsafe { neon_swab_u64_bytes(slice) };
+        return;
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = level;
+    for c in slice.chunks_exact_mut(8) {
+        let v = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]).swap_bytes();
+        c.copy_from_slice(&v.to_ne_bytes());
+    }
+}
+
 /// Byte-swap `total_bytes` elements of width `elem_size` (2, 4, or 8) in place using AVX2.
 ///
 /// # Safety
@@ -412,6 +551,19 @@ unsafe fn avx2_swab_bytes(total_bytes: usize, ptr: *mut u8, elem_size: usize) {
         // SAFETY: `p..p+32` is within `total_bytes` and non-aliased; unaligned 32-byte store is valid.
         unsafe { _mm256_storeu_si256(p.cast::<__m256i>(), _mm256_shuffle_epi8(v, shuf)) };
         off += 32;
+    }
+    if off + 16 <= total_bytes {
+        use core::arch::x86_64::{
+            __m128i, _mm_loadu_si128, _mm_shuffle_epi8, _mm_storeu_si128, _mm256_castsi256_si128,
+        };
+        // SAFETY: `off + 16 <= total_bytes`, so `ptr.add(off)..ptr.add(off + 16)` is in bounds.
+        let p = unsafe { ptr.add(off) };
+        // SAFETY: `p..p+16` is within `total_bytes`; unaligned 16-byte load is valid.
+        let v = unsafe { _mm_loadu_si128(p.cast::<__m128i>()) };
+        let shuf128 = _mm256_castsi256_si128(shuf);
+        // SAFETY: `p..p+16` is within `total_bytes` and non-aliased; unaligned 16-byte store is valid.
+        unsafe { _mm_storeu_si128(p.cast::<__m128i>(), _mm_shuffle_epi8(v, shuf128)) };
+        off += 16;
     }
     while off + elem_size <= total_bytes {
         // SAFETY: `off + elem_size <= total_bytes`, so `ptr.add(off)..ptr.add(off + elem_size)` is a valid non-aliased sub-slice.
@@ -478,6 +630,66 @@ unsafe fn neon_swab_u16(data: &mut [u16]) {
     }
     for v in chunks.into_remainder() {
         *v = v.swap_bytes();
+    }
+}
+
+/// Byte-swap unaligned 16-bit elements in `data` using AArch64 NEON intrinsics.
+///
+/// # Safety
+/// The caller must ensure the CPU supports the `neon` target feature.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn neon_swab_u16_bytes(data: &mut [u8]) {
+    use core::arch::aarch64::{vld1q_u8, vrev16q_u8, vst1q_u8};
+    let mut chunks = data.chunks_exact_mut(16);
+    for c in &mut chunks {
+        // SAFETY: `chunks_exact_mut(16)` guarantees `c.len() == 16`; `vld1q_u8` reads 16 unaligned bytes in bounds.
+        let v = unsafe { vld1q_u8(c.as_ptr()) };
+        // SAFETY: `c` is uniquely borrowed; `vst1q_u8` stores 16 unaligned bytes in bounds.
+        unsafe { vst1q_u8(c.as_mut_ptr(), vrev16q_u8(v)) };
+    }
+    for c in chunks.into_remainder().chunks_exact_mut(2) {
+        c.swap(0, 1);
+    }
+}
+
+/// Byte-swap unaligned 32-bit elements in `data` using AArch64 NEON intrinsics.
+///
+/// # Safety
+/// The caller must ensure the CPU supports the `neon` target feature.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn neon_swab_u32_bytes(data: &mut [u8]) {
+    use core::arch::aarch64::{vld1q_u8, vrev32q_u8, vst1q_u8};
+    let mut chunks = data.chunks_exact_mut(16);
+    for c in &mut chunks {
+        // SAFETY: `chunks_exact_mut(16)` guarantees `c.len() == 16`; `vld1q_u8` reads 16 unaligned bytes in bounds.
+        let v = unsafe { vld1q_u8(c.as_ptr()) };
+        // SAFETY: `c` is uniquely borrowed; `vst1q_u8` stores 16 unaligned bytes in bounds.
+        unsafe { vst1q_u8(c.as_mut_ptr(), vrev32q_u8(v)) };
+    }
+    for c in chunks.into_remainder().chunks_exact_mut(4) {
+        c.reverse();
+    }
+}
+
+/// Byte-swap unaligned 64-bit elements in `data` using AArch64 NEON intrinsics.
+///
+/// # Safety
+/// The caller must ensure the CPU supports the `neon` target feature.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn neon_swab_u64_bytes(data: &mut [u8]) {
+    use core::arch::aarch64::{vld1q_u8, vrev64q_u8, vst1q_u8};
+    let mut chunks = data.chunks_exact_mut(16);
+    for c in &mut chunks {
+        // SAFETY: `chunks_exact_mut(16)` guarantees `c.len() == 16`; `vld1q_u8` reads 16 unaligned bytes in bounds.
+        let v = unsafe { vld1q_u8(c.as_ptr()) };
+        // SAFETY: `c` is uniquely borrowed; `vst1q_u8` stores 16 unaligned bytes in bounds.
+        unsafe { vst1q_u8(c.as_mut_ptr(), vrev64q_u8(v)) };
+    }
+    for c in chunks.into_remainder().chunks_exact_mut(8) {
+        c.reverse();
     }
 }
 

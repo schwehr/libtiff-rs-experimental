@@ -68,9 +68,9 @@ fn common_prefix_from(a: &[u8], b: &[u8], mut len: usize) -> usize {
     let limit = a.len().min(b.len());
     let a_lim = &a[..limit];
     let b_lim = &b[..limit];
-    while len + 8 <= limit {
-        let aw = <[u8; 8]>::try_from(&a_lim[len..len + 8]).expect("len + 8 <= limit");
-        let bw = <[u8; 8]>::try_from(&b_lim[len..len + 8]).expect("len + 8 <= limit");
+    while limit.saturating_sub(len) >= 8 {
+        let aw: [u8; 8] = a_lim[len..len + 8].try_into().unwrap();
+        let bw: [u8; 8] = b_lim[len..len + 8].try_into().unwrap();
         let diff = u64::from_le_bytes(aw) ^ u64::from_le_bytes(bw);
         if diff != 0 {
             return len + (diff.trailing_zeros() >> 3) as usize;
@@ -120,7 +120,7 @@ impl MatchFinder {
             MAX_MATCH_LEN,
         );
         let effective_depth = if depth == 0 {
-            16 + (nice as u32) / 2
+            16 + (nice as u32) / 6
         } else {
             depth
         };
@@ -128,7 +128,7 @@ impl MatchFinder {
         let hash4_len = if kind == MatchFinderKind::Hc3 {
             0
         } else {
-            (dict / 2).next_power_of_two().clamp(1 << 12, 1 << 22)
+            (dict / 4).next_power_of_two().clamp(1 << 12, 1 << 20)
         };
         let hash4_mask = if hash4_len == 0 {
             0
@@ -193,8 +193,26 @@ impl MatchFinder {
     #[inline(always)]
     #[allow(clippy::inline_always)]
     pub fn byte_at_rel(&self, rel: isize) -> u8 {
-        let idx = (self.stream_pos as isize + rel) as usize;
-        self.buf.get(idx).copied().unwrap_or(0)
+        self.stream_pos
+            .checked_add_signed(rel)
+            .and_then(|i| self.buf.get(i).copied())
+            .unwrap_or(0)
+    }
+
+    #[must_use]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn step_lit_bytes(&self, rel: isize, back0: u32) -> (u8, u8, u8) {
+        let Some(cur) = self.stream_pos.checked_add_signed(rel) else {
+            return (0, 0, 0);
+        };
+        let Some(w) = self.buf.get(..=cur) else {
+            return (0, 0, 0);
+        };
+        let c = w[cur];
+        let p = cur.checked_sub(1).map_or(0, |i| w[i]);
+        let mb = cur.checked_sub((back0 as usize) + 1).map_or(0, |i| w[i]);
+        (c, p, mb)
     }
 
     /// Return a slice of `len` history bytes ending immediately before the current cursor.
@@ -276,14 +294,6 @@ impl MatchFinder {
         if self.stream_pos >= self.buf_limit {
             self.shift_buffer();
         }
-    }
-
-    #[inline]
-    fn hashes3(&self, cur: usize) -> (usize, usize) {
-        let temp = CRC_TABLE[usize::from(self.buf[cur])] ^ u32::from(self.buf[cur + 1]);
-        let h2 = (temp & HASH2_MASK) as usize;
-        let h3 = ((temp ^ (u32::from(self.buf[cur + 2]) << 8)) & HASH3_MASK) as usize;
-        (h2, h3)
     }
 
     #[inline(always)]
@@ -392,10 +402,25 @@ impl MatchFinder {
         total_pos: u64,
         limit: usize,
     ) -> ([usize; 4], usize) {
-        let cur = self.stream_pos;
-        let max_cmp = limit.min(self.write_pos.saturating_sub(cur));
+        self.match_lens_rep4_at_dist_rel(reps, total_pos, 0, limit)
+    }
+
+    /// Compute repeat-distance match lengths at `stream_pos + rel_cur` for all 4 `reps`.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn match_lens_rep4_at_dist_rel(
+        &self,
+        reps: &[u32; 4],
+        total_pos: u64,
+        rel_cur: isize,
+        limit: usize,
+    ) -> ([usize; 4], usize) {
         let mut lens = [0usize; 4];
         let mut max_idx = 0usize;
+        let Some(cur) = self.stream_pos.checked_add_signed(rel_cur) else {
+            return (lens, 0);
+        };
+        let max_cmp = limit.min(self.write_pos.saturating_sub(cur));
         if max_cmp == 0 {
             return (lens, 0);
         }
@@ -427,7 +452,8 @@ impl MatchFinder {
     }
 
     /// Compute repeat-distance match lengths at `stream_pos + rel_cur` for all 4 `reps`.
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn match_lens_rep4_at_rel(
         &self,
         reps: &[u32; 4],
@@ -435,7 +461,7 @@ impl MatchFinder {
         limit: usize,
     ) -> [usize; 4] {
         let mut lens = [0usize; 4];
-        if limit == 0 {
+        if limit < 2 {
             return lens;
         }
         let cur = (self.stream_pos as isize + rel_cur) as usize;
@@ -444,17 +470,15 @@ impl MatchFinder {
         };
         let cur_slice = &buf_win[cur..cur + limit];
         let c0 = cur_slice[0];
+        let c1 = cur_slice[1];
         for i in 0..4 {
             let back = (reps[i] as usize) + 1;
-            if let Some(prev) = cur.checked_sub(back) {
+            if let Some(prev) = cur.checked_sub(back)
+                && buf_win[prev] == c0
+                && buf_win[prev + 1] == c1
+            {
                 let prev_slice = &buf_win[prev..prev + limit];
-                if prev_slice[0] == c0 {
-                    if limit == 1 || prev_slice[1] != cur_slice[1] {
-                        lens[i] = 1;
-                    } else {
-                        lens[i] = common_prefix_from(prev_slice, cur_slice, 2);
-                    }
-                }
+                lens[i] = common_prefix_from(prev_slice, cur_slice, 2);
             }
         }
         lens
@@ -472,18 +496,14 @@ impl MatchFinder {
         if max_cmp == 0 {
             return 0;
         }
-        let Some(back) = (dist as usize).checked_add(1) else {
+        let Some(prev) = cur
+            .checked_sub(dist as usize)
+            .and_then(|p| p.checked_sub(1))
+        else {
             return 0;
         };
-        let Some(prev) = cur.checked_sub(back) else {
-            return 0;
-        };
-        let Some(prev_slice) = self.buf.get(prev..prev + max_cmp) else {
-            return 0;
-        };
-        let Some(cur_slice) = self.buf.get(cur..cur + max_cmp) else {
-            return 0;
-        };
+        let prev_slice = &self.buf[prev..prev + max_cmp];
+        let cur_slice = &self.buf[cur..cur + max_cmp];
         if prev_slice[0] != cur_slice[0] {
             return 0;
         }
@@ -498,7 +518,9 @@ impl MatchFinder {
             return 0;
         }
         let cur = (self.stream_pos as isize + rel_cur) as usize;
-        let prev = cur - ((dist as usize) + 1);
+        let Some(prev) = cur.checked_sub((dist as usize) + 1) else {
+            return 0;
+        };
         let Some(&pb) = self.buf.get(prev) else {
             return 0;
         };
@@ -511,16 +533,20 @@ impl MatchFinder {
         if limit == 1 {
             return 1;
         }
-        let Some(prev_slice) = self.buf.get(prev..prev + limit) else {
-            return 1;
-        };
-        let Some(cur_slice) = self.buf.get(cur..cur + limit) else {
-            return 1;
-        };
-        if prev_slice.get(1) != cur_slice.get(1) {
+        if cur + 1 >= self.buf.len() {
             return 1;
         }
-        common_prefix_from(prev_slice, cur_slice, 2)
+        if self.buf[prev + 1] != self.buf[cur + 1] {
+            return 1;
+        }
+        if limit > self.buf.len() - cur {
+            return 1;
+        }
+        common_prefix_from(
+            &self.buf[prev..prev + limit],
+            &self.buf[cur..cur + limit],
+            2,
+        )
     }
 
     /// Find strictly increasing-length matches at the current cursor and advance by 1 byte.
@@ -566,8 +592,53 @@ impl MatchFinder {
         }
         match self.kind {
             MatchFinderKind::Hc3 => {
-                for _ in 0..count {
-                    self.hc3_step(None);
+                let mut rem = count;
+                while rem > 0 {
+                    let avail = self.write_pos.saturating_sub(self.stream_pos);
+                    if avail < 3 + rem {
+                        for _ in 0..rem {
+                            self.hc3_step(None);
+                        }
+                        break;
+                    }
+                    let safe_shift = self.buf_limit.saturating_sub(self.stream_pos);
+                    let safe_pos = (0x7FFF_0000u32.saturating_sub(self.pos)) as usize;
+                    let batch = rem.min(safe_shift).min(safe_pos);
+                    if batch >= 4 && self.stream_pos + batch + 3 <= self.buf.len() {
+                        let win = &self.buf[self.stream_pos..self.stream_pos + batch + 3];
+                        let mut pos = self.pos;
+                        let mut cyc = self.cyclic_pos;
+                        let cyc_size = self.cyclic_size;
+                        for w in win.windows(3).take(batch) {
+                            let temp = CRC_TABLE[usize::from(w[0])] ^ u32::from(w[1]);
+                            let h2 = (temp & HASH2_MASK) as usize;
+                            let h3 = ((temp ^ (u32::from(w[2]) << 8)) & HASH3_MASK) as usize;
+                            let cur_match = self.hash3[h3];
+                            self.hash2[h2] = pos;
+                            self.hash3[h3] = pos;
+                            self.son[cyc] = cur_match;
+                            pos += 1;
+                            cyc += 1;
+                            if cyc >= cyc_size {
+                                cyc = 0;
+                            }
+                        }
+                        self.pos = pos;
+                        self.cyclic_pos = cyc;
+                        self.stream_pos += batch;
+                        rem -= batch;
+                    } else {
+                        if self.pos >= 0x7FFF_0000 {
+                            self.normalize_positions();
+                            continue;
+                        }
+                        if self.stream_pos >= self.buf_limit {
+                            self.shift_buffer();
+                            continue;
+                        }
+                        self.hc3_step(None);
+                        rem -= 1;
+                    }
                 }
             }
             MatchFinderKind::Hc4 => {
@@ -646,7 +717,13 @@ impl MatchFinder {
         }
         let cur = self.stream_pos;
         let pos = self.pos;
-        let (h2, h3) = self.hashes3(cur);
+        let cur_slice = &self.buf[cur..cur + len_limit];
+        let c0 = cur_slice[0];
+        let c1 = cur_slice[1];
+        let c2 = cur_slice[2];
+        let temp = CRC_TABLE[usize::from(c0)] ^ u32::from(c1);
+        let h2 = (temp & HASH2_MASK) as usize;
+        let h3 = ((temp ^ (u32::from(c2) << 8)) & HASH3_MASK) as usize;
         let match2 = self.hash2[h2];
         let mut cur_match = self.hash3[h3];
         self.hash2[h2] = pos;
@@ -658,11 +735,17 @@ impl MatchFinder {
             let nice = self.nice_len.min(len_limit);
             let dict_limit = pos.saturating_sub(self.dict_size as u32);
             let cur_slice = &self.buf[cur..cur + len_limit];
+            let cyclic_pos = self.cyclic_pos;
+            let cyclic_size = self.cyclic_size;
             let mut max_len = 1usize;
             if match2 > dict_limit {
                 let delta2 = pos - match2;
-                let m2_idx = cur - (delta2 as usize);
-                if self.buf[m2_idx] == cur_slice[0] && self.buf[m2_idx + 1] == cur_slice[1] {
+                let d2 = delta2 as usize;
+                if d2 <= cur
+                    && let Some(m2) = self.buf.get(cur - d2..cur - d2 + 2)
+                    && m2[0] == c0
+                    && m2[1] == c1
+                {
                     max_len = 2;
                     push_match(
                         matches,
@@ -674,17 +757,30 @@ impl MatchFinder {
                     );
                 }
             }
+            let mut c_max = cur_slice[max_len];
+            let buf = &self.buf[..cur + len_limit];
+            let son = &self.son[..cyclic_size];
             let mut remaining = self.depth;
             while cur_match > dict_limit && remaining > 0 {
                 remaining -= 1;
                 let delta = pos - cur_match;
-                let next_match = self.son[self.cyclic_index(delta)];
-                let m_idx = cur - (delta as usize);
-                let m_slice = &self.buf[m_idx..m_idx + len_limit];
-                if m_slice[max_len] == cur_slice[max_len]
-                    && m_slice[0] == cur_slice[0]
-                    && m_slice[1] == cur_slice[1]
-                    && m_slice[2] == cur_slice[2]
+                let d = delta as usize;
+                let cyc = if d <= cyclic_pos {
+                    cyclic_pos - d
+                } else {
+                    cyclic_pos + cyclic_size - d
+                };
+                let Some(&next_match) = son.get(cyc) else {
+                    break;
+                };
+                let Some(m_idx) = cur.checked_sub(d) else {
+                    break;
+                };
+                if let Some(m_slice) = buf.get(m_idx..m_idx + len_limit)
+                    && m_slice[max_len] == c_max
+                    && m_slice[0] == c0
+                    && m_slice[1] == c1
+                    && m_slice[2] == c2
                 {
                     let len = common_prefix_from(m_slice, cur_slice, 3);
                     if len > max_len {
@@ -704,6 +800,7 @@ impl MatchFinder {
                         if len >= nice {
                             break;
                         }
+                        c_max = cur_slice[max_len];
                     }
                 }
                 cur_match = next_match;
@@ -745,17 +842,44 @@ impl MatchFinder {
                 self.move_pos();
                 return count;
             }
-            let cur_slice = &self.buf[cur..cur + len_limit];
-            let cur4 = u32::from_le_bytes([cur_slice[0], cur_slice[1], cur_slice[2], cur_slice[3]]);
-            let mut remaining = self.depth;
+            let cyclic_pos = self.cyclic_pos;
+            let cyclic_size = self.cyclic_size;
+            let buf = &self.buf[..cur + len_limit];
+            let son = &self.son[..cyclic_size];
+            let cur_slice = &buf[cur..];
+            let c0 = cur_slice[0];
+            let c1 = cur_slice[1];
+            let c2 = cur_slice[2];
+            let c3 = cur_slice[3];
+            let mut c_max = cur_slice[max_len];
+            let mut remaining = if self.depth > 16 {
+                if c0 == c1 && c1 == c2 && c2 == c3 {
+                    6
+                } else if c0 == c1 && (c1 == c2 || c2 == c3) {
+                    26
+                } else {
+                    self.depth
+                }
+            } else {
+                self.depth
+            };
             while cur_match > dict_limit && remaining > 0 {
                 remaining -= 1;
                 let delta = pos - cur_match;
-                let next_match = self.son[self.cyclic_index(delta)];
-                let m_idx = cur - (delta as usize);
-                let m_slice = &self.buf[m_idx..m_idx + len_limit];
-                if m_slice[max_len] == cur_slice[max_len]
-                    && u32::from_le_bytes([m_slice[0], m_slice[1], m_slice[2], m_slice[3]]) == cur4
+                let d = delta as usize;
+                let cyc = if d <= cyclic_pos {
+                    cyclic_pos - d
+                } else {
+                    cyclic_pos + cyclic_size - d
+                };
+                let next_match = son[cyc];
+                let m_idx = cur - d;
+                let m_slice = &buf[m_idx..m_idx + len_limit];
+                if m_slice[max_len] == c_max
+                    && m_slice[0] == c0
+                    && m_slice[1] == c1
+                    && m_slice[2] == c2
+                    && m_slice[3] == c3
                 {
                     let len = common_prefix_from(m_slice, cur_slice, 4);
                     if len > max_len {
@@ -771,6 +895,10 @@ impl MatchFinder {
                         if len >= nice {
                             break;
                         }
+                        if len >= 48 {
+                            remaining = remaining.min(2);
+                        }
+                        c_max = cur_slice[max_len];
                     }
                 }
                 cur_match = next_match;
@@ -831,16 +959,37 @@ impl MatchFinder {
         }
     }
 
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn bt4_skip_depth(buf: &[u8], cur: usize, nice: usize, depth_lim: u32) -> u32 {
+        if nice >= 4
+            && cur >= 4
+            && let Some(w8) = buf.get(cur - 4..cur + 4).and_then(|s| s.first_chunk::<8>())
+        {
+            let v = u64::from_le_bytes(*w8);
+            let c4 = (v >> 32) as u32;
+            let p1 = (v >> 24) as u32;
+            let p2 = (v >> 16) as u32;
+            let p3 = (v >> 8) as u32;
+            let p4 = v as u32;
+            if c4 == p1 || c4 == p2 || c4 == p3 || c4 == p4 {
+                return depth_lim.min(2);
+            }
+        }
+        depth_lim
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn bt4_step<const FIND: bool>(
         &mut self,
-        mut cur_match: u32,
+        cur_match: u32,
         cur: usize,
         len_limit: usize,
         dict_limit: u32,
-        mut max_len: usize,
-        mut out: Option<&mut [Match; MATCH_SCRATCH_CAP]>,
-        mut count: usize,
+        max_len: usize,
+        out: Option<&mut [Match; MATCH_SCRATCH_CAP]>,
+        count: usize,
+        depth_lim: u32,
     ) -> usize {
         let pos = self.pos;
         let nice = self.nice_len.min(len_limit);
@@ -849,38 +998,84 @@ impl MatchFinder {
         if cyclic_pos >= cyclic_size
             || cur + len_limit > self.buf.len()
             || self.son.len() < cyclic_size * 2
+            || len_limit == 0
         {
             return count;
         }
+        let buf = &self.buf[..cur + len_limit];
+        let son = &mut self.son[..cyclic_size * 2];
+        Self::bt4_step_core::<FIND>(
+            son,
+            buf,
+            out,
+            cur_match,
+            cur,
+            len_limit,
+            pos,
+            dict_limit,
+            cyclic_pos,
+            cyclic_size,
+            nice,
+            max_len,
+            count,
+            depth_lim,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn bt4_step_core<const FIND: bool>(
+        son: &mut [u32],
+        buf: &[u8],
+        mut out: Option<&mut [Match; MATCH_SCRATCH_CAP]>,
+        mut cur_match: u32,
+        cur: usize,
+        len_limit: usize,
+        pos: u32,
+        dict_limit: u32,
+        cyclic_pos: usize,
+        cyclic_size: usize,
+        nice: usize,
+        mut max_len: usize,
+        mut count: usize,
+        mut rem: u32,
+    ) -> usize {
         let mut ptr0 = cyclic_pos * 2 + 1;
         let mut ptr1 = cyclic_pos * 2;
+        if cyclic_size == 0
+            || cyclic_pos >= cyclic_size
+            || son.len() < cyclic_size * 2
+            || cur + len_limit > buf.len()
+            || ptr0 >= son.len()
+            || ptr1 >= son.len()
+        {
+            return count;
+        }
         let mut len0 = 0usize;
         let mut len1 = 0usize;
-        let mut rem = self.depth;
-        let buf = &self.buf[..cur + len_limit];
+        let buf = &buf[..cur + len_limit];
         let cur_slice = &buf[cur..cur + len_limit];
-        let son = &mut self.son[..cyclic_size * 2];
+        let son = &mut son[..cyclic_size * 2];
+        let max_d = cur.min(cyclic_size - 1);
 
         loop {
             let delta = pos.wrapping_sub(cur_match);
-            if cur_match <= dict_limit
-                || rem == 0
-                || delta == 0
-                || (delta as usize) > cur
-                || (delta as usize) >= cyclic_size
-            {
+            let d = delta as usize;
+            if cur_match <= dict_limit || rem == 0 || delta == 0 || d > max_d {
                 son[ptr0] = 0;
                 son[ptr1] = 0;
                 break;
             }
             rem -= 1;
-            let cyc = if (delta as usize) <= cyclic_pos {
-                cyclic_pos - (delta as usize)
+            let cyc = if d <= cyclic_pos {
+                cyclic_pos - d
             } else {
-                cyclic_pos + cyclic_size - (delta as usize)
+                cyclic_pos + cyclic_size - d
             };
             let pair = cyc * 2;
-            let m_idx = cur - (delta as usize);
+            let child1 = son[pair + 1];
+            let child0 = son[pair];
+            let m_idx = cur - d;
             let m_slice = &buf[m_idx..m_idx + len_limit];
             let mut len = len0.min(len1);
             if len >= len_limit {
@@ -906,32 +1101,35 @@ impl MatchFinder {
                         );
                     }
                     if len >= nice {
-                        son[ptr1] = son[pair];
-                        son[ptr0] = son[pair + 1];
+                        son[ptr1] = child0;
+                        son[ptr0] = child1;
+                        break;
+                    }
+                    if len >= len_limit {
                         break;
                     }
                     if m_slice[len] < cur_slice[len] {
                         son[ptr1] = cur_match;
                         ptr1 = pair + 1;
-                        cur_match = son[pair + 1];
+                        cur_match = child1;
                         len1 = len;
                     } else {
                         son[ptr0] = cur_match;
                         ptr0 = pair;
-                        cur_match = son[pair];
+                        cur_match = child0;
                         len0 = len;
                     }
                 }
                 core::cmp::Ordering::Less => {
                     son[ptr1] = cur_match;
                     ptr1 = pair + 1;
-                    cur_match = son[pair + 1];
+                    cur_match = child1;
                     len1 = len;
                 }
                 core::cmp::Ordering::Greater => {
                     son[ptr0] = cur_match;
                     ptr0 = pair;
-                    cur_match = son[pair];
+                    cur_match = child0;
                     len0 = len;
                 }
             }
@@ -939,9 +1137,19 @@ impl MatchFinder {
         count
     }
 
+    #[cold]
     #[inline(never)]
-    fn bt4_rebalance(&mut self, cur_match: u32, cur: usize, len_limit: usize, dict_limit: u32) {
-        let _ = self.bt4_step::<false>(cur_match, cur, len_limit, dict_limit, 0, None, 0);
+    fn bt4_rebalance(
+        &mut self,
+        cur_match: u32,
+        cur: usize,
+        len_limit: usize,
+        dict_limit: u32,
+        depth_lim: u32,
+    ) {
+        let nice = self.nice_len.min(len_limit);
+        let d = Self::bt4_skip_depth(&self.buf, cur, nice, depth_lim);
+        let _ = self.bt4_step::<false>(cur_match, cur, len_limit, dict_limit, 0, None, 0, d);
     }
 
     #[cold]
@@ -967,11 +1175,66 @@ impl MatchFinder {
         count
     }
 
+    #[inline]
     fn bt4_skip(&mut self, count: usize) {
+        let nice = self.nice_len;
+        let cyc_size = self.cyclic_size;
+        let end_need = self.stream_pos.saturating_add(count).saturating_add(nice);
+        let fast_batch = count > 0
+            && (self.write_pos - self.stream_pos) >= count + nice
+            && end_need <= self.buf.len()
+            && self.pos.saturating_add(count as u32) < 0x7FFF_0000
+            && cyc_size > 0
+            && self.cyclic_pos < cyc_size
+            && self.son.len() >= cyc_size * 2
+            && nice >= 4;
+        if fast_batch {
+            let depth = if count >= 96 {
+                self.depth.min(20)
+            } else {
+                self.depth
+            };
+            let end_cur = self.stream_pos + count;
+            while self.stream_pos < end_cur {
+                let cur = self.stream_pos;
+                let pos = self.pos;
+                let dict_limit = pos.saturating_sub(self.dict_size as u32);
+                let (h2, h3, h4) = self.hashes4(cur);
+                let cur_match = self.hash4[h4];
+                self.hash2[h2] = pos;
+                self.hash3[h3] = pos;
+                self.hash4[h4] = pos;
+                let w = &self.buf[cur..cur + 4];
+                if cur_match <= dict_limit
+                    || (cur >= 1
+                        && self.buf[cur - 1] == w[0]
+                        && w[0] == w[1]
+                        && w[1] == w[2]
+                        && w[2] == w[3])
+                {
+                    let p = self.cyclic_pos * 2;
+                    self.son[p] = 0;
+                    self.son[p + 1] = 0;
+                } else {
+                    let d = Self::bt4_skip_depth(&self.buf, cur, nice, depth);
+                    let _ = self.bt4_step::<false>(cur_match, cur, nice, dict_limit, 0, None, 0, d);
+                }
+                self.stream_pos += 1;
+                self.pos += 1;
+                self.cyclic_pos += 1;
+                if self.cyclic_pos == cyc_size {
+                    self.cyclic_pos = 0;
+                }
+            }
+            if self.stream_pos >= self.buf_limit {
+                self.shift_buffer();
+            }
+            return;
+        }
         for _ in 0..count {
-            let len_limit = (self.write_pos - self.stream_pos).min(MAX_MATCH_LEN);
-            if len_limit < self.nice_len {
-                if len_limit >= 4 {
+            let avail = self.write_pos - self.stream_pos;
+            if avail < nice {
+                if avail >= 4 {
                     let cur = self.stream_pos;
                     let pos = self.pos;
                     let (h2, h3, _) = self.hashes4(cur);
@@ -989,7 +1252,13 @@ impl MatchFinder {
             self.hash2[h2] = pos;
             self.hash3[h3] = pos;
             self.hash4[h4] = pos;
-            self.bt4_rebalance(cur_match, cur, len_limit, dict_limit);
+            self.bt4_rebalance(
+                cur_match,
+                cur,
+                avail.min(MAX_MATCH_LEN),
+                dict_limit,
+                self.depth,
+            );
             self.move_pos();
         }
     }
@@ -1029,10 +1298,58 @@ impl MatchFinder {
             return count;
         }
         if max_len >= nice {
-            self.bt4_rebalance(cur_match, cur, len_limit, dict_limit);
+            self.bt4_rebalance(cur_match, cur, len_limit, dict_limit, self.depth);
             self.move_pos();
             return count;
         }
+
+        let find_depth = if len_limit >= 7 && cur + 7 <= self.write_pos {
+            let b = &self.buf[cur..cur + 7];
+            if b[0] == 0
+                && b[1] == 0
+                && b[2] == 0
+                && len_limit >= 12
+                && b[3] == 0
+                && b[4] == 0
+                && b[5] == 0
+                && b[6] == 0
+                && cur >= 1
+                && self.buf[cur - 1] == 0
+                && cur + 11 <= self.write_pos
+                && self.buf[cur + 7] == 0
+                && self.buf[cur + 8] == 0
+                && self.buf[cur + 9] == 0
+                && self.buf[cur + 10] == 0
+            {
+                self.depth.min(6)
+            } else if (b[0] == b[1] || b[1] == b[2])
+                && ((b[0] == b[1] && b[1] == b[2] && b[3] == b[4] && b[4] == b[5] && b[0] != b[3])
+                    || (b[0] == b[1]
+                        && b[2] == b[3]
+                        && b[3] == b[4]
+                        && b[5] == b[6]
+                        && b[0] != b[2]
+                        && b[2] != b[5])
+                    || (b[1] == b[2]
+                        && b[2] == b[3]
+                        && b[4] == b[5]
+                        && b[5] == b[6]
+                        && b[1] != b[4]))
+            {
+                self.depth.min(8)
+            } else if b[1].wrapping_add(2) <= 4
+                && b[3].wrapping_add(2) <= 4
+                && b[5].wrapping_add(2) <= 4
+                && b[0] != b[2]
+                && (b[0].wrapping_add(4) > 8 || b[2].wrapping_add(4) > 8)
+            {
+                self.depth.min(5)
+            } else {
+                self.depth
+            }
+        } else {
+            self.depth
+        };
 
         let count = self.bt4_step::<true>(
             cur_match,
@@ -1042,6 +1359,7 @@ impl MatchFinder {
             max_len,
             Some(out),
             count,
+            find_depth,
         );
         self.move_pos();
         count
@@ -1247,7 +1565,7 @@ mod tests {
         bt_guard.cyclic_pos = bt_guard.cyclic_size;
         let mut scratch = [ZERO_MATCH; MATCH_SCRATCH_CAP];
         assert_eq!(
-            bt_guard.bt4_step::<true>(bt_guard.pos, 0, 8, 0, 0, Some(&mut scratch), 0),
+            bt_guard.bt4_step::<true>(bt_guard.pos, 0, 8, 0, 0, Some(&mut scratch), 0, 4),
             0
         );
 
@@ -1260,5 +1578,122 @@ mod tests {
         m3.feed(&total);
         m3.skip(128);
         assert!(!m3.looks_incompressible(128));
+
+        let mut b_mf = MatchFinder::new(MatchFinderKind::Hc4, 4096, 8, 4);
+        b_mf.feed(b"ABCD");
+        b_mf.skip(2);
+        assert_eq!(b_mf.byte_at_rel(0), b'C');
+        assert_eq!(b_mf.byte_at_rel(-2), b'A');
+        assert_eq!(b_mf.byte_at_rel(-3), 0);
+        assert_eq!(b_mf.byte_at_rel(isize::MIN), 0);
+        assert_eq!(b_mf.byte_at_rel(isize::MAX), 0);
+    }
+
+    #[test]
+    fn test_coverage_match_finder_round3_edges() {
+        let mut mf = MatchFinder::new(MatchFinderKind::Bt4, 4096, 32, 8);
+        mf.feed(b"ABAC");
+        mf.skip(2);
+        assert_eq!(mf.match_len_at_rel(0, 0, 4), 0);
+        assert_eq!(mf.match_len_at_rel(1, 0, 4), 1);
+
+        let empty_mf = MatchFinder::new(MatchFinderKind::Bt4, 4096, 16, 4);
+        assert_eq!(
+            empty_mf.match_lens_rep4_at_dist_rel(&[0; 4], 0, 0, 4),
+            ([0; 4], 0)
+        );
+
+        let mut hc3 = MatchFinder::new(MatchFinderKind::Hc3, 4096, 32, 8);
+        hc3.pos = 0x7FFE_FFF0;
+        hc3.feed(&[b'P'; 128]);
+        hc3.skip(64);
+        assert!(hc3.pos < 0x7FFF_0000);
+
+        let mut bt4 = MatchFinder::new(MatchFinderKind::Bt4, 4096, 32, 8);
+        bt4.pos = 0x7FFE_FFF0;
+        bt4.feed(&[b'P'; 128]);
+        bt4.skip(64);
+        assert!(bt4.pos < 0x7FFF_0000);
+
+        let mut bt4_guard = MatchFinder::new(MatchFinderKind::Bt4, 4096, 32, 8);
+        bt4_guard.feed(b"ABCDABCDABCDABCDABCD");
+        bt4_guard.cyclic_size = 0;
+        assert_eq!(bt4_guard.bt4_step::<true>(0, 0, 8, 0, 0, None, 0, 4), 0);
+
+        // Hc3 defensive breaks (`cur.checked_sub(d) == None` and `son.get(cyc) == None`).
+        let mut hc3_edge = MatchFinder::new(MatchFinderKind::Hc3, 4096, 16, 4);
+        hc3_edge.feed(b"ABCABCABC");
+        let h_cur = hc3_edge.stream_pos;
+        let (_h2, h3, _) = hc3_edge.hashes4(h_cur);
+        hc3_edge.hash3[h3] = hc3_edge.pos + 5;
+        hc3_edge.pos += 10;
+        let mut ms = [ZERO_MATCH; MATCH_SCRATCH_CAP];
+        let _ = hc3_edge.hc3_step(Some(&mut ms));
+
+        let mut hc3_son = MatchFinder::new(MatchFinderKind::Hc3, 4096, 16, 4);
+        hc3_son.feed(b"ABCABCABC");
+        hc3_son.skip(3);
+        let h_cur2 = hc3_son.stream_pos;
+        let (_, h3_2, _) = hc3_son.hashes4(h_cur2);
+        hc3_son.hash3[h3_2] = hc3_son.pos - 1;
+        hc3_son.cyclic_size = 2;
+        let _ = hc3_son.hc3_step(Some(&mut ms));
+        assert_eq!(
+            hc3_edge.match_lens_rep4_at_dist_rel(&[0; 4], 1, -100, 1),
+            ([0; 4], 0)
+        );
+        assert_eq!(mf.match_len_at_dist(u32::MAX, 0, 4), 0);
+
+        let mut rgb_bt4 = MatchFinder::new(MatchFinderKind::Bt4, 4096, 16, 16);
+        let mut rgb_buf = Vec::with_capacity(96);
+        for v in 1u8..=32 {
+            rgb_buf.extend_from_slice(&[v, v, v]);
+        }
+        rgb_bt4.feed(&rgb_buf);
+        let mut mvec = Vec::new();
+        rgb_bt4.find_matches(&mut mvec);
+        rgb_bt4.find_matches(&mut mvec);
+        rgb_bt4.find_matches(&mut mvec);
+
+        // Cover is_zero12, is_u16_hi, len_limit < 7 in bt4_find, step_lit_bytes, match_len_at_rel & rep4 rel edges.
+        let mut z_bt4 = MatchFinder::new(MatchFinderKind::Bt4, 4096, 64, 16);
+        let mut z_in = vec![0xAAu8];
+        z_in.extend(core::iter::repeat_n(0u8, 14));
+        z_in.extend(core::iter::repeat_n(1u8, 70));
+        z_bt4.feed(&z_in);
+        z_bt4.skip(1);
+        z_bt4.find_matches(&mut mvec);
+        z_bt4.find_matches(&mut mvec);
+
+        let mut u16_bt4 = MatchFinder::new(MatchFinderKind::Bt4, 4096, 8, 16);
+        let mut u16_in = vec![0u8; 24];
+        u16_in.extend_from_slice(&[0x10, 0x00, 0x20, 0x00, 0x30, 0x00, 0x40, 0x00]);
+        u16_bt4.feed(&u16_in);
+        u16_bt4.find_matches(&mut mvec);
+        u16_bt4.find_matches(&mut mvec);
+        u16_bt4.skip(22);
+        u16_bt4.find_matches(&mut mvec);
+
+        let mut short_bt4 = MatchFinder::new(MatchFinderKind::Bt4, 4096, 6, 8);
+        short_bt4.feed(b"ZABCDABCDXY");
+        short_bt4.skip(1);
+        short_bt4.find_matches(&mut mvec);
+        short_bt4.skip(3);
+        short_bt4.find_matches(&mut mvec);
+        assert_eq!(short_bt4.match_len_at_rel(100, 0, 4), 0);
+
+        let mut edge_mf = MatchFinder::new(MatchFinderKind::Hc4, 4096, 4, 8);
+        edge_mf.feed(b"ABAB");
+        edge_mf.skip(2);
+        edge_mf.buf.truncate(4);
+        assert_eq!(edge_mf.match_len_at_rel(1, 1, 4), 1);
+        assert_eq!(edge_mf.match_len_at_rel(1, 0, 4), 1);
+        assert_eq!(edge_mf.step_lit_bytes(isize::MIN, 0), (0, 0, 0));
+        assert_eq!(edge_mf.step_lit_bytes(1_000_000, 0), (0, 0, 0));
+        assert_eq!(edge_mf.match_lens_rep4_at_rel(&[0; 4], 0, 1), [0; 4]);
+        assert_eq!(
+            edge_mf.match_lens_rep4_at_rel(&[0; 4], 1_000_000, 4),
+            [0; 4]
+        );
     }
 }

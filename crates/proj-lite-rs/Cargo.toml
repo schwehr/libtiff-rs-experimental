@@ -1,0 +1,19 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "proj-lite-rs"
+description = "Pure-Rust PROJ 9.x-aligned CRS registry, runtime proj.db adapter, cartographic projections, Helmert transforms, PROJ.4, and WKT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+sqlite3-readonly-rs = { path = "../sqlite3-readonly-rs" }
+
+[dev-dependencies]
+diff-harness = { path = "../diff-harness" }
+
+[lints]
+workspace = true

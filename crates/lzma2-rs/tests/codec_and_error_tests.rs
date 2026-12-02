@@ -28,6 +28,16 @@ use lzma2_rs::{
     compress, compress_with_check, compress_with_options, decompress, decompress_with_options,
 };
 
+fn assert_lzma2_bounded_or_err(dict_size: u32, data: &[u8], max_len: usize) {
+    match decode_to_vec(dict_size, data, &Lzma2DecodeOptions::default()) {
+        Ok(v) => assert!(v.len() <= max_len),
+        Err(e) => assert!(matches!(
+            e,
+            LzmaError::CorruptData(_) | LzmaError::UnexpectedEof
+        )),
+    }
+}
+
 fn make_raster(len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
@@ -3537,7 +3547,7 @@ fn test_coverage_round6_final_branches() {
         let mut c = vec![0xE0u8, 0x0F, 0xFF, (cm1 >> 8) as u8, cm1 as u8, 0x5D];
         c.extend_from_slice(&rc_bytes[..cut]);
         c.push(0x00);
-        let _ = decode_to_vec(4096, &c, &Lzma2DecodeOptions::default());
+        assert_lzma2_bounded_or_err(4096, &c, 4096);
     }
     // Also mid-len (choice0=1, choice1=0, mid) truncated right inside choice1 / mid
     let mut rc_mid = RangeEncoder::new();
@@ -3557,7 +3567,7 @@ fn test_coverage_round6_final_branches() {
         let mut c = vec![0xE0u8, 0x0F, 0xFF, (cm1 >> 8) as u8, cm1 as u8, 0x5D];
         c.extend_from_slice(&rmb[..cut]);
         c.push(0x00);
-        let _ = decode_to_vec(4096, &c, &Lzma2DecodeOptions::default());
+        assert_lzma2_bounded_or_err(4096, &c, 4096);
     }
 }
 
@@ -3607,7 +3617,7 @@ fn test_coverage_round7_surgical_finish() {
     wrap_sr_chunk.extend_from_slice(&[0xC0, 0x03, 0xFF, (cw_m1 >> 8) as u8, cw_m1 as u8, alt_prop]);
     wrap_sr_chunk.extend_from_slice(&rc_w);
     wrap_sr_chunk.push(0x00);
-    let _ = decode_to_vec(4096, &wrap_sr_chunk, &Lzma2DecodeOptions::default());
+    assert_lzma2_bounded_or_err(4096, &wrap_sr_chunk, 4500 + 1024);
 
     // 2. Clean truncated RangeEncoder chunks reaching short_rep/rep1/rep2 (955, 965, 972),
     //    pos_decoders (1030), and len choice1 (485) + lzma2.rs:320
@@ -3666,7 +3676,7 @@ fn test_coverage_round7_surgical_finish() {
         let mut c = vec![0xE0u8, 0x0F, 0xFF, (cm1 >> 8) as u8, cm1 as u8, 0x5D];
         c.extend_from_slice(&ra_bytes[..cut]);
         c.push(0x00);
-        let _ = decode_to_vec(4096, &c, &Lzma2DecodeOptions::default());
+        assert_lzma2_bounded_or_err(4096, &c, 4096);
     }
 
     // Chunk B: pos_slot = 8 (footer = 3 -> pos_decoders) truncated byte-by-byte -> lzma.rs:1030
@@ -3698,7 +3708,7 @@ fn test_coverage_round7_surgical_finish() {
         let mut c = vec![0xE0u8, 0x0F, 0xFF, (cm1 >> 8) as u8, cm1 as u8, 0x5D];
         c.extend_from_slice(&rb_bytes[..cut]);
         c.push(0x00);
-        let _ = decode_to_vec(4096, &c, &Lzma2DecodeOptions::default());
+        assert_lzma2_bounded_or_err(4096, &c, 4096);
     }
     // Truncated with declared comp_len = 64 > actual len < comp_rem where decode_symbol hits NeedMoreInput (lzma2.rs:320)
     if rb_bytes.len() > 6 {
@@ -3911,7 +3921,7 @@ fn test_coverage_round7_surgical_finish() {
                 let mut c = vec![0xE0u8, 0x0F, 0xFF, (cm1 >> 8) as u8, cm1 as u8, 0x5D];
                 c.extend_from_slice(&bytes[..cut]);
                 c.push(0x00);
-                let _ = decode_to_vec(4096, &c, &Lzma2DecodeOptions::default());
+                assert_lzma2_bounded_or_err(4096, &c, 4096);
             }
         }
     }
@@ -3958,7 +3968,7 @@ fn test_coverage_round7_surgical_finish() {
             let mut c = vec![0xE0u8, 0x0F, 0xFF, (cm1 >> 8) as u8, cm1 as u8, 0x5D];
             c.extend_from_slice(&bytes[..cut]);
             c.push(0x00);
-            let _ = decode_to_vec(4096, &c, &Lzma2DecodeOptions::default());
+            assert_lzma2_bounded_or_err(4096, &c, 4096);
         }
     }
 
@@ -4658,7 +4668,17 @@ fn test_coverage_lzma2_edge_streaming_and_tls_drop() {
         .decompress(&sample_comp, &mut [], StreamAction::Run)
         .unwrap();
     assert_eq!(st_empty.produced, 0);
-    let _ = edec.decompress(&[], &mut [], StreamAction::Finish);
+    match edec.decompress(&[], &mut [], StreamAction::Finish) {
+        Ok(st) => {
+            assert_eq!(st.consumed, 0);
+            assert_eq!(st.produced, 0);
+            assert_eq!(st.status, StreamStatus::Continue);
+        }
+        Err(e) => assert!(matches!(
+            e,
+            LzmaError::UnexpectedEof | LzmaError::CorruptData(_)
+        )),
+    }
 
     // 3. Split UncompData header and payload across calls (`lzma2.rs:607`) + EOF error.
     let mut udec = Lzma2Decoder::new(4096).unwrap();
@@ -4705,9 +4725,12 @@ fn test_coverage_lzma2_edge_streaming_and_tls_drop() {
     );
 
     let mut udec_eof = Lzma2Decoder::new(4096).unwrap();
-    let _ = udec_eof
+    let st_eof = udec_eof
         .decompress(&[0x01, 0x00, 19, b'A', b'B'], &mut uout, StreamAction::Run)
         .unwrap();
+    assert_eq!(st_eof.consumed, 5);
+    assert_eq!(st_eof.produced, 2);
+    assert_eq!(&uout[..2], b"AB");
     assert!(
         udec_eof
             .decompress(&[], &mut uout, StreamAction::Finish)
@@ -4814,10 +4837,16 @@ fn test_coverage_lzma2_edge_streaming_and_tls_drop() {
             if off < comp.len() {
                 let mut bad = comp.clone();
                 bad[off] ^= 0xFF;
-                let _ = decode_to_vec(4096, &bad, &Lzma2DecodeOptions::default());
+                assert_lzma2_bounded_or_err(4096, &bad, mixed.len());
                 let mut bdec = Lzma2Decoder::new(4096).unwrap();
                 let mut bout = [0u8; 4096];
-                let _ = bdec.decompress(&bad, &mut bout, StreamAction::Finish);
+                match bdec.decompress(&bad, &mut bout, StreamAction::Finish) {
+                    Ok(st) => assert!(st.produced <= bout.len()),
+                    Err(e) => assert!(matches!(
+                        e,
+                        LzmaError::CorruptData(_) | LzmaError::UnexpectedEof
+                    )),
+                }
             }
         }
         // Split at [..20], [20..mid], [mid..] on direct-comparable noisy payload + OutputLimitExceeded.
@@ -4931,20 +4960,32 @@ fn test_coverage_lzma2_edge_streaming_and_tls_drop() {
     let mut uncomp_then_c0 = vec![0x01u8, 0x00, 0x03, b'Z', b'Y', b'X', b'W'];
     uncomp_then_c0.extend_from_slice(&c2_c0);
     uncomp_then_c0.push(0x00);
-    let _ = decode_to_vec(4096, &uncomp_then_c0, &Lzma2DecodeOptions::default());
+    let expected_u_c0 = [b"ZYXW".as_slice(), pay_c2.as_slice()].concat();
+    assert_eq!(
+        decode_to_vec(4096, &uncomp_then_c0, &Lzma2DecodeOptions::default()).unwrap(),
+        expected_u_c0
+    );
     let mut udec_c0 = Lzma2Decoder::new(4096).unwrap();
     let mut uout_c0 = [0u8; 256];
-    let _ = udec_c0.decompress(&uncomp_then_c0, &mut uout_c0, StreamAction::Finish);
+    let st_u_c0 = udec_c0
+        .decompress(&uncomp_then_c0, &mut uout_c0, StreamAction::Finish)
+        .unwrap();
+    assert_eq!(st_u_c0.status, StreamStatus::StreamEnd);
+    assert_eq!(&uout_c0[..st_u_c0.produced], expected_u_c0.as_slice());
 
     let mut c2_a0 = Vec::with_capacity(c2_c0.len() + 1);
     c2_a0.extend_from_slice(&chunk1[..chunk1.len() - 1]);
     c2_a0.push((chunk2[0] & 0x1F) | 0xA0);
     c2_a0.extend_from_slice(&chunk2[1..5]);
     c2_a0.extend_from_slice(&chunk2[6..]);
-    let _ = decode_to_vec(4096, &c2_a0, &Lzma2DecodeOptions::default());
+    let expected_c2 = [pay_c1.as_slice(), pay_c2.as_slice()].concat();
+    assert_eq!(
+        decode_to_vec(4096, &c2_a0, &Lzma2DecodeOptions::default()).unwrap(),
+        expected_c2
+    );
     let mut c2_80 = c2_a0.clone();
     c2_80[chunk1.len() - 1] = (chunk2[0] & 0x1F) | 0x80;
-    let _ = decode_to_vec(4096, &c2_80, &Lzma2DecodeOptions::default());
+    assert_lzma2_bounded_or_err(4096, &c2_80, expected_c2.len());
 
     let mut opts_4k = LzmaOptions::from_preset(1).unwrap();
     opts_4k.dict_size = 4096;
@@ -4979,14 +5020,21 @@ fn test_coverage_lzma2_edge_streaming_and_tls_drop() {
     // Mid-stream corrupt chunk size / comp over-consumption & truncated LZMA payload with Run->Finish.
     let mut trunc_chunk = chunk1[..chunk1.len() - 3].to_vec();
     let mut td = Lzma2Decoder::new(4096).unwrap();
-    let _ = td.decompress(&trunc_chunk, &mut small_out, StreamAction::Run);
+    let st_td = td
+        .decompress(&trunc_chunk, &mut small_out, StreamAction::Run)
+        .unwrap();
+    assert_eq!(st_td.consumed, trunc_chunk.len());
+    assert_eq!(st_td.status, StreamStatus::Continue);
     assert!(
         td.decompress(&[], &mut small_out, StreamAction::Finish)
             .is_err()
     );
     trunc_chunk[4] ^= 0xFF;
     let mut td2 = Lzma2Decoder::new(4096).unwrap();
-    let _ = td2.decompress(&trunc_chunk, &mut small_out, StreamAction::Finish);
+    assert!(
+        td2.decompress(&trunc_chunk, &mut small_out, StreamAction::Finish)
+            .is_err()
+    );
 
     let payload_32 = encode_to_vec(&[0x55u8; 256], LzmaOptions::from_preset(0).unwrap()).unwrap();
     let mut lim_dec = Lzma2Decoder::with_options(
@@ -5045,13 +5093,16 @@ fn test_coverage_lzma2_edge_streaming_and_tls_drop() {
     //    SyncFlush / FullFlush on decoder, trailing data after EOS, and mid-stream max_output_size.
     let mut udec_rest = Lzma2Decoder::new(4096).unwrap();
     let mut uo = [0u8; 32];
-    let _ = udec_rest
+    let st_rest = udec_rest
         .decompress(
             &[0x01, 0x00, 0x03, b'Z', b'Y', b'X', b'W'],
             &mut uo,
             StreamAction::Run,
         )
         .unwrap();
+    assert_eq!(st_rest.consumed, 7);
+    assert_eq!(st_rest.produced, 4);
+    assert_eq!(&uo[..4], b"ZYXW");
     let mut u_big = vec![0x01u8, 0x1F, 0xFF];
     u_big.extend(std::iter::repeat_n(0x41u8, 8192));
     u_big.extend_from_slice(&[0x02, 0x00, 0x03, b'B', b'C', b'D', b'E', 0x00]);
@@ -5084,16 +5135,28 @@ fn test_coverage_lzma2_edge_streaming_and_tls_drop() {
     let comp_rep = encode_to_vec(&big_rep, LzmaOptions::from_preset(1).unwrap()).unwrap();
     let mut sync_dec = Lzma2Decoder::new(4096).unwrap();
     let mut out_100 = [0u8; 100];
-    let _ = sync_dec.decompress(
-        &comp_rep[..comp_rep.len() / 2],
-        &mut out_100,
-        StreamAction::SyncFlush,
-    );
-    let _ = sync_dec.decompress(
-        &comp_rep[comp_rep.len() / 2..],
-        &mut out_100,
-        StreamAction::FullFlush,
-    );
+    let mut sync_acc = Vec::new();
+    let st_sync1 = sync_dec
+        .decompress(
+            &comp_rep[..comp_rep.len() / 2],
+            &mut out_100,
+            StreamAction::SyncFlush,
+        )
+        .unwrap();
+    assert_eq!(st_sync1.consumed, comp_rep.len() / 2);
+    sync_acc.extend_from_slice(&out_100[..st_sync1.produced]);
+    let mut sync_pos = st_sync1.consumed;
+    loop {
+        let st_sync2 = sync_dec
+            .decompress(&comp_rep[sync_pos..], &mut out_100, StreamAction::FullFlush)
+            .unwrap();
+        sync_pos += st_sync2.consumed;
+        sync_acc.extend_from_slice(&out_100[..st_sync2.produced]);
+        if st_sync2.status == StreamStatus::StreamEnd {
+            break;
+        }
+    }
+    assert_eq!(sync_acc, big_rep);
 
     let mut mid_lim = Lzma2Decoder::with_options(
         4096,
@@ -5130,10 +5193,15 @@ fn test_coverage_lzma2_edge_streaming_and_tls_drop() {
     assert_eq!(tst.consumed, 5);
     assert_eq!(tst.status, StreamStatus::StreamEnd);
     trailing[0] = 0x01;
-    let _ = Lzma2Decoder::new(4096).unwrap().decompress(
-        &[0x01, 0x00, 0x01, b'A', b'B', 0x80],
-        &mut out_100,
-        StreamAction::Finish,
+    assert!(
+        Lzma2Decoder::new(4096)
+            .unwrap()
+            .decompress(
+                &[0x01, 0x00, 0x01, b'A', b'B', 0x80],
+                &mut out_100,
+                StreamAction::Finish,
+            )
+            .is_err()
     );
 
     // 6. Trigger `uncomp_history_unused_ahead` false (`lzma2.rs:470`) with >= dict_cap (8192 B)
@@ -5149,28 +5217,525 @@ fn test_coverage_lzma2_edge_streaming_and_tls_drop() {
     let mut u8k_then_c0 = u8k_only;
     u8k_then_c0.extend_from_slice(&c2_c0);
     u8k_then_c0.push(0x00);
-    let _ = Lzma2Decoder::new(4096).unwrap().decompress(
-        &u8k_then_c0,
-        &mut out_10k,
-        StreamAction::Finish,
-    );
-    let _ = Lzma2Decoder::new(4096).unwrap().decompress(
-        &u8k_then_c0[..3000],
-        &mut out_10k,
-        StreamAction::Finish,
+    let mut expected_u8k = vec![0x41u8; 8192];
+    expected_u8k.extend_from_slice(&pay_c2);
+    let st_u8k = Lzma2Decoder::new(4096)
+        .unwrap()
+        .decompress(&u8k_then_c0, &mut out_10k, StreamAction::Finish)
+        .unwrap();
+    assert_eq!(st_u8k.status, StreamStatus::StreamEnd);
+    assert_eq!(&out_10k[..st_u8k.produced], expected_u8k.as_slice());
+    assert_eq!(
+        Lzma2Decoder::new(4096).unwrap().decompress(
+            &u8k_then_c0[..3000],
+            &mut out_10k,
+            StreamAction::Finish,
+        ),
+        Err(LzmaError::UnexpectedEof)
     );
     for off in (5..comp_rep.len().min(100)).step_by(3) {
         let mut bad_r = comp_rep.clone();
         bad_r[off] ^= 0xFF;
-        let _ =
-            Lzma2Decoder::new(4096)
-                .unwrap()
-                .decompress(&bad_r, &mut out_10k, StreamAction::Finish);
-        let _ = Lzma2Decoder::new(4096).unwrap().decompress(
+        match Lzma2Decoder::new(4096).unwrap().decompress(
             &bad_r,
-            &mut [0u8; 16],
+            &mut out_10k,
             StreamAction::Finish,
+        ) {
+            Ok(st) => assert!(st.produced <= out_10k.len()),
+            Err(e) => assert!(matches!(
+                e,
+                LzmaError::CorruptData(_) | LzmaError::UnexpectedEof
+            )),
+        }
+        let mut out_16 = [0u8; 16];
+        match Lzma2Decoder::new(4096)
+            .unwrap()
+            .decompress(&bad_r, &mut out_16, StreamAction::Finish)
+        {
+            Ok(st) => assert!(st.produced <= out_16.len()),
+            Err(e) => assert!(matches!(
+                e,
+                LzmaError::CorruptData(_) | LzmaError::UnexpectedEof
+            )),
+        }
+    }
+}
+
+#[test]
+fn test_safe_s1t03_r3_regressions() {
+    // 1. SAFE-S1T03-R3-001 & SPEC-S1T03-R3-001: validate_lzma2 u8 overflow guard on lc + lp.
+    let overflow_props = LzmaProperties {
+        lc: 255,
+        lp: 1,
+        pb: 0,
+    };
+    assert!(matches!(
+        overflow_props.validate_lzma2(),
+        Err(LzmaError::InvalidOptions(_))
+    ));
+    assert!(matches!(
+        overflow_props.encode(),
+        Err(LzmaError::InvalidOptions(_))
+    ));
+    assert!(matches!(
+        LzmaProperties {
+            lc: 255,
+            lp: 2,
+            pb: 0,
+        }
+        .validate_lzma2(),
+        Err(LzmaError::InvalidOptions(_))
+    ));
+    assert!(
+        LzmaProperties::new(4, 0, 0)
+            .unwrap()
+            .validate_lzma2()
+            .is_ok()
+    );
+    assert!(
+        LzmaProperties::new(2, 2, 4)
+            .unwrap()
+            .validate_lzma2()
+            .is_ok()
+    );
+    assert!(
+        LzmaProperties::new(0, 4, 4)
+            .unwrap()
+            .validate_lzma2()
+            .is_ok()
+    );
+
+    // 2. SAFE-S1T03-R3-003 & SPEC-S1T03-R3-002: circular uncomp wrap + LZMA chunk across odd dict sizes.
+    for dict_size in [4097u32, 4098, 4099, 8193, 65537] {
+        let d = dict_size as usize;
+        // Uncompressed chunk exceeding dict_size so circular dict wraps (`pos_bias` non-multiple of 4),
+        // followed by a compressed LZMA chunk referencing wrapped history.
+        let uncomp_len = d + 123;
+        let mut uncomp_data = Vec::with_capacity(uncomp_len);
+        for i in 0..uncomp_len {
+            uncomp_data.push(((i * 31) ^ (i >> 5)) as u8);
+        }
+        // Build an incompressible-first + compressible-tail stream or wrap raw `0x01` + `0xC0`.
+        // Note: `0x01`/`0x02` chunks up to `uncomp_len`, then `0xC0` LZMA chunk matching across wrap.
+        let mut lzma2_stream = Vec::new();
+        let mut off = 0usize;
+        while off < uncomp_len {
+            let take = (uncomp_len - off).min(65_536);
+            lzma2_stream.push(if off == 0 { 0x01 } else { 0x02 });
+            lzma2_stream.extend_from_slice(&((take - 1) as u16).to_be_bytes());
+            lzma2_stream.extend_from_slice(&uncomp_data[off..off + take]);
+            off += take;
+        }
+
+        // Encode a 512-byte LZMA chunk referencing `dist = 17` and literal repeats after wrap.
+        let tail_plain: Vec<u8> = (0..512usize)
+            .map(|i| if i < 64 { b'A' + ((i % 7) as u8) } else { b'X' })
+            .collect();
+        let mut tail_chunk =
+            encode_to_vec(&tail_plain, LzmaOptions::from_preset(1).unwrap()).unwrap();
+        assert_eq!(tail_chunk.pop(), Some(0x00));
+        tail_chunk[0] = (tail_chunk[0] & 0x1F) | 0xC0; // props+state reset, preserve wrapped dict history!
+        lzma2_stream.extend_from_slice(&tail_chunk);
+        lzma2_stream.push(0x00);
+
+        let mut expected = uncomp_data;
+        expected.extend_from_slice(&tail_plain);
+
+        // Stream via Lzma2Decoder with small output buffers (`3072` & `257` bytes -> forces FastCircular!).
+        for out_cap in [3072usize, 257] {
+            let mut ldec = Lzma2Decoder::new(dict_size).unwrap();
+            let mut acc = Vec::with_capacity(expected.len());
+            let mut obuf = vec![0u8; out_cap];
+            let mut ip = 0usize;
+            loop {
+                let ie = (ip + 1024).min(lzma2_stream.len());
+                let act = if ie == lzma2_stream.len() {
+                    StreamAction::Finish
+                } else {
+                    StreamAction::Run
+                };
+                let st = ldec
+                    .decompress(&lzma2_stream[ip..ie], &mut obuf, act)
+                    .unwrap();
+                ip += st.consumed;
+                acc.extend_from_slice(&obuf[..st.produced]);
+                if st.status == StreamStatus::StreamEnd {
+                    break;
+                }
+            }
+            assert_eq!(
+                acc, expected,
+                "Lzma2Decoder failed for dict_size={dict_size}"
+            );
+        }
+
+        // Also wrap in XZ and stream via XzDecoder.
+        let mut xz_stream = Vec::new();
+        xz_stream.extend_from_slice(&encode_stream_header(CheckType::Crc32));
+        let bh = BlockHeader {
+            header_size: 12,
+            compressed_size: None,
+            uncompressed_size: None,
+            filters: vec![FilterConfig::Lzma2 { dict_size }],
+        }
+        .encode_bytes()
+        .unwrap();
+        xz_stream.extend_from_slice(&bh);
+        xz_stream.extend_from_slice(&lzma2_stream);
+        while !(xz_stream.len() - 12).is_multiple_of(4) {
+            xz_stream.push(0x00);
+        }
+        let check = crc32_ieee(0, &expected);
+        xz_stream.extend_from_slice(&check.to_le_bytes());
+        let unpadded = (bh.len() as u64) + (lzma2_stream.len() as u64) + 4;
+        let mut idx = vec![0x00u8];
+        encode_vli(1, &mut idx).unwrap();
+        encode_vli(unpadded, &mut idx).unwrap();
+        encode_vli(expected.len() as u64, &mut idx).unwrap();
+        while !(idx.len() + 4).is_multiple_of(4) {
+            idx.push(0x00);
+        }
+        let idx_crc = crc32_ieee(0, &idx);
+        idx.extend_from_slice(&idx_crc.to_le_bytes());
+        let ftr = encode_stream_footer(CheckType::Crc32, idx.len() as u64).unwrap();
+        xz_stream.extend_from_slice(&idx);
+        xz_stream.extend_from_slice(&ftr);
+
+        let mut xdec = XzDecoder::new();
+        let mut xacc = Vec::with_capacity(expected.len());
+        let mut xob = [0u8; 3072];
+        let mut xip = 0usize;
+        loop {
+            let ie = (xip + 1024).min(xz_stream.len());
+            let act = if ie == xz_stream.len() {
+                StreamAction::Finish
+            } else {
+                StreamAction::Run
+            };
+            let st = xdec.decompress(&xz_stream[xip..ie], &mut xob, act).unwrap();
+            xip += st.consumed;
+            xacc.extend_from_slice(&xob[..st.produced]);
+            if st.status == StreamStatus::StreamEnd {
+                break;
+            }
+        }
+        assert_eq!(xacc, expected, "XzDecoder failed for dict_size={dict_size}");
+    }
+
+    // 3. SAFE-S1T03-R3-004: XzDecoder multi-block `decl_tighter` uses block-entry remaining budget.
+    let make_two_block_xz = |b2_decl_uncomp: u64| -> Vec<u8> {
+        let p1 = vec![b'A'; 100];
+        let p2 = vec![b'B'; 60];
+        let c1 = encode_to_vec(&p1, LzmaOptions::from_preset(0).unwrap()).unwrap();
+        let c2 = encode_to_vec(&p2, LzmaOptions::from_preset(0).unwrap()).unwrap();
+        let mut out = encode_stream_header(CheckType::None).to_vec();
+
+        let bh1 = BlockHeader {
+            header_size: 12,
+            compressed_size: None,
+            uncompressed_size: Some(100),
+            filters: vec![FilterConfig::Lzma2 { dict_size: 4096 }],
+        }
+        .encode_bytes()
+        .unwrap();
+        out.extend_from_slice(&bh1);
+        out.extend_from_slice(&c1);
+        while !(out.len() - 12).is_multiple_of(4) {
+            out.push(0x00);
+        }
+
+        let bh2 = BlockHeader {
+            header_size: 12,
+            compressed_size: None,
+            uncompressed_size: Some(b2_decl_uncomp),
+            filters: vec![FilterConfig::Lzma2 { dict_size: 4096 }],
+        }
+        .encode_bytes()
+        .unwrap();
+        out.extend_from_slice(&bh2);
+        out.extend_from_slice(&c2);
+        while !(out.len() - 12).is_multiple_of(4) {
+            out.push(0x00);
+        }
+
+        let mut idx = vec![0x00u8];
+        encode_vli(2, &mut idx).unwrap();
+        encode_vli((bh1.len() + c1.len()) as u64, &mut idx).unwrap();
+        encode_vli(100, &mut idx).unwrap();
+        encode_vli((bh2.len() + c2.len()) as u64, &mut idx).unwrap();
+        encode_vli(60, &mut idx).unwrap();
+        while !(idx.len() + 4).is_multiple_of(4) {
+            idx.push(0x00);
+        }
+        let icrc = crc32_ieee(0, &idx);
+        idx.extend_from_slice(&icrc.to_le_bytes());
+        let ftr = encode_stream_footer(CheckType::None, idx.len() as u64).unwrap();
+        out.extend_from_slice(&idx);
+        out.extend_from_slice(&ftr);
+        out
+    };
+
+    // Case A: block 1 outputs 100 (`rem = 50`), block 2 declares 120 (< m=150, >= rem=50), outputs >50 -> OutputLimitExceeded!
+    let xz_exceed_caller = make_two_block_xz(120);
+    let mut xd1 = XzDecoder::with_options(XzDecodeOptions {
+        max_output_size: Some(150),
+        ..XzDecodeOptions::default()
+    });
+    let mut xbuf = [0u8; 256];
+    assert_eq!(
+        xd1.decompress(&xz_exceed_caller, &mut xbuf, StreamAction::Finish),
+        Err(LzmaError::OutputLimitExceeded { max: 150 })
+    );
+
+    // Case B: block 1 outputs 100 (`rem = 50`), block 2 declares 30 (< rem=50), outputs 60 -> CorruptData!
+    let xz_exceed_decl = make_two_block_xz(30);
+    let mut xd2 = XzDecoder::with_options(XzDecodeOptions {
+        max_output_size: Some(150),
+        ..XzDecodeOptions::default()
+    });
+    assert_eq!(
+        xd2.decompress(&xz_exceed_decl, &mut xbuf, StreamAction::Finish),
+        Err(LzmaError::CorruptData(
+            "XZ block uncompressed_size exceeded"
+        ))
+    );
+
+    // 4. SAFE-S1T03-R3-006: large 4 MiB decoder cache is not reused by unrelated 64 KiB decoder.
+    let secret_4m = vec![b'S'; 3 * 1024 * 1024];
+    let comp_4m = compress_with_check(&secret_4m, 6, CheckType::None).unwrap();
+    let mut xd_4m = XzDecoder::new();
+    let mut small_slice = [0u8; 1024];
+    let mut p4 = 0usize;
+    loop {
+        let act = if p4 == comp_4m.len() {
+            StreamAction::Finish
+        } else {
+            StreamAction::Run
+        };
+        let st = xd_4m
+            .decompress(&comp_4m[p4..], &mut small_slice, act)
+            .unwrap();
+        p4 += st.consumed;
+        if st.status == StreamStatus::StreamEnd {
+            break;
+        }
+    }
+    drop(xd_4m);
+    let small_stream =
+        encode_to_vec(b"hello_64k_clean", LzmaOptions::from_preset(0).unwrap()).unwrap();
+    let mut d64 = Lzma2Decoder::new(65_536).unwrap();
+    let mut out_16 = [0u8; 8];
+    let st_a = d64
+        .decompress(&small_stream, &mut out_16, StreamAction::Run)
+        .unwrap();
+    let mut out_rest = [0u8; 32];
+    let st_b = d64
+        .decompress(
+            &small_stream[st_a.consumed..],
+            &mut out_rest,
+            StreamAction::Finish,
+        )
+        .unwrap();
+    assert_eq!(
+        [&out_16[..st_a.produced], &out_rest[..st_b.produced]].concat(),
+        b"hello_64k_clean"
+    );
+
+    // 5. Coverage edges for Xz decompress_with_options limit probe & fast/normal rep deferral.
+    let make_unsized_two_block_xz = |n1: usize, n2: usize| -> Vec<u8> {
+        let p1 = vec![b'A'; n1];
+        let p2 = vec![b'B'; n2];
+        let c1 = encode_to_vec(&p1, LzmaOptions::from_preset(0).unwrap()).unwrap();
+        let c2 = encode_to_vec(&p2, LzmaOptions::from_preset(0).unwrap()).unwrap();
+        let mut out = encode_stream_header(CheckType::None).to_vec();
+        let bh1 = BlockHeader {
+            header_size: 8,
+            compressed_size: None,
+            uncompressed_size: None,
+            filters: vec![FilterConfig::Lzma2 { dict_size: 4096 }],
+        }
+        .encode_bytes()
+        .unwrap();
+        out.extend_from_slice(&bh1);
+        out.extend_from_slice(&c1);
+        while !(out.len() - 12).is_multiple_of(4) {
+            out.push(0x00);
+        }
+        let bh2 = BlockHeader {
+            header_size: 8,
+            compressed_size: None,
+            uncompressed_size: None,
+            filters: vec![FilterConfig::Lzma2 { dict_size: 4096 }],
+        }
+        .encode_bytes()
+        .unwrap();
+        out.extend_from_slice(&bh2);
+        out.extend_from_slice(&c2);
+        while !(out.len() - 12).is_multiple_of(4) {
+            out.push(0x00);
+        }
+        let mut idx = vec![0x00u8];
+        encode_vli(2, &mut idx).unwrap();
+        encode_vli((bh1.len() + c1.len()) as u64, &mut idx).unwrap();
+        encode_vli(n1 as u64, &mut idx).unwrap();
+        encode_vli((bh2.len() + c2.len()) as u64, &mut idx).unwrap();
+        encode_vli(n2 as u64, &mut idx).unwrap();
+        while !(idx.len() + 4).is_multiple_of(4) {
+            idx.push(0x00);
+        }
+        let icrc = crc32_ieee(0, &idx);
+        idx.extend_from_slice(&icrc.to_le_bytes());
+        let ftr = encode_stream_footer(CheckType::None, idx.len() as u64).unwrap();
+        out.extend_from_slice(&idx);
+        out.extend_from_slice(&ftr);
+        out
+    };
+    let xz_over_probe = make_unsized_two_block_xz(100, 60);
+    assert_eq!(
+        decompress_with_options(
+            &xz_over_probe,
+            &XzDecodeOptions {
+                max_output_size: Some(120),
+                ..XzDecodeOptions::default()
+            }
+        ),
+        Err(LzmaError::OutputLimitExceeded { max: 120 })
+    );
+    let xz_exact_probe = make_unsized_two_block_xz(100, 20);
+    assert_eq!(
+        decompress_with_options(
+            &xz_exact_probe,
+            &XzDecodeOptions {
+                max_output_size: Some(120),
+                ..XzDecodeOptions::default()
+            }
+        )
+        .unwrap()
+        .len(),
+        120
+    );
+
+    // Trigger encode_fast_step rep0/rep1 deferral checks and normal EOF relax_post_lit_rep0 guard.
+    let rep_defer_plain = b"LPH_OMEGA_987654321__ALPHA_ZZZ__ALPHA_BETA__Q__ALPH_OMEGA_987654321__MMMMMM____MMMMMM__W__ALPH_OMEGA_987654321";
+    let fast_comp = encode_to_vec(rep_defer_plain, LzmaOptions::from_preset(1).unwrap()).unwrap();
+    assert_eq!(
+        decode_to_vec(65_536, &fast_comp, &Lzma2DecodeOptions::default()).unwrap(),
+        rep_defer_plain
+    );
+    let eof_relax_plain = b"ABCDEFGHIJKLMNOP_Z_ABCDEFGHIJKLMNOP_QX";
+    let norm_comp = encode_to_vec(eof_relax_plain, LzmaOptions::from_preset(6).unwrap()).unwrap();
+    assert_eq!(
+        decode_to_vec(65_536, &norm_comp, &Lzma2DecodeOptions::default()).unwrap(),
+        eof_relax_plain
+    );
+
+    // Cover Lzma2Decoder pending_emit batch & small-output flush branches (lzma2.rs:943, 974).
+    let pending_plain: Vec<u8> = (0..4096).map(|i| (i % 7) as u8).collect();
+    let pending_comp = encode_to_vec(&pending_plain, LzmaOptions::from_preset(1).unwrap()).unwrap();
+    let mut dec_batch = Lzma2Decoder::new(4096).unwrap();
+    let mut small_first = [0u8; 100];
+    let st_p1 = dec_batch
+        .decompress(&pending_comp, &mut small_first, StreamAction::Run)
+        .unwrap();
+    let mut exact_1024 = [0u8; 1024];
+    let st_p2 = dec_batch
+        .decompress(
+            &pending_comp[st_p1.consumed..],
+            &mut exact_1024,
+            StreamAction::Run,
+        )
+        .unwrap();
+    assert_eq!(st_p2.produced, 1024);
+
+    let mut dec_small = Lzma2Decoder::new(4096).unwrap();
+    let mut tiny1 = [0u8; 2600];
+    let s_a = dec_small
+        .decompress(&pending_comp, &mut tiny1, StreamAction::Run)
+        .unwrap();
+    let mut tiny2 = [0u8; 200];
+    let s_b = dec_small
+        .decompress(&pending_comp[s_a.consumed..], &mut tiny2, StreamAction::Run)
+        .unwrap();
+    assert!(s_b.produced <= 200);
+
+    // Cover Xz single-block Delta fallback & decl_uncomp exceeded (with max_output_size: None).
+    let make_zero_xz = |use_delta: bool, decl_uncomp: u64, actual_len: usize| -> Vec<u8> {
+        let plain = vec![0u8; actual_len];
+        let comp = encode_to_vec(&plain, LzmaOptions::from_preset(0).unwrap()).unwrap();
+        let mut out = encode_stream_header(CheckType::None).to_vec();
+        let filters = if use_delta {
+            vec![
+                FilterConfig::Delta { distance: 1 },
+                FilterConfig::Lzma2 { dict_size: 4096 },
+            ]
+        } else {
+            vec![FilterConfig::Lzma2 { dict_size: 4096 }]
+        };
+        let bh = BlockHeader {
+            header_size: 12,
+            compressed_size: None,
+            uncompressed_size: Some(decl_uncomp),
+            filters,
+        }
+        .encode_bytes()
+        .unwrap();
+        out.extend_from_slice(&bh);
+        out.extend_from_slice(&comp);
+        while !(out.len() - 12).is_multiple_of(4) {
+            out.push(0x00);
+        }
+        let mut idx = vec![0x00u8];
+        encode_vli(1, &mut idx).unwrap();
+        encode_vli((bh.len() + comp.len()) as u64, &mut idx).unwrap();
+        encode_vli(actual_len as u64, &mut idx).unwrap();
+        while !(idx.len() + 4).is_multiple_of(4) {
+            idx.push(0x00);
+        }
+        let icrc = crc32_ieee(0, &idx);
+        idx.extend_from_slice(&icrc.to_le_bytes());
+        let ftr = encode_stream_footer(CheckType::None, idx.len() as u64).unwrap();
+        out.extend_from_slice(&idx);
+        out.extend_from_slice(&ftr);
+        out
+    };
+    let delta_ok = make_zero_xz(true, 64, 64);
+    assert_eq!(
+        decompress_with_options(&delta_ok, &XzDecodeOptions::default()).unwrap(),
+        vec![0u8; 64]
+    );
+    for use_delta in [true, false] {
+        let bad = make_zero_xz(use_delta, 20, 60);
+        let mut xdec = XzDecoder::with_options(XzDecodeOptions {
+            max_output_size: None,
+            ..XzDecodeOptions::default()
+        });
+        let mut out = [0u8; 32];
+        let mut pos = 0usize;
+        let mut err = None;
+        loop {
+            let act = if pos == bad.len() {
+                StreamAction::Finish
+            } else {
+                StreamAction::Run
+            };
+            match xdec.decompress(&bad[pos..], &mut out, act) {
+                Ok(st) => {
+                    pos += st.consumed;
+                    if st.status == StreamStatus::StreamEnd {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            err,
+            Some(LzmaError::CorruptData(
+                "XZ block uncompressed_size exceeded"
+            ))
         );
     }
-    assert!(!matches!(Err::<(), _>(LzmaError::CorruptData("x")), Ok(())));
 }

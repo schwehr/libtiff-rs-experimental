@@ -159,7 +159,7 @@ impl LzmaProperties {
 
     /// Enforce LZMA2 restriction (`lc + lp <= 4`, `pb <= 4`).
     pub fn validate_lzma2(self) -> Result<()> {
-        if self.lc + self.lp > 4 || self.pb > 4 {
+        if u16::from(self.lc) + u16::from(self.lp) > 4 || self.pb > 4 {
             return Err(LzmaError::InvalidOptions(
                 "LZMA2 requires lc + lp <= 4 and pb <= 4",
             ));
@@ -721,6 +721,7 @@ pub(crate) struct Dict {
     pub(crate) buf: Vec<u8>,
     capacity: usize,
     pub(crate) pos: usize,
+    dirty_end: usize,
     full: bool,
     total_pos: u64,
     pending_emit: usize,
@@ -729,34 +730,33 @@ pub(crate) struct Dict {
     max_direct_cap: usize,
 }
 
-std::thread_local! {
-    static DICT_RING_BUF_CACHE: std::cell::RefCell<Option<Vec<u8>>> =
-        const { std::cell::RefCell::new(None) };
+thread_local! {
+    static DICT_RING_BUF_CACHE: core::cell::RefCell<Vec<u8>> =
+        const { core::cell::RefCell::new(Vec::new()) };
 }
 
 impl Drop for Dict {
     fn drop(&mut self) {
-        if !self.direct && self.buf.capacity() >= 65_536 && self.buf.capacity() <= 8 * 1024 * 1024 {
+        if !self.direct && (65_536..=4 * 1024 * 1024).contains(&self.buf.capacity()) {
+            let clear_len = if self.full {
+                self.buf.len()
+            } else {
+                self.dirty_end
+                    .max(self.pos)
+                    .saturating_add(32)
+                    .min(self.buf.len())
+            };
+            self.buf[..clear_len].fill(0);
             let buf = core::mem::take(&mut self.buf);
-            let _ = DICT_RING_BUF_CACHE.try_with(|slot| {
-                if let Ok(mut cached) = slot.try_borrow_mut() {
-                    let take = cached
-                        .as_ref()
-                        .is_none_or(|old| buf.capacity() > old.capacity());
-                    if take {
-                        *cached = Some(buf);
-                    }
+            let _ = DICT_RING_BUF_CACHE.try_with(|cell| {
+                if let Ok(mut cached) = cell.try_borrow_mut()
+                    && buf.capacity() > cached.capacity()
+                {
+                    *cached = buf;
                 }
             });
         }
     }
-}
-
-fn take_cached_ring_buf() -> Option<Vec<u8>> {
-    DICT_RING_BUF_CACHE
-        .try_with(|slot| slot.try_borrow_mut().ok().and_then(|mut g| g.take()))
-        .ok()
-        .flatten()
 }
 
 pub(crate) trait LzmaHistory {
@@ -850,6 +850,7 @@ impl Dict {
             buf: Vec::new(),
             capacity: size,
             pos: 0,
+            dirty_end: 0,
             full: false,
             total_pos: 0,
             pending_emit: 0,
@@ -876,6 +877,7 @@ impl Dict {
             buf,
             capacity: size,
             pos: 0,
+            dirty_end: 0,
             full: false,
             total_pos: 0,
             pending_emit: 0,
@@ -889,6 +891,11 @@ impl Dict {
         if self.direct {
             self.hist_start = self.pos;
         } else {
+            self.dirty_end = if self.full {
+                self.buf.len()
+            } else {
+                self.dirty_end.max(self.pos)
+            };
             self.pos = 0;
             self.hist_start = 0;
             self.pending_emit = 0;
@@ -927,6 +934,7 @@ impl Dict {
         if shift == 0 {
             return;
         }
+        self.dirty_end = self.dirty_end.max(self.pos);
         let remain = self.pos - shift;
         self.buf.copy_within(shift..self.pos, 0);
         self.pos = remain;
@@ -971,6 +979,11 @@ impl Dict {
     }
 
     pub(crate) fn load_history(&mut self, written: &[u8], total_pos: u64) {
+        self.dirty_end = if self.full {
+            self.buf.len()
+        } else {
+            self.dirty_end.max(self.pos)
+        };
         self.pos = 0;
         self.full = false;
         self.hist_start = 0;
@@ -985,12 +998,6 @@ impl Dict {
     /// Pre-reserve capacity without zero-filling for uncompressed chunk writes.
     pub(crate) fn reserve_chunk_cap(&mut self, uncomp_len: usize) {
         if !self.direct && !self.full {
-            if self.buf.capacity() == 0
-                && self.capacity >= 65_536
-                && let Some(cached) = take_cached_ring_buf()
-            {
-                self.buf = cached;
-            }
             let limit = self.ring_buf_limit();
             let needed = self.pos.saturating_add(uncomp_len).min(limit);
             if needed > self.buf.capacity() {
@@ -1005,30 +1012,31 @@ impl Dict {
         }
     }
 
+    fn reserve_direct_cap(&mut self, needed: usize) {
+        if needed > self.buf.capacity() {
+            let cap = self.buf.capacity();
+            let base = cap.saturating_mul(2).max(4096);
+            let target = if needed <= self.max_direct_cap {
+                needed.max(base).min(self.max_direct_cap)
+            } else {
+                needed
+            };
+            self.buf
+                .reserve_exact(target.saturating_sub(self.buf.len()));
+        }
+    }
+
     /// Pre-size the dictionary buffer exponentially for an upcoming chunk of `uncomp_len` bytes.
     pub(crate) fn ensure_chunk_cap(&mut self, uncomp_len: usize) {
         if self.direct {
             let needed = self.pos.saturating_add(uncomp_len);
             if needed > self.buf.len() {
-                let base = if self.buf.is_empty() {
-                    4096
-                } else {
-                    self.buf.len().saturating_mul(2)
-                };
-                let doubled = base.min(self.max_direct_cap);
-                let target = needed.max(doubled).min(self.max_direct_cap.max(needed));
-                self.buf.reserve(target.saturating_sub(self.buf.len()));
+                self.reserve_direct_cap(needed);
                 self.buf.resize(needed, 0);
             }
         } else if !self.full {
-            if self.buf.capacity() == 0
-                && self.capacity >= 65_536
-                && let Some(cached) = take_cached_ring_buf()
-            {
-                self.buf = cached;
-            }
-            let slide = self.is_slide();
             let limit = self.ring_buf_limit();
+            let slide = self.is_slide();
             if slide && self.pos.saturating_add(uncomp_len.min(512)) >= limit {
                 self.try_slide(uncomp_len.min(512));
             }
@@ -1039,16 +1047,44 @@ impl Dict {
                 raw_needed.min(limit)
             };
             if needed > self.buf.len() {
-                let base = if self.buf.is_empty() {
-                    4096
-                } else {
-                    self.buf.len().saturating_mul(2)
-                };
-                let mut target = needed.max(base).min(limit.max(needed));
-                if slide && needed >= self.capacity {
-                    target = target.max(limit);
+                if self.buf.capacity() == 0 && needed <= 4 * 1024 * 1024 {
+                    let max_reuse = limit.saturating_mul(2);
+                    let _ = DICT_RING_BUF_CACHE.try_with(|cell| {
+                        if let Ok(mut cached) = cell.try_borrow_mut()
+                            && cached.capacity() >= needed
+                            && cached.capacity() <= max_reuse
+                        {
+                            self.buf = core::mem::take(&mut *cached);
+                        }
+                    });
+                    if self.buf.len() > limit {
+                        self.buf.truncate(limit);
+                    }
+                    if self.buf.len() >= needed {
+                        return;
+                    }
                 }
-                self.buf.reserve(target.saturating_sub(self.buf.len()));
+                if needed > self.buf.capacity() {
+                    let base = if self.buf.is_empty() {
+                        if uncomp_len >= 16_384 && limit >= 1_048_576 {
+                            limit.min(4 * 1024 * 1024)
+                        } else {
+                            4096
+                        }
+                    } else {
+                        self.buf.capacity().saturating_mul(2)
+                    };
+                    let mut target = needed.max(base).min(limit.max(needed));
+                    if slide && needed >= self.capacity {
+                        target = target.max(limit);
+                    }
+                    if self.buf.capacity() == 0 && target >= 16_384 {
+                        self.buf = vec![0u8; target];
+                        return;
+                    }
+                    self.buf
+                        .reserve_exact(target.saturating_sub(self.buf.len()));
+                }
                 self.buf.resize(needed, 0);
             }
         }
@@ -1142,10 +1178,12 @@ impl Dict {
             return;
         }
         if self.direct {
+            let needed = self.pos.saturating_add(data.len());
             if self.pos == self.buf.len() {
+                self.reserve_direct_cap(needed);
                 self.buf.extend_from_slice(data);
             } else {
-                if self.pos + data.len() > self.buf.len() {
+                if needed > self.buf.len() {
                     self.ensure_chunk_cap(data.len());
                 }
                 self.buf[self.pos..self.pos + data.len()].copy_from_slice(data);
@@ -1161,6 +1199,7 @@ impl Dict {
                 let tail = &data[data.len() - cap..];
                 let pad = (new_total as usize).wrapping_sub(cap) & 15;
                 let end = cap + pad;
+                self.dirty_end = self.dirty_end.max(self.pos).max(end);
                 if self.buf.len() < end {
                     self.buf.resize(end, 0);
                 } else {
@@ -1224,7 +1263,7 @@ impl Dict {
         self.total_pos += data.len() as u64;
     }
 
-    #[inline(never)]
+    #[inline]
     pub(crate) fn emit_pending(&mut self, out: &mut [u8]) -> usize {
         if self.pending_emit == 0 || out.is_empty() {
             return 0;
@@ -1762,122 +1801,6 @@ impl Lzma1DecoderCore {
     }
 
     #[inline(never)]
-    fn dec_mid_only_sbb(
-        lp: &mut LenDecProbs,
-        ps: usize,
-        win: &[u8; 4096],
-        mut wi: usize,
-        mut range: u32,
-        mut code: u32,
-    ) -> (u64, u64) {
-        rc_norm_win!(win, wi, range, code);
-        let slot = &mut lp.choice2;
-        let p = u32::from(*slot);
-        let bound = (range >> 11) * p;
-        if code < bound {
-            range = bound;
-            *slot = (p + ((K_BIT_MODEL_TOTAL - p) >> K_NUM_MOVE_BITS)) as u16;
-            let t = &mut lp.mid[ps & 3];
-            let mut s = 1u32;
-            let mut p0 = u32::from(t[1]);
-            let mut p1 = u32::from(t[2]);
-            pps_step_win!(t, s, p0, p1, 0x02, 0x06, win, wi, range, code);
-            pps_penult_win!(t, s, p1, p0, 0x06, win, wi, range, code);
-            pps_last_win!(t, s, p0, 0x07, win, wi, range, code);
-            let len = K_MATCH_MIN_LEN + 8 + (((s as usize) - 8) & 7);
-            (
-                ((len as u64) << 32) | ((wi as u64) & 0xFFFF_FFFF),
-                ((u64::from(range)) << 32) | u64::from(code),
-            )
-        } else {
-            range -= bound;
-            code -= bound;
-            *slot = (p - (p >> K_NUM_MOVE_BITS)) as u16;
-            Self::dec_high_only_sbb(lp, win, wi, range, code)
-        }
-    }
-
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
-    fn dec_ml8_pf(
-        t: &mut [u16; 0x300],
-        mb_in: u8,
-        win: &[u8; 4096],
-        mut wi: usize,
-        mut range: u32,
-        mut code: u32,
-    ) -> (u64, u64) {
-        const BIAS_0: u32 = K_BIT_MODEL_TOTAL - (1 << K_NUM_MOVE_BITS) + 1;
-        #[inline(always)]
-        #[allow(clippy::inline_always)]
-        fn sel_u32(cond: bool, on_true: u32, on_false: u32) -> u32 {
-            core::hint::select_unpredictable(cond, on_true, on_false)
-        }
-        #[inline(always)]
-        #[allow(clippy::inline_always)]
-        fn sel_usize(cond: bool, on_true: usize, on_false: usize) -> usize {
-            core::hint::select_unpredictable(cond, on_true, on_false)
-        }
-        macro_rules! rc_norm {
-            () => {
-                if range < K_TOP_VALUE {
-                    range <<= 8;
-                    code = (code << 8) | u32::from(win[wi & 4095]);
-                    wi += 1;
-                }
-            };
-        }
-        let mut mb = u32::from(mb_in) << 1;
-        let mut cur_idx = 0x101 + ((mb as usize) & 0x100);
-        let mut p_cur = u32::from(t[cur_idx]);
-        macro_rules! ms_ci {
-            ($sm:expr) => {{
-                rc_norm!();
-                mb <<= 1;
-                let nb_sh = (mb >> 8) & 1;
-                let s0 = (cur_idx << 1) & $sm;
-                let idx0 = ((cur_idx & 0x100) << nb_sh) + s0;
-                let idx1 = ((cur_idx & 0x200) >> (nb_sh ^ 1)) + s0 + 1;
-                let p0 = u32::from(t[idx0]);
-                let p1 = u32::from(t[idx1]);
-                let bound = (range >> 11) * p_cur;
-                let r1 = range - bound;
-                let p_zero = p_cur.wrapping_sub(BIAS_0);
-                let (c1, lt) = code.overflowing_sub(bound);
-                range = sel_u32(lt, bound, r1);
-                code = sel_u32(lt, code, c1);
-                let upd = sel_u32(lt, p_zero, p_cur);
-                t[cur_idx] = p_cur.wrapping_sub(((upd as i32) >> K_NUM_MOVE_BITS) as u32) as u16;
-                cur_idx = sel_usize(lt, idx0, idx1);
-                p_cur = sel_u32(lt, p0, p1);
-            }};
-        }
-        ms_ci!(0x06);
-        ms_ci!(0x0E);
-        ms_ci!(0x1E);
-        ms_ci!(0x3E);
-        ms_ci!(0x7E);
-        ms_ci!(0xFE);
-        ms_ci!(0xFE);
-        rc_norm!();
-        let s = cur_idx & 0xFF;
-        let bound = (range >> 11) * p_cur;
-        let r1 = range - bound;
-        let p_zero = p_cur.wrapping_sub(BIAS_0);
-        let (c1, lt) = code.overflowing_sub(bound);
-        range = sel_u32(lt, bound, r1);
-        code = sel_u32(lt, code, c1);
-        let upd = sel_u32(lt, p_zero, p_cur);
-        t[cur_idx] = p_cur.wrapping_sub(((upd as i32) >> K_NUM_MOVE_BITS) as u32) as u16;
-        let s0 = s << 1;
-        let out_s = sel_usize(lt, s0, s0 + 1);
-        (
-            (((out_s as u64) & 0xFF) << 32) | ((wi as u64) & 0xFFFF_FFFF),
-            ((u64::from(range)) << 32) | u64::from(code),
-        )
-    }
-
-    #[inline(never)]
     fn dec_pos_dec_mid(
         core: &mut LzmaDecCoreProbs,
         pos_slot: u32,
@@ -1890,25 +1813,91 @@ impl Lzma1DecoderCore {
         let mut d = (2 | (pos_slot & 1)) << nb;
         let base = (d - pos_slot) as usize;
         let pd = &mut core.pos_decoders;
+        macro_rules! mid_step {
+            (@body $pm:ident, $cur_idx:ident, $p_cur:ident, $w:expr, $set_pm:tt) => {{
+                rc_norm_win!(win, wi, range, code);
+                let pm0 = $pm << 1;
+                let idx0 = (base + pm0 - 1) & 127;
+                let idx1 = (base + pm0) & 127;
+                let p0 = u32::from(pd[idx0]);
+                let p1 = u32::from(pd[idx1]);
+                let bound = (range >> 11) * $p_cur;
+                let r1 = range - bound;
+                let p_zero = $p_cur.wrapping_sub(FAST_BIAS_0);
+                let (c1, lt) = code.overflowing_sub(bound);
+                range = fast_sel_u32(lt, bound, r1);
+                code = fast_sel_u32(lt, code, c1);
+                let upd = fast_sel_u32(lt, p_zero, $p_cur);
+                pd[$cur_idx] =
+                    $p_cur.wrapping_sub(((upd as i32) >> K_NUM_MOVE_BITS) as u32) as u16;
+                mid_step!(@upd_pm $pm, lt, pm0, $set_pm);
+                $cur_idx = fast_sel_usize(lt, idx0, idx1);
+                $p_cur = fast_sel_u32(lt, p0, p1);
+                d = fast_sel_u32(lt, d, d + $w);
+            }};
+            (@upd_pm $pm:ident, $lt:ident, $pm0:ident, true) => {
+                $pm = fast_sel_usize($lt, $pm0, $pm0 + 1);
+            };
+            (@upd_pm $pm:ident, $lt:ident, $pm0:ident, false) => {};
+            ($pm:ident, $cur_idx:ident, $p_cur:ident, $w:expr, $set_pm:tt) => {
+                mid_step!(@body $pm, $cur_idx, $p_cur, $w, $set_pm)
+            };
+        }
+        macro_rules! mid_last {
+            ($cur_idx:ident, $p_cur:ident, $w:expr) => {{
+                rc_norm_win!(win, wi, range, code);
+                let bound = (range >> 11) * $p_cur;
+                let r1 = range - bound;
+                let p_zero = $p_cur.wrapping_sub(FAST_BIAS_0);
+                let (c1, lt) = code.overflowing_sub(bound);
+                range = fast_sel_u32(lt, bound, r1);
+                code = fast_sel_u32(lt, code, c1);
+                let upd = fast_sel_u32(lt, p_zero, $p_cur);
+                pd[$cur_idx] = $p_cur.wrapping_sub(((upd as i32) >> K_NUM_MOVE_BITS) as u32) as u16;
+                d = fast_sel_u32(lt, d, d + $w);
+            }};
+        }
         let mut pm = 1usize;
-        let mut weight = 1u32;
-        let limit = 1usize << nb;
-        while pm < limit {
-            rc_norm_win!(win, wi, range, code);
-            let idx = (base + pm - 1) & 127;
-            let p_cur = u32::from(pd[idx]);
-            let bound = (range >> 11) * p_cur;
-            let r1 = range - bound;
-            let p_zero = p_cur.wrapping_sub(FAST_BIAS_0);
-            let (c1, lt) = code.overflowing_sub(bound);
-            range = fast_sel_u32(lt, bound, r1);
-            code = fast_sel_u32(lt, code, c1);
-            let upd = fast_sel_u32(lt, p_zero, p_cur);
-            pd[idx] = p_cur.wrapping_sub(((upd as i32) >> K_NUM_MOVE_BITS) as u32) as u16;
-            let pm0 = pm << 1;
-            pm = fast_sel_usize(lt, pm0, pm0 + 1);
-            d = fast_sel_u32(lt, d, d + weight);
-            weight <<= 1;
+        let mut cur_idx = base & 127;
+        let mut p_cur = u32::from(pd[cur_idx]);
+        match nb {
+            1 => {
+                mid_last!(cur_idx, p_cur, 1);
+            }
+            2 => {
+                mid_step!(pm, cur_idx, p_cur, 1, false);
+                mid_last!(cur_idx, p_cur, 2);
+            }
+            3 => {
+                mid_step!(pm, cur_idx, p_cur, 1, true);
+                mid_step!(pm, cur_idx, p_cur, 2, false);
+                mid_last!(cur_idx, p_cur, 4);
+            }
+            4 => {
+                mid_step!(pm, cur_idx, p_cur, 1, true);
+                mid_step!(pm, cur_idx, p_cur, 2, true);
+                mid_step!(pm, cur_idx, p_cur, 4, false);
+                mid_last!(cur_idx, p_cur, 8);
+            }
+            _ => {
+                mid_step!(pm, cur_idx, p_cur, 1, true);
+                mid_step!(pm, cur_idx, p_cur, 2, true);
+                mid_step!(pm, cur_idx, p_cur, 4, true);
+                if nb == 5 {
+                    mid_step!(pm, cur_idx, p_cur, 8, false);
+                    mid_last!(cur_idx, p_cur, 16);
+                } else {
+                    mid_step!(pm, cur_idx, p_cur, 8, true);
+                    mid_step!(pm, cur_idx, p_cur, 16, true);
+                    let mut weight = 32u32;
+                    let limit = 1usize << nb;
+                    while (pm << 1) < limit {
+                        mid_step!(pm, cur_idx, p_cur, weight, true);
+                        weight <<= 1;
+                    }
+                    mid_last!(cur_idx, p_cur, weight);
+                }
+            }
         }
         (
             (u64::from(d) << 32) | ((wi as u64) & 0xFFFF_FFFF),
@@ -1916,94 +1905,89 @@ impl Lzma1DecoderCore {
         )
     }
 
-    #[inline(never)]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn dec_new_dist_sbb_sf(
         core: &mut LzmaDecCoreProbs,
         len: usize,
         win: &[u8; 4096],
-        mut wi: usize,
-        mut range: u32,
-        mut code: u32,
+        mut win_pos: usize,
+        mut rng: u32,
+        mut cod: u32,
     ) -> (u64, u64) {
         const REV4_PACKED: u64 = 0xF7B3_D591_E6A2_C480;
         let ls = (len - K_MATCH_MIN_LEN).min(K_NUM_LEN_TO_POS_STATES - 1);
-        let t = &mut core.pos_slot[ls & 3];
+        let slot_tbl = &mut core.pos_slot[ls & 3];
         let mut s = 1u32;
-        let mut p0 = u32::from(t[1]);
-        let mut p1 = u32::from(t[2]);
-        pps_step_win!(t, s, p0, p1, 0x02, 0x06, win, wi, range, code);
-        pps_step_win!(t, s, p1, p0, 0x06, 0x0E, win, wi, range, code);
-        pps_step_win!(t, s, p0, p1, 0x0E, 0x1E, win, wi, range, code);
-        pps_step_win!(t, s, p1, p0, 0x1E, 0x3E, win, wi, range, code);
-        pps_penult_win!(t, s, p0, p1, 0x3E, win, wi, range, code);
-        pps_last_win!(t, s, p1, 0x3F, win, wi, range, code);
+        let mut p0 = u32::from(slot_tbl[1]);
+        let mut p1 = u32::from(slot_tbl[2]);
+        pps_step_win!(slot_tbl, s, p0, p1, 0x02, 0x06, win, win_pos, rng, cod);
+        pps_step_win!(slot_tbl, s, p1, p0, 0x06, 0x0E, win, win_pos, rng, cod);
+        pps_step_win!(slot_tbl, s, p0, p1, 0x0E, 0x1E, win, win_pos, rng, cod);
+        pps_step_win!(slot_tbl, s, p1, p0, 0x1E, 0x3E, win, win_pos, rng, cod);
+        pps_penult_win!(slot_tbl, s, p0, p1, 0x3E, win, win_pos, rng, cod);
+        pps_last_win!(slot_tbl, s, p1, 0x3F, win, win_pos, rng, cod);
         let pos_slot = (s - 64) & 0x3F;
         if pos_slot < K_END_POS_MODEL_INDEX {
             if pos_slot < K_START_POS_MODEL_INDEX {
                 return (
-                    (u64::from(pos_slot) << 32) | ((wi as u64) & 0xFFFF_FFFF),
-                    (u64::from(range) << 32) | u64::from(code),
+                    (u64::from(pos_slot) << 32) | ((win_pos as u64) & 0xFFFF_FFFF),
+                    (u64::from(rng) << 32) | u64::from(cod),
                 );
             }
-            return Self::dec_pos_dec_mid(core, pos_slot, win, wi, range, code);
+            return Self::dec_pos_dec_mid(core, pos_slot, win, win_pos, rng, cod);
         }
         let nb = (pos_slot >> 1) - 1;
         let mut direct = 2 | (pos_slot & 1);
-        let mut n = nb.wrapping_sub(K_NUM_ALIGN_BITS);
+        let mut rem_bits = nb.wrapping_sub(K_NUM_ALIGN_BITS);
         loop {
-            rc_norm_win!(win, wi, range, code);
-            range >>= 1;
-            let (dd, neg) = code.overflowing_sub(range);
-            code = fast_sel_u32(neg, code, dd);
-            direct = (direct << 1) + u32::from(!neg);
-            n -= 1;
-            if n == 0 {
+            rc_norm_win!(win, win_pos, rng, cod);
+            rng >>= 1;
+            let (d2, lt) = cod.overflowing_sub(rng);
+            cod = fast_sel_u32(lt, cod, d2);
+            direct = (direct << 1) + u32::from(!lt);
+            rem_bits -= 1;
+            if rem_bits == 0 {
                 break;
             }
         }
-        let at = &mut core.pos_align;
-        let mut s = 1u32;
-        let mut p0 = u32::from(at[1]);
-        let mut p1 = u32::from(at[2]);
-        pps_step_win!(at, s, p0, p1, 0x02, 0x06, win, wi, range, code);
-        pps_step_win!(at, s, p1, p0, 0x06, 0x0E, win, wi, range, code);
-        pps_penult_win!(at, s, p0, p1, 0x0E, win, wi, range, code);
-        pps_last_win!(at, s, p1, 0x0F, win, wi, range, code);
+        let align_tbl = &mut core.pos_align;
+        let mut sym = 1u32;
+        let mut p0 = u32::from(align_tbl[1]);
+        let mut p1 = u32::from(align_tbl[2]);
+        pps_step_win!(align_tbl, sym, p0, p1, 0x02, 0x06, win, win_pos, rng, cod);
+        pps_step_win!(align_tbl, sym, p1, p0, 0x06, 0x0E, win, win_pos, rng, cod);
+        pps_penult_win!(align_tbl, sym, p0, p1, 0x0E, win, win_pos, rng, cod);
+        pps_last_win!(align_tbl, sym, p1, 0x0F, win, win_pos, rng, cod);
         let dist = (direct << K_NUM_ALIGN_BITS)
-            .wrapping_add(((REV4_PACKED >> (((s as usize) & 15) * 4)) as u32) & 15);
+            .wrapping_add(((REV4_PACKED >> (((sym as usize) & 15) * 4)) as u32) & 15);
         (
-            (u64::from(dist) << 32) | ((wi as u64) & 0xFFFF_FFFF),
-            (u64::from(range) << 32) | u64::from(code),
+            (u64::from(dist) << 32) | ((win_pos as u64) & 0xFFFF_FFFF),
+            (u64::from(rng) << 32) | u64::from(cod),
         )
     }
 
     #[cold]
     #[inline(never)]
-    fn copy_match_tail_lim(
-        hist: &[u8],
-        dst: &mut [u8],
-        src_pos: usize,
-        back: usize,
-        len: usize,
-        allow_overcopy: bool,
-    ) {
-        if allow_overcopy
-            && back >= 32
-            && len <= 32
-            && let (Some(s), Some(d)) = (
-                hist.get(src_pos..src_pos + 32)
-                    .and_then(|x| x.first_chunk::<32>()),
-                dst.first_chunk_mut::<32>(),
-            )
-        {
-            *d = *s;
-            return;
-        }
+    fn copy_match_tail_lim(hist: &[u8], dst: &mut [u8], src_pos: usize, back: usize, len: usize) {
         if back == 1 {
             if let Some(&b) = hist.get(src_pos)
                 && let Some(d) = dst.get_mut(..len)
             {
                 d.fill(b);
+            }
+            return;
+        }
+        if back >= len && len >= 32 {
+            if let (Some(s), Some(d)) = (hist.get(src_pos..src_pos + len), dst.get_mut(..len)) {
+                let mut off = 0usize;
+                while off + 32 <= len {
+                    d[off..off + 32].copy_from_slice(&s[off..off + 32]);
+                    off += 32;
+                }
+                if off < len {
+                    d[len - 32..].copy_from_slice(&s[len - 32..]);
+                }
             }
             return;
         }
@@ -2015,8 +1999,18 @@ impl Lzma1DecoderCore {
         }
         if let (Some(s), Some(d)) = (hist.get(src_pos..src_pos + back), dst.get_mut(..len)) {
             d[..back].copy_from_slice(s);
-            for i in back..len {
-                d[i] = d[i - back];
+            if len <= 16 {
+                for i in back..len {
+                    d[i] = d[i - back];
+                }
+            } else {
+                let mut copied = back;
+                while copied < len {
+                    let step = copied.min(len - copied);
+                    let (done, todo) = d.split_at_mut(copied);
+                    todo[..step].copy_from_slice(&done[..step]);
+                    copied += step;
+                }
             }
         }
     }
@@ -2036,23 +2030,33 @@ impl Lzma1DecoderCore {
                     *d = *s;
                     return;
                 }
-            } else if back == 1 && len <= 8 {
-                if let (Some(&b), Some(d)) = (hist.get(src_pos), dst.first_chunk_mut::<8>()) {
-                    *d = [b; 8];
-                    return;
-                }
-            } else if back >= 16
-                && len <= 16
-                && let (Some(s), Some(d)) = (
+            } else if back >= 16 && len <= 16 {
+                if let (Some(s), Some(d)) = (
                     hist.get(src_pos..src_pos + 16)
                         .and_then(|x| x.first_chunk::<16>()),
                     dst.first_chunk_mut::<16>(),
+                ) {
+                    *d = *s;
+                    return;
+                }
+            } else if back >= 32
+                && len <= 32
+                && let (Some(s), Some(d)) = (
+                    hist.get(src_pos..src_pos + 32)
+                        .and_then(|x| x.first_chunk::<32>()),
+                    dst.first_chunk_mut::<32>(),
                 )
             {
                 *d = *s;
                 return;
+            } else if back == 1
+                && len <= 16
+                && let (Some(&b), Some(d)) = (hist.get(src_pos), dst.first_chunk_mut::<16>())
+            {
+                *d = [b; 16];
+                return;
             }
-            Self::copy_match_tail_lim(hist, dst, src_pos, back, len, true);
+            Self::copy_match_tail_lim(hist, dst, src_pos, back, len);
         }
     }
 
@@ -2062,11 +2066,32 @@ impl Lzma1DecoderCore {
         if let Some(src_pos) = dict_pos.checked_sub(back)
             && let Some((hist, dst)) = work.split_at_mut_checked(dict_pos)
         {
-            if back >= len
+            if back == 1
                 && len <= 16
-                && let (Some(h), Some(d)) = (hist.get(src_pos..src_pos + len), dst.get_mut(..len))
+                && let (Some(&b), Some(d)) = (hist.get(src_pos), dst.get_mut(..len))
             {
                 if len >= 8 {
+                    d[..8].copy_from_slice(&[b; 8]);
+                    d[len - 8..].copy_from_slice(&[b; 8]);
+                } else if len >= 4 {
+                    d[..4].copy_from_slice(&[b; 4]);
+                    d[len - 4..].copy_from_slice(&[b; 4]);
+                } else if len >= 2 {
+                    d[..2].copy_from_slice(&[b; 2]);
+                    d[len - 2..].copy_from_slice(&[b; 2]);
+                } else if !d.is_empty() {
+                    d[0] = b;
+                }
+                return;
+            }
+            if back >= len
+                && len <= 32
+                && let (Some(h), Some(d)) = (hist.get(src_pos..src_pos + len), dst.get_mut(..len))
+            {
+                if len >= 16 {
+                    d[..16].copy_from_slice(&h[..16]);
+                    d[len - 16..].copy_from_slice(&h[len - 16..]);
+                } else if len >= 8 {
                     d[..8].copy_from_slice(&h[..8]);
                     d[len - 8..].copy_from_slice(&h[len - 8..]);
                 } else if len >= 4 {
@@ -2080,7 +2105,7 @@ impl Lzma1DecoderCore {
                 }
                 return;
             }
-            Self::copy_match_tail_lim(hist, dst, src_pos, back, len, false);
+            Self::copy_match_tail_lim(hist, dst, src_pos, back, len);
         }
     }
 
@@ -2143,31 +2168,111 @@ impl Lzma1DecoderCore {
             ($lp:expr, $ps:expr) => {{
                 let lp = $lp;
                 let ps_idx = $ps & 3;
-                if rc_bit!(lp.choice) == 0 {
-                    K_MATCH_MIN_LEN + pps_len3!(&mut lp.low[ps_idx])
-                } else {
-                    let (bw, rc) = Self::dec_mid_only_sbb(lp, ps_idx, win, wi, range, code);
-                    wi = (bw as u32) as usize;
-                    range = (rc >> 32) as u32;
-                    code = rc as u32;
-                    (bw >> 32) as usize
+                'dec_l: {
+                    let (tbl, base) = if rc_bit!(lp.choice) == 0 {
+                        (&mut lp.low[ps_idx], K_MATCH_MIN_LEN)
+                    } else if rc_bit!(lp.choice2) == 0 {
+                        (&mut lp.mid[ps_idx], K_MATCH_MIN_LEN + 8)
+                    } else {
+                        let (bw, rc) = Self::dec_high_only_sbb(lp, win, wi, range, code);
+                        wi = (bw as u32) as usize;
+                        range = (rc >> 32) as u32;
+                        code = rc as u32;
+                        break 'dec_l ((bw >> 32) as usize).min(K_MATCH_MAX_LEN);
+                    };
+                    base + pps_len3!(tbl)
                 }
             }};
         }
-        let lim = core
+        let raw_lim = core
             .pos_limit_fast
             .min(dict_buf.len().saturating_sub(K_MATCH_MAX_LEN + 17));
-        let Some(work) = M::win_work_impl(dict_buf, lim + K_MATCH_MAX_LEN + 17) else {
+        let lim_in = raw_lim.min(1usize << 39);
+        if dict_pos == 0 || dict_pos >= lim_in || wi >= 4047 {
+            return (wi, dict_pos, range, code);
+        }
+        let Some(work) = M::win_work_impl(dict_buf, raw_lim + K_MATCH_MAX_LEN + 17) else {
             return (wi, dict_pos, range, code);
         };
+        let lim_in = lim_in.min(work.len().saturating_sub(K_MATCH_MAX_LEN + 17));
+        if dict_pos >= lim_in {
+            return (wi, dict_pos, range, code);
+        }
         let mut st_val = core.state_fast & 15;
-        let mut prev = work.get(dict_pos.wrapping_sub(1)).copied().unwrap_or(0);
+        macro_rules! cur_lim {
+            () => {
+                if M::IS_LINEAR {
+                    work.len().saturating_sub(K_MATCH_MAX_LEN + 17)
+                } else {
+                    lim_in
+                }
+            };
+        }
 
-        while dict_pos > 0 && dict_pos < lim && wi < 4047 {
+        while dict_pos < cur_lim!() && wi < 4047 {
             let mut ps = dict_pos & 3;
             let mut sidx = ((st_val & 15) << 4) | ps;
             if rc_bit!(core.is_match[sidx]) == 0 {
-                if st_val < 7 {
+                let mut prev = work[dict_pos - 1];
+                let mut enter_normal_run = true;
+                if st_val >= 7 {
+                    let back = (core.rep_fast[0] as usize) + 1;
+                    let Some(mb_in) = M::read_hist_byte(work, core.dict_cap_fast, dict_pos, back)
+                    else {
+                        return Self::decode_fast_win_err(core, st_val, dict_pos, range, code);
+                    };
+                    st_val = if st_val < 10 { st_val - 3 } else { st_val - 6 };
+                    let t = &mut core.lit_default[usize::from(prev) >> 5];
+                    let mut mb = u32::from(mb_in) << 1;
+                    let mut cur_idx = 0x101 + ((mb as usize) & 0x100);
+                    let mut p_cur = u32::from(t[cur_idx]);
+                    let lit_rounds = 7usize + usize::from(core.dict_cap_fast == 0);
+                    for _ in 0..lit_rounds {
+                        rc_norm_win!(win, wi, range, code);
+                        mb <<= 1;
+                        let np = 0x100usize + ((mb as usize) & 0x100);
+                        let s0 = (cur_idx & 0x7F) << 1;
+                        let idx0 = fast_sel_usize((cur_idx & 0x100) != 0, np + s0, s0);
+                        let idx1 = fast_sel_usize((cur_idx & 0x200) != 0, np + s0 + 1, s0 + 1);
+                        let p0 = u32::from(t[idx0]);
+                        let p1 = u32::from(t[idx1]);
+                        let bound = (range >> 11) * p_cur;
+                        let r1 = range - bound;
+                        let p_zero = p_cur.wrapping_sub(FAST_BIAS_0);
+                        let (c1, lt) = code.overflowing_sub(bound);
+                        range = fast_sel_u32(lt, bound, r1);
+                        code = fast_sel_u32(lt, code, c1);
+                        let upd = fast_sel_u32(lt, p_zero, p_cur);
+                        t[cur_idx] =
+                            p_cur.wrapping_sub(((upd as i32) >> K_NUM_MOVE_BITS) as u32) as u16;
+                        cur_idx = fast_sel_usize(lt, idx0, idx1);
+                        p_cur = fast_sel_u32(lt, p0, p1);
+                    }
+                    rc_norm_win!(win, wi, range, code);
+                    let s0 = (cur_idx & 0x7F) << 1;
+                    let bound = (range >> 11) * p_cur;
+                    let r1 = range - bound;
+                    let p_zero = p_cur.wrapping_sub(FAST_BIAS_0);
+                    let (c1, lt) = code.overflowing_sub(bound);
+                    range = fast_sel_u32(lt, bound, r1);
+                    code = fast_sel_u32(lt, code, c1);
+                    let upd = fast_sel_u32(lt, p_zero, p_cur);
+                    t[cur_idx] =
+                        p_cur.wrapping_sub(((upd as i32) >> K_NUM_MOVE_BITS) as u32) as u16;
+                    let byte = (fast_sel_usize(lt, s0, s0 + 1)) as u8;
+                    work[dict_pos] = byte;
+                    prev = byte;
+                    dict_pos += 1;
+                    if dict_pos >= cur_lim!() || wi >= 4047 {
+                        rc_norm_win!(win, wi, range, code);
+                        core.state_fast = st_val;
+                        return (wi, dict_pos, range, code);
+                    }
+                    ps = dict_pos & 3;
+                    sidx = ((st_val & 15) << 4) | ps;
+                    enter_normal_run = rc_bit!(core.is_match[sidx]) == 0;
+                }
+                if enter_normal_run {
                     loop {
                         let t = &mut core.lit_default[usize::from(prev) >> 5];
                         let mut s = 1u32;
@@ -2181,12 +2286,12 @@ impl Lzma1DecoderCore {
                         pps_step_win!(t, s, p1, p0, 0x7E, 0xFE, win, wi, range, code);
                         pps_penult_win!(t, s, p0, p1, 0xFE, win, wi, range, code);
                         pps_last_win!(t, s, p1, 0xFF, win, wi, range, code);
-                        let b = s as u8;
-                        work[dict_pos] = b;
+                        let byte = s as u8;
+                        work[dict_pos] = byte;
+                        prev = byte;
                         dict_pos += 1;
-                        prev = b;
                         st_val = st_val.saturating_sub(3);
-                        if dict_pos >= lim || wi >= 4047 {
+                        if dict_pos >= cur_lim!() || wi >= 4047 {
                             rc_norm_win!(win, wi, range, code);
                             core.state_fast = st_val;
                             return (wi, dict_pos, range, code);
@@ -2197,47 +2302,29 @@ impl Lzma1DecoderCore {
                             break;
                         }
                     }
-                } else {
-                    let t = &mut core.lit_default[usize::from(prev) >> 5];
-                    st_val = if st_val < 10 { st_val - 3 } else { st_val - 6 };
-                    let back = core.rep_fast[0] as usize + 1;
-                    let Some(mb) = M::read_hist_byte(work, core.dict_cap_fast, dict_pos, back)
-                    else {
-                        return Self::decode_fast_win_err(core, st_val, dict_pos, range, code);
-                    };
-                    let (bw, rc) = Self::dec_ml8_pf(t, mb, win, wi, range, code);
-                    wi = (bw as u32) as usize;
-                    range = (rc >> 32) as u32;
-                    code = rc as u32;
-                    let b = (bw >> 32) as u8;
-                    work[dict_pos] = b;
-                    prev = b;
-                    dict_pos += 1;
-                    continue;
                 }
             }
 
             let is_new_match;
-            if rc_bit!(core.is_rep[st_val & 15]) != 0 {
-                if rc_bit!(core.is_rep_g0[st_val & 15]) == 0 {
+            if rc_bit!(core.is_rep[st_val]) != 0 {
+                if rc_bit!(core.is_rep_g0[st_val]) == 0 {
                     if rc_bit!(core.is_rep0_long[sidx]) == 0 {
-                        let back = core.rep_fast[0] as usize + 1;
+                        let back = (core.rep_fast[0] as usize) + 1;
                         let Some(b) = M::read_hist_byte(work, core.dict_cap_fast, dict_pos, back)
                         else {
                             return Self::decode_fast_win_err(core, st_val, dict_pos, range, code);
                         };
                         st_val = if st_val < 7 { 9 } else { 11 };
                         work[dict_pos] = b;
-                        prev = b;
                         dict_pos += 1;
                         continue;
                     }
                 } else {
-                    let d = if rc_bit!(core.is_rep_g1[st_val & 15]) == 0 {
+                    let d = if rc_bit!(core.is_rep_g1[st_val]) == 0 {
                         core.rep_fast[1]
                     } else {
                         let r2 = core.rep_fast[2];
-                        let d = if rc_bit!(core.is_rep_g2[st_val & 15]) == 0 {
+                        let d = if rc_bit!(core.is_rep_g2[st_val]) == 0 {
                             r2
                         } else {
                             let d3 = core.rep_fast[3];
@@ -2267,10 +2354,10 @@ impl Lzma1DecoderCore {
             let len = dec_len!(lp, ps);
             if is_new_match {
                 let (dw, rc) = Self::dec_new_dist_sbb_sf(core, len, win, wi, range, code);
-                let dist = (dw >> 32) as u32;
                 wi = (dw as u32) as usize;
                 range = (rc >> 32) as u32;
                 code = rc as u32;
+                let dist = (dw >> 32) as u32;
                 let max_dist = M::max_new_dist(dict_pos, core.dict_cap_fast);
                 if (dist as usize) >= max_dist {
                     return Self::decode_fast_win_err(core, st_val, dict_pos, range, code);
@@ -2278,19 +2365,17 @@ impl Lzma1DecoderCore {
                 core.rep_fast[0] = dist;
             }
 
-            let dist = core.rep_fast[0] as usize;
-            let back = dist + 1;
+            let back = (core.rep_fast[0] as usize) + 1;
             debug_assert!(len <= K_MATCH_MAX_LEN);
             if !M::copy_match_win(work, core.dict_cap_fast, dict_pos, back, len) {
                 return Self::decode_fast_win_err(core, st_val, dict_pos, range, code);
             }
             dict_pos += len;
-            prev = work[dict_pos - 1];
         }
+        core.state_fast = st_val;
         if wi < 4096 {
             rc_norm_win!(win, wi, range, code);
         }
-        core.state_fast = st_val;
         (wi, dict_pos, range, code)
     }
 
@@ -2355,22 +2440,8 @@ impl Lzma1DecoderCore {
         range: u32,
         code: u32,
     ) -> (usize, usize, u32, u32) {
-        tiff_simd::dispatch_fast_ctx_with_level(
-            level,
-            (core, dict_buf, win, dict_pos, range, code),
-            #[inline(always)]
-            #[allow(clippy::inline_always)]
-            |(core, dict_buf, win, dict_pos, range, code)| {
-                Self::decode_fast_win_impl::<FastLinear>(
-                    core, dict_buf, win, dict_pos, range, code, 0,
-                )
-            },
-            |(core, dict_buf, win, dict_pos, range, code)| {
-                Self::decode_fast_win_tail::<FastLinear>(
-                    core, dict_buf, win, dict_pos, range, code, 0,
-                )
-            },
-        )
+        let _ = level;
+        Self::decode_fast_win_tail::<FastLinear>(core, dict_buf, win, dict_pos, range, code, 0)
     }
 
     #[inline]
@@ -2384,22 +2455,8 @@ impl Lzma1DecoderCore {
         range: u32,
         code: u32,
     ) -> (usize, usize, u32, u32) {
-        tiff_simd::dispatch_fast_ctx_with_level(
-            level,
-            (core, dict_buf, win, dict_pos, range, code),
-            #[inline(always)]
-            #[allow(clippy::inline_always)]
-            |(core, dict_buf, win, dict_pos, range, code)| {
-                Self::decode_fast_win_impl::<FastCircular>(
-                    core, dict_buf, win, dict_pos, range, code, 0,
-                )
-            },
-            |(core, dict_buf, win, dict_pos, range, code)| {
-                Self::decode_fast_win_tail::<FastCircular>(
-                    core, dict_buf, win, dict_pos, range, code, 0,
-                )
-            },
-        )
+        let _ = level;
+        Self::decode_fast_win_tail::<FastCircular>(core, dict_buf, win, dict_pos, range, code, 0)
     }
 
     #[inline(always)]
@@ -2412,13 +2469,13 @@ impl Lzma1DecoderCore {
         end_pos: usize,
     ) -> usize {
         let end = end_pos.min(out.len());
-        if !M::valid_entry(st.dict_cap, end, st.pos_bias) {
-            return 0;
-        }
-        let dict_limit = end - (K_MATCH_MAX_LEN + 17);
         let core = &mut *st.probs;
         let dict_cap = st.dict_cap;
         core.dict_cap_fast = dict_cap;
+        if !M::valid_entry(dict_cap, end, st.pos_bias) {
+            return 0;
+        }
+        let dict_limit = end - (K_MATCH_MAX_LEN + 17);
         core.state_fast = st.state & 15;
         core.pos_limit_fast = dict_limit;
         core.rep_fast = st.rep;
@@ -2510,7 +2567,7 @@ impl Lzma1DecoderCore {
         out: &mut [u8],
         end_pos: usize,
     ) -> usize {
-        Self::decode_fast_inner_body::<M>(tiff_simd::SimdLevel::detect(), st, src, out, end_pos)
+        Self::decode_fast_inner_body::<M>(tiff_simd::SimdLevel::Scalar, st, src, out, end_pos)
     }
 
     pub(crate) fn decode_fast_linear(
@@ -2664,6 +2721,9 @@ impl Lzma1DecoderCore {
         }
 
         let pos_bias = (self.dict.total_pos as usize).wrapping_sub(start_dict_pos);
+        if pos_bias.trailing_zeros() < 2 {
+            return Ok((0, 0));
+        }
         let mut fast_st = FastState {
             probs: self
                 .probs
@@ -3283,10 +3343,75 @@ fn get_pos_slot(pos: u32) -> u32 {
 struct Optimal {
     price: u32,
     back_prev: u32,
+    back_prev_2: u32,
     backs: [u32; 4],
-    pos_prev: u16,
-    state: u8,
-    prev_1_is_char: bool,
+    /// Low 13 bits (`0..8191`): `pos_prev`; bit 14 (`0x4000`): `prev_1_is_char`; bit 15 (`0x8000`): `prev_2`.
+    pos_prev_flags: u16,
+    /// Low 12 bits (`0..4095`): `pos_prev_2`; top 4 bits (`12..15`): `state`.
+    pos_prev2_state: u16,
+}
+
+impl Optimal {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn pos_prev(self) -> usize {
+        (self.pos_prev_flags & 0x1FFF) as usize
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn prev_1_is_char(self) -> bool {
+        (self.pos_prev_flags & 0x4000) != 0
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn prev_2(self) -> bool {
+        (self.pos_prev_flags & 0x8000) != 0
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn pos_prev_2(self) -> usize {
+        (self.pos_prev2_state & 0x0FFF) as usize
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn state(self) -> usize {
+        (self.pos_prev2_state >> 12) as usize
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn set_pos_prev(&mut self, pos_prev: u16) {
+        self.pos_prev_flags = (self.pos_prev_flags & 0xE000) | (pos_prev & 0x1FFF);
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn set_pos_prev_and_flags(&mut self, pos_prev: u16, prev_1_is_char: bool, prev_2: bool) {
+        self.pos_prev_flags =
+            (pos_prev & 0x1FFF) | (u16::from(prev_1_is_char) << 14) | (u16::from(prev_2) << 15);
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn set_prev_1_is_char(&mut self, v: bool) {
+        self.pos_prev_flags = (self.pos_prev_flags & !0x4000) | (u16::from(v) << 14);
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn set_pos_prev_2(&mut self, pos_prev_2: u16) {
+        self.pos_prev2_state = (self.pos_prev2_state & 0xF000) | (pos_prev_2 & 0x0FFF);
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn set_state(&mut self, state: u8) {
+        self.pos_prev2_state = (self.pos_prev2_state & 0x0FFF) | (u16::from(state) << 12);
+    }
 }
 
 impl Default for Optimal {
@@ -3294,13 +3419,15 @@ impl Default for Optimal {
         Self {
             price: K_INFINITY_PRICE,
             back_prev: 0,
+            back_prev_2: 0,
             backs: [0; 4],
-            pos_prev: 0,
-            state: 0,
-            prev_1_is_char: false,
+            pos_prev_flags: 0,
+            pos_prev2_state: 0,
         }
     }
 }
+
+const _: () = assert!(core::mem::size_of::<Optimal>() == 32);
 
 #[derive(Debug, Clone)]
 struct LenPriceTable {
@@ -3475,17 +3602,22 @@ impl Lzma1EncoderCore {
 
     #[inline(always)]
     #[allow(clippy::inline_always)]
-    fn get_pure_rep_price(&self, rep_index: usize, state: usize, pos_state: usize) -> u32 {
+    fn get_pure_rep_price(
+        probs: &LzmaProbs,
+        rep_index: usize,
+        state: usize,
+        pos_state: usize,
+    ) -> u32 {
         if rep_index == 0 {
-            bit_price0_fast(self.probs.is_rep_g0[state])
-                + bit_price1_fast(self.probs.is_rep0_long[(state << 4) + pos_state])
+            bit_price0_fast(probs.is_rep_g0[state])
+                + bit_price1_fast(probs.is_rep0_long[(state << 4) + pos_state])
         } else {
-            let mut price = bit_price1_fast(self.probs.is_rep_g0[state]);
+            let mut price = bit_price1_fast(probs.is_rep_g0[state]);
             if rep_index == 1 {
-                price += bit_price0_fast(self.probs.is_rep_g1[state]);
+                price += bit_price0_fast(probs.is_rep_g1[state]);
             } else {
-                price += bit_price1_fast(self.probs.is_rep_g1[state]);
-                price += bit_price_fast(self.probs.is_rep_g2[state], (rep_index - 2) as u32);
+                price += bit_price1_fast(probs.is_rep_g1[state]);
+                price += bit_price_fast(probs.is_rep_g2[state], (rep_index - 2) as u32);
             }
             price
         }
@@ -3493,29 +3625,27 @@ impl Lzma1EncoderCore {
 
     #[inline(always)]
     #[allow(clippy::inline_always)]
-    fn get_rep_len1_price(&self, state: usize, pos_state: usize) -> u32 {
-        bit_price0_fast(self.probs.is_rep_g0[state])
-            + bit_price0_fast(self.probs.is_rep0_long[(state << 4) + pos_state])
+    fn get_rep_len1_price(probs: &LzmaProbs, state: usize, pos_state: usize) -> u32 {
+        bit_price0_fast(probs.is_rep_g0[state])
+            + bit_price0_fast(probs.is_rep0_long[(state << 4) + pos_state])
     }
 
     #[inline(always)]
     #[allow(clippy::inline_always)]
     fn get_lit_price(
-        &self,
+        probs: &LzmaProbs,
+        props: LzmaProperties,
         pos: u64,
         prev_byte: u8,
         state: usize,
         cur_byte: u8,
         match_byte: u8,
     ) -> u32 {
-        if self.options.props.lp == 0
-            && self.options.props.lc == 3
-            && self.probs.lit_extra.is_empty()
-        {
-            let sub = &self.probs.core.lit_default[(usize::from(prev_byte) >> 5) & 7];
+        if props.lp == 0 && props.lc == 3 && probs.lit_extra.is_empty() {
+            let sub = &probs.core.lit_default[(usize::from(prev_byte) >> 5) & 7];
             Self::lit_slice_price(sub, state, cur_byte, match_byte)
         } else {
-            self.get_lit_price_general(pos, prev_byte, state, cur_byte, match_byte)
+            Self::get_lit_price_general(probs, props, pos, prev_byte, state, cur_byte, match_byte)
         }
     }
 
@@ -3552,18 +3682,19 @@ impl Lzma1EncoderCore {
     #[cold]
     #[inline(never)]
     fn get_lit_price_general(
-        &self,
+        probs: &LzmaProbs,
+        props: LzmaProperties,
         pos: u64,
         prev_byte: u8,
         state: usize,
         cur_byte: u8,
         match_byte: u8,
     ) -> u32 {
-        let lp_mask = (1usize << self.options.props.lp) - 1;
-        let lit_ctx = (((pos as usize) & lp_mask) << self.options.props.lc)
-            + (usize::from(prev_byte) >> (8 - self.options.props.lc));
+        let lp_mask = (1usize << props.lp) - 1;
+        let lit_ctx =
+            (((pos as usize) & lp_mask) << props.lc) + (usize::from(prev_byte) >> (8 - props.lc));
         let base = lit_ctx * 0x300;
-        let sub: &[u16; 0x300] = (&self.probs.lit_slice()[base..base + 0x300])
+        let sub: &[u16; 0x300] = (&probs.lit_slice()[base..base + 0x300])
             .try_into()
             .expect("lit_slice length covers all contexts");
         Self::lit_slice_price(sub, state, cur_byte, match_byte)
@@ -3575,11 +3706,18 @@ impl Lzma1EncoderCore {
         let state_idx = (self.state << 4) + pos_state;
         self.rc.encode_bit(&mut self.probs.is_match[state_idx], 0);
 
-        let lp_mask = (1usize << self.options.props.lp) - 1;
-        let lit_ctx = (((self.total_pos as usize) & lp_mask) << self.options.props.lc)
-            + (usize::from(prev_byte) >> (8 - self.options.props.lc));
-        let base = lit_ctx * 0x300;
-        let sub = &mut self.probs.lit_slice_mut()[base..base + 0x300];
+        let sub: &mut [u16] = if self.options.props.lp == 0
+            && self.options.props.lc == 3
+            && self.probs.lit_extra.is_empty()
+        {
+            &mut self.probs.core.lit_default[(usize::from(prev_byte) >> 5) & 7]
+        } else {
+            let lp_mask = (1usize << self.options.props.lp) - 1;
+            let lit_ctx = (((self.total_pos as usize) & lp_mask) << self.options.props.lc)
+                + (usize::from(prev_byte) >> (8 - self.options.props.lc));
+            let base = lit_ctx * 0x300;
+            &mut self.probs.lit_slice_mut()[base..base + 0x300]
+        };
 
         let mut symbol = 1usize;
         if self.state < 7 {
@@ -3778,11 +3916,13 @@ impl Lzma1EncoderCore {
                     return (uncomp, true);
                 }
             }
-            if self.match_price_count >= 128 {
-                self.fill_distances_prices();
-            }
-            if self.align_price_count >= 16 {
-                self.fill_align_prices();
+            if self.options.mode == CompressionMode::Normal {
+                if self.match_price_count >= 128 {
+                    self.fill_distances_prices();
+                }
+                if self.align_price_count >= 16 {
+                    self.fill_align_prices();
+                }
             }
         }
         (uncomp, false)
@@ -3868,23 +4008,12 @@ impl Lzma1EncoderCore {
             let avail = self.mf.available().min(rem_now).min(K_MATCH_MAX_LEN);
             let nice = (self.options.nice_len as usize).min(avail);
 
-            let mut rep_lens = [0usize; 4];
-            let mut rep_max_idx = 0usize;
-            if have_matches {
-                for i in 0..4 {
-                    if self.total_pos > u64::from(self.rep[i]) {
-                        let len = self.mf.match_len_at_rel(self.rep[i], -1, avail);
-                        rep_lens[i] = len;
-                        if len > rep_lens[rep_max_idx] {
-                            rep_max_idx = i;
-                        }
-                    }
-                }
-            } else {
-                (rep_lens, rep_max_idx) =
-                    self.mf
-                        .match_lens_rep4_at_dist(&self.rep, self.total_pos, avail);
-            }
+            let (rep_lens, rep_max_idx) = self.mf.match_lens_rep4_at_dist_rel(
+                &self.rep,
+                self.total_pos,
+                if have_matches { -1 } else { 0 },
+                avail,
+            );
             if rep_lens[rep_max_idx] >= 2 && rep_lens[rep_max_idx] >= nice {
                 let len = rep_lens[rep_max_idx];
                 let rel = if have_matches { -1 } else { 0 };
@@ -3945,22 +4074,17 @@ impl Lzma1EncoderCore {
             }
 
             let next_avail = self.mf.available().min(rem_now - 1).min(K_MATCH_MAX_LEN);
-            if next_avail >= 2
+            if cur_back >= 4
+                && next_avail >= 2
                 && cur_len < nice
                 && total_step < 1024
                 && self.rc.approx_out_size() < CHUNK_COMP_LIMIT
             {
-                let mut next_rep_max = 0usize;
-                for i in 0..4 {
-                    if self.total_pos + 1 > u64::from(self.rep[i]) {
-                        let rlen = self.mf.match_len_at_dist(self.rep[i], 0, next_avail);
-                        if rlen > next_rep_max {
-                            next_rep_max = rlen;
-                        }
-                    }
-                }
-                if cur_back >= 4
-                    && next_rep_max >= 2
+                let (next_reps, next_rep_idx) =
+                    self.mf
+                        .match_lens_rep4_at_dist(&self.rep, self.total_pos + 1, next_avail);
+                let next_rep_max = next_reps[next_rep_idx];
+                if next_rep_max >= 2
                     && (next_rep_max + 1 >= cur_len
                         || (next_rep_max + 2 >= cur_len && main_dist >= 512)
                         || (next_rep_max + 3 >= cur_len && main_dist >= 32768))
@@ -3983,18 +4107,12 @@ impl Lzma1EncoderCore {
 
                 let valid_next = next_len >= 2 && !(next_len == 2 && next_dist >= 128);
                 let defer_to_match = valid_next
-                    && if cur_back == 0 {
-                        next_len >= cur_len + 3 || (next_len == cur_len + 2 && next_dist < 512)
-                    } else if cur_back < 4 {
-                        next_len >= cur_len + 2 || (next_len == cur_len + 1 && next_dist < 128)
-                    } else {
-                        next_len >= cur_len + 2
-                            || (next_len == cur_len + 1 && !Self::change_pair(main_dist, next_dist))
-                            || (next_len == cur_len && Self::change_pair(next_dist, main_dist))
-                            || (next_len + 1 >= cur_len
-                                && cur_len >= 3
-                                && Self::change_pair(next_dist, main_dist))
-                    };
+                    && (next_len >= cur_len + 2
+                        || (next_len == cur_len + 1 && !Self::change_pair(main_dist, next_dist))
+                        || (next_len == cur_len && Self::change_pair(next_dist, main_dist))
+                        || (next_len + 1 >= cur_len
+                            && cur_len >= 3
+                            && Self::change_pair(next_dist, main_dist)));
 
                 if defer_to_match {
                     if rep_lens[0] >= 1 {
@@ -4022,7 +4140,26 @@ impl Lzma1EncoderCore {
         total_step
     }
 
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn match_dist_price(
+        distances_prices: &[[u32; K_NUM_FULL_DISTANCES]; K_NUM_LEN_TO_POS_STATES],
+        pos_slot_prices: &[[u32; 64]; K_NUM_LEN_TO_POS_STATES],
+        align_prices: &[u32; 16],
+        len: usize,
+        dist: u32,
+    ) -> u32 {
+        let ls = (len - 2).min(3);
+        if dist < K_NUM_FULL_DISTANCES as u32 {
+            distances_prices[ls][dist as usize]
+        } else {
+            let pslot = (get_pos_slot(dist) as usize).min(63);
+            pos_slot_prices[ls][pslot] + align_prices[(dist & 0xF) as usize]
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     #[allow(clippy::too_many_arguments)]
     fn relax_matches_slice(
         matches: &[Match],
@@ -4038,7 +4175,7 @@ impl Lzma1EncoderCore {
         let mut l = 2usize;
         let mlp = &match_len_prices.prices[pos_state & (K_NUM_POS_STATES_MAX - 1)];
         for m in matches {
-            let m_len = m.len as usize;
+            let m_len = (m.len as usize).min(K_MATCH_MAX_LEN);
             let dist = m.dist;
             let (du_or_pslot, align, near) = if dist < K_NUM_FULL_DISTANCES as u32 {
                 (dist as usize, 0u32, true)
@@ -4056,13 +4193,12 @@ impl Lzma1EncoderCore {
                 } else {
                     pos_slot_prices[ls][du_or_pslot] + align
                 };
-                let p = base_match_price + d_price + mlp[(l - K_MATCH_MIN_LEN).min(271)];
+                let p = base_match_price + d_price + mlp[l - K_MATCH_MIN_LEN];
                 let slot = &mut opt[(start_pos + l) & (K_NUM_OPTS - 1)];
                 if p < slot.price {
                     slot.price = p;
-                    slot.pos_prev = start_pos as u16;
+                    slot.set_pos_prev_and_flags(start_pos as u16, false, false);
                     slot.back_prev = dist + 4;
-                    slot.prev_1_is_char = false;
                 }
                 l += 1;
             }
@@ -4074,17 +4210,84 @@ impl Lzma1EncoderCore {
                 };
                 let base_d = base_match_price + d_price;
                 while l <= m_len {
-                    let p = base_d + mlp[(l - K_MATCH_MIN_LEN).min(271)];
+                    let p = base_d + mlp[l - K_MATCH_MIN_LEN];
                     let slot = &mut opt[(start_pos + l) & (K_NUM_OPTS - 1)];
                     if p < slot.price {
                         slot.price = p;
-                        slot.pos_prev = start_pos as u16;
+                        slot.set_pos_prev_and_flags(start_pos as u16, false, false);
                         slot.back_prev = dist + 4;
-                        slot.prev_1_is_char = false;
                     }
                     l += 1;
                 }
             }
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn relax_post_lit_rep0(
+        mf: &MatchFinder,
+        probs: &LzmaProbs,
+        props: LzmaProperties,
+        distances_prices: &[[u32; K_NUM_FULL_DISTANCES]; K_NUM_LEN_TO_POS_STATES],
+        pos_slot_prices: &[[u32; 64]; K_NUM_LEN_TO_POS_STATES],
+        align_prices: &[u32; 16],
+        rep_len_prices: &LenPriceTable,
+        total_pos: u64,
+        opt: &mut [Optimal; K_NUM_OPTS],
+        len_end: &mut usize,
+        cur: usize,
+        pb_mask: usize,
+        len_test: usize,
+        dist: u32,
+        back_prev_2: u32,
+        cur_or_base_price: u32,
+        defer_match_dist: bool,
+        state_after: usize,
+        rel_2: isize,
+        len_test_2: usize,
+    ) {
+        let start_2 = cur + len_test + 1;
+        debug_assert!(len_test_2 >= 2);
+        let cur_and_len_price = if defer_match_dist {
+            cur_or_base_price
+                + Self::match_dist_price(
+                    distances_prices,
+                    pos_slot_prices,
+                    align_prices,
+                    len_test,
+                    dist,
+                )
+        } else {
+            cur_or_base_price
+        };
+        let lit_abs = total_pos + (start_2 - 1) as u64;
+        let lit_ps = (lit_abs as usize) & pb_mask & 3;
+        let lit_s_idx = (state_after << 4) + lit_ps;
+        let (c_byte, p_byte, mb_byte) = mf.step_lit_bytes(rel_2 - 1, dist);
+        let price_after_lit = cur_and_len_price
+            + bit_price0_fast(probs.is_match[lit_s_idx])
+            + Self::get_lit_price(probs, props, lit_abs, p_byte, state_after, c_byte, mb_byte);
+        let next_state = LITERAL_NEXT_STATE_16[state_after].min(11);
+        let ps_2 = ((lit_abs + 1) as usize) & pb_mask & 3;
+        let s_idx_2 = (next_state << 4) + ps_2;
+        let rep0_price = bit_price1_fast(probs.is_match[s_idx_2])
+            + bit_price1_fast(probs.is_rep[next_state])
+            + Self::get_pure_rep_price(probs, 0, next_state, ps_2)
+            + rep_len_prices.prices[ps_2][(len_test_2 - K_MATCH_MIN_LEN).min(271)];
+        let total_price = price_after_lit + rep0_price;
+        let end_pos = start_2 + len_test_2;
+        while *len_end < end_pos {
+            *len_end += 1;
+            opt[*len_end & (K_NUM_OPTS - 1)].price = K_INFINITY_PRICE;
+        }
+        let slot = &mut opt[end_pos & (K_NUM_OPTS - 1)];
+        if total_price < slot.price {
+            slot.price = total_price;
+            slot.set_pos_prev_and_flags(start_2 as u16, true, true);
+            slot.back_prev = 0;
+            slot.set_pos_prev_2(cur as u16);
+            slot.back_prev_2 = back_prev_2;
         }
     }
 
@@ -4095,26 +4298,33 @@ impl Lzma1EncoderCore {
             let opt: &mut [Optimal; K_NUM_OPTS] =
                 (&mut self.opt[..K_NUM_OPTS]).try_into().expect("opt table");
             let mut pos = len_end;
-            let mut next_pos = u16::MAX;
+            let mut next_pos = len_end as u16;
             let mut next_back = 0u32;
             while pos > 0 {
                 let p_opt = opt[pos & (K_NUM_OPTS - 1)];
-                let p_prev = p_opt.pos_prev as usize;
+                let p_prev = p_opt.pos_prev();
                 let b_prev = p_opt.back_prev;
-                let is_c1 = p_opt.prev_1_is_char;
-                opt[pos & (K_NUM_OPTS - 1)].pos_prev = next_pos;
+                let is_c1 = p_opt.prev_1_is_char();
+                opt[pos & (K_NUM_OPTS - 1)].set_pos_prev(next_pos);
                 opt[pos & (K_NUM_OPTS - 1)].back_prev = next_back;
                 if is_c1 {
+                    let j = p_prev - 1;
+                    if p_opt.prev_2() {
+                        let prev2_mut = &mut opt[j & (K_NUM_OPTS - 1)];
+                        prev2_mut.set_pos_prev(p_opt.pos_prev_2() as u16);
+                        prev2_mut.back_prev = p_opt.back_prev_2;
+                        prev2_mut.set_prev_1_is_char(false);
+                    }
                     let prev_mut = &mut opt[p_prev & (K_NUM_OPTS - 1)];
-                    prev_mut.pos_prev = (p_prev - 1) as u16;
+                    prev_mut.set_pos_prev(j as u16);
                     prev_mut.back_prev = LITERAL_BACK;
-                    prev_mut.prev_1_is_char = false;
+                    prev_mut.set_prev_1_is_char(false);
                 }
                 next_pos = pos as u16;
                 next_back = b_prev;
                 pos = p_prev;
             }
-            opt[0].pos_prev = next_pos;
+            opt[0].set_pos_prev(next_pos);
             opt[0].back_prev = next_back;
         }
 
@@ -4122,7 +4332,7 @@ impl Lzma1EncoderCore {
         let mut p = 0usize;
         while p < len_end {
             let op = self.opt[p & (K_NUM_OPTS - 1)];
-            let nxt = op.pos_prev as usize;
+            let nxt = op.pos_prev();
             let back = op.back_prev;
             let len = nxt.saturating_sub(p);
             let rel = (p as isize) - (mf_advanced as isize);
@@ -4138,6 +4348,36 @@ impl Lzma1EncoderCore {
 
     #[inline(always)]
     #[allow(clippy::inline_always)]
+    fn eval_cur_prices(&self) -> (usize, usize, u32, u32, u32) {
+        let pos_state = (self.total_pos as usize) & ((1usize << self.options.props.pb) - 1);
+        let cur_byte = self.mf.byte_at_rel(-1);
+        let prev_byte = self.mf.byte_at_rel(-2);
+        let match_byte = self.mf.byte_at_rel(-2 - (self.rep[0] as isize));
+
+        let cur_state0 = self.state.min(11);
+        let state_idx = (cur_state0 << 4) + (pos_state & 3);
+        let match_price = bit_price1_fast(self.probs.is_match[state_idx]);
+        let rep_match_price = match_price + bit_price1_fast(self.probs.is_rep[cur_state0]);
+        let lit_price = bit_price0_fast(self.probs.is_match[state_idx])
+            + Self::get_lit_price(
+                &self.probs,
+                self.options.props,
+                self.total_pos,
+                prev_byte,
+                cur_state0,
+                cur_byte,
+                match_byte,
+            );
+        (
+            pos_state,
+            cur_state0,
+            match_price,
+            rep_match_price,
+            lit_price,
+        )
+    }
+
+    #[inline(never)]
     fn encode_normal_step_body(&mut self, max_rem: usize) -> usize {
         let avail_total = self.mf.available().min(max_rem);
         let limit0 = avail_total.min(K_MATCH_MAX_LEN);
@@ -4170,33 +4410,12 @@ impl Lzma1EncoderCore {
             return main_len;
         }
 
-        let pos_state = (self.total_pos as usize) & ((1usize << self.options.props.pb) - 1);
-        let cur_byte = self.mf.byte_at_rel(-1);
-        let prev_byte = if self.total_pos > 0 {
-            self.mf.byte_at_rel(-2)
-        } else {
-            0
-        };
-        let match_byte = if self.total_pos > u64::from(self.rep[0]) {
-            self.mf.byte_at_rel(-2 - (self.rep[0] as isize))
-        } else {
-            0
-        };
-
-        let cur_state0 = self.state.min(11);
-        let state_idx = (cur_state0 << 4) + (pos_state & 3);
-        let match_price = bit_price1_fast(self.probs.is_match[state_idx]);
-        let rep_match_price = match_price + bit_price1_fast(self.probs.is_rep[cur_state0]);
-
-        // 1-byte literal at 0 -> 1
-        let lit_price = bit_price0_fast(self.probs.is_match[state_idx])
-            + self.get_lit_price(self.total_pos, prev_byte, cur_state0, cur_byte, match_byte);
-
         if main_len < 2 && rep_lens[rep_max_idx] < 2 {
             let mut back = LITERAL_BACK;
             if rep_lens[0] >= 1 {
-                let short_rep_price =
-                    rep_match_price + self.get_rep_len1_price(cur_state0, pos_state & 3);
+                let (pos_state, cur_state0, _, rep_match_price, lit_price) = self.eval_cur_prices();
+                let short_rep_price = rep_match_price
+                    + Self::get_rep_len1_price(&self.probs, cur_state0, pos_state & 3);
                 if short_rep_price < lit_price {
                     back = 0;
                 }
@@ -4205,10 +4424,12 @@ impl Lzma1EncoderCore {
             return 1;
         }
 
-        let mut opt_vec = core::mem::take(&mut self.opt);
+        let (pos_state, cur_state0, match_price, rep_match_price, lit_price) =
+            self.eval_cur_prices();
+
         let len_end = {
             let opt: &mut [Optimal; K_NUM_OPTS] =
-                (&mut opt_vec[..K_NUM_OPTS]).try_into().expect("opt table");
+                (&mut self.opt[..K_NUM_OPTS]).try_into().expect("opt table");
 
             let mut len_end = main_len.max(rep_lens[rep_max_idx]);
             for slot in &mut opt[1..=len_end] {
@@ -4217,20 +4438,18 @@ impl Lzma1EncoderCore {
 
             let opt1 = &mut opt[1];
             opt1.price = lit_price;
-            opt1.pos_prev = 0;
+            opt1.set_pos_prev_and_flags(0, false, false);
             opt1.back_prev = LITERAL_BACK;
-            opt1.prev_1_is_char = false;
 
             // 1-byte short rep at 0 -> 1
             if rep_lens[0] >= 1 {
-                let short_rep_price =
-                    rep_match_price + self.get_rep_len1_price(cur_state0, pos_state & 3);
+                let short_rep_price = rep_match_price
+                    + Self::get_rep_len1_price(&self.probs, cur_state0, pos_state & 3);
                 let opt1 = &mut opt[1];
                 if short_rep_price < opt1.price {
                     opt1.price = short_rep_price;
-                    opt1.pos_prev = 0;
+                    opt1.set_pos_prev_and_flags(0, false, false);
                     opt1.back_prev = 0;
-                    opt1.prev_1_is_char = false;
                 }
             }
 
@@ -4240,16 +4459,15 @@ impl Lzma1EncoderCore {
                 if rlen < 2 {
                     continue;
                 }
-                let pure_price =
-                    rep_match_price + self.get_pure_rep_price(i & 3, cur_state0, pos_state & 3);
+                let pure_price = rep_match_price
+                    + Self::get_pure_rep_price(&self.probs, i & 3, cur_state0, pos_state & 3);
                 for l in 2..=rlen {
                     let p = pure_price + rlp0[(l - K_MATCH_MIN_LEN).min(271)];
                     let slot = &mut opt[l & (K_NUM_OPTS - 1)];
                     if p < slot.price {
                         slot.price = p;
-                        slot.pos_prev = 0;
+                        slot.set_pos_prev_and_flags(0, false, false);
                         slot.back_prev = i as u32;
-                        slot.prev_1_is_char = false;
                     }
                 }
             }
@@ -4270,7 +4488,7 @@ impl Lzma1EncoderCore {
 
             let opt0 = &mut opt[0];
             opt0.price = 0;
-            opt0.state = cur_state0 as u8;
+            opt0.set_state(cur_state0 as u8);
             opt0.backs = self.rep;
 
             let approx = self.rc.approx_out_size();
@@ -4295,7 +4513,7 @@ impl Lzma1EncoderCore {
                 let (cur_state_raw, cur_backs) = Self::compute_opt_state(opt, cur);
                 let cur_state = cur_state_raw.min(11);
                 let cur_opt = &mut opt[cur & (K_NUM_OPTS - 1)];
-                cur_opt.state = cur_state as u8;
+                cur_opt.set_state(cur_state as u8);
                 cur_opt.backs = cur_backs;
                 let cur_price = cur_opt.price;
 
@@ -4314,9 +4532,7 @@ impl Lzma1EncoderCore {
                 let ps = (abs_pos as usize) & pb_mask & 3;
 
                 let rel = -(mf_advanced as isize) + (cur as isize);
-                let c_byte = self.mf.byte_at_rel(rel);
-                let p_byte = self.mf.byte_at_rel(rel - 1);
-                let mb_byte = self.mf.byte_at_rel(rel - 1 - (cur_backs[0] as isize));
+                let (c_byte, p_byte, mb_byte) = self.mf.step_lit_bytes(rel, cur_backs[0]);
 
                 let s_idx = (cur_state << 4) + ps;
                 let cur_is_match = bit_price1_fast(self.probs.is_match[s_idx]);
@@ -4326,27 +4542,34 @@ impl Lzma1EncoderCore {
 
                 let next_lit_price = cur_price
                     + bit_price0_fast(self.probs.is_match[s_idx])
-                    + self.get_lit_price(abs_pos, p_byte, cur_state, c_byte, mb_byte);
+                    + Self::get_lit_price(
+                        &self.probs,
+                        self.options.props,
+                        abs_pos,
+                        p_byte,
+                        cur_state,
+                        c_byte,
+                        mb_byte,
+                    );
 
                 let mut next_is_char = false;
                 let opt_next = &mut opt[(cur + 1) & (K_NUM_OPTS - 1)];
                 if next_lit_price < opt_next.price {
                     opt_next.price = next_lit_price;
-                    opt_next.pos_prev = cur as u16;
+                    opt_next.set_pos_prev_and_flags(cur as u16, false, false);
                     opt_next.back_prev = LITERAL_BACK;
-                    opt_next.prev_1_is_char = false;
                     next_is_char = true;
                 }
 
                 if c_byte == mb_byte {
-                    let short_price =
-                        cur_price + cur_rep_price + self.get_rep_len1_price(cur_state, ps);
+                    let short_price = cur_price
+                        + cur_rep_price
+                        + Self::get_rep_len1_price(&self.probs, cur_state, ps);
                     let opt_next = &mut opt[(cur + 1) & (K_NUM_OPTS - 1)];
                     if short_price < opt_next.price {
                         opt_next.price = short_price;
-                        opt_next.pos_prev = cur as u16;
+                        opt_next.set_pos_prev_and_flags(cur as u16, false, false);
                         opt_next.back_prev = 0;
-                        opt_next.prev_1_is_char = false;
                         next_is_char = true;
                     }
                 }
@@ -4362,7 +4585,7 @@ impl Lzma1EncoderCore {
                         let lit_short_price = next_lit_price
                             + bit_price1_fast(self.probs.is_match[next_s_idx])
                             + bit_price1_fast(self.probs.is_rep[next_state])
-                            + self.get_rep_len1_price(next_state, next_ps);
+                            + Self::get_rep_len1_price(&self.probs, next_state, next_ps);
                         if len_end < cur + 2 {
                             len_end = cur + 2;
                             opt[len_end & (K_NUM_OPTS - 1)].price = K_INFINITY_PRICE;
@@ -4370,16 +4593,17 @@ impl Lzma1EncoderCore {
                         let slot2 = &mut opt[(cur + 2) & (K_NUM_OPTS - 1)];
                         if lit_short_price < slot2.price {
                             slot2.price = lit_short_price;
-                            slot2.pos_prev = (cur + 1) as u16;
+                            slot2.set_pos_prev_and_flags((cur + 1) as u16, true, false);
                             slot2.back_prev = 0;
-                            slot2.prev_1_is_char = true;
                         }
                     }
                 }
 
+                let cur_opt_cap = (K_NUM_OPTS - 1 - cur).min(avail_total - cur);
                 let mut max_rep_at_cur = 0usize;
                 let rlp = &self.rep_len_prices.prices[ps];
                 let rep_lens_cur = self.mf.match_lens_rep4_at_rel(&cur_backs, rel, cur_rem);
+                let rep_after_state = if cur_state < 7 { 8 } else { 11 };
                 for (i, &rlen) in rep_lens_cur.iter().enumerate() {
                     if rlen < 2 {
                         continue;
@@ -4390,15 +4614,47 @@ impl Lzma1EncoderCore {
                         len_end += 1;
                         opt[len_end & (K_NUM_OPTS - 1)].price = K_INFINITY_PRICE;
                     }
-                    let pure_price = cur_rep_price + self.get_pure_rep_price(i & 3, cur_state, ps);
+                    let pure_price =
+                        cur_rep_price + Self::get_pure_rep_price(&self.probs, i & 3, cur_state, ps);
+                    let rlen = rlen.min(K_MATCH_MAX_LEN);
                     for l in 2..=rlen {
-                        let p = cur_price + pure_price + rlp[(l - K_MATCH_MIN_LEN).min(271)];
+                        let p = cur_price + pure_price + rlp[l - K_MATCH_MIN_LEN];
                         let slot = &mut opt[(cur + l) & (K_NUM_OPTS - 1)];
                         if p < slot.price {
                             slot.price = p;
-                            slot.pos_prev = cur as u16;
+                            slot.set_pos_prev_and_flags(cur as u16, false, false);
                             slot.back_prev = i as u32;
-                            slot.prev_1_is_char = false;
+                        }
+                    }
+                    if ((i == 0 && rlen >= 5) || cur_backs[i] < 4) && cur_opt_cap >= rlen + 3 {
+                        let max_2 = (cur_opt_cap - (rlen + 1)).min(self.options.nice_len as usize);
+                        let rel_2 = -(mf_advanced as isize) + ((cur + rlen + 1) as isize);
+                        let len_test_2 = self.mf.match_len_at_rel(cur_backs[i], rel_2, max_2);
+                        if len_test_2 >= 2 {
+                            let full_rep_price =
+                                cur_price + pure_price + rlp[(rlen - K_MATCH_MIN_LEN).min(271)];
+                            Self::relax_post_lit_rep0(
+                                &self.mf,
+                                &self.probs,
+                                self.options.props,
+                                &self.distances_prices,
+                                &self.pos_slot_prices,
+                                &self.align_prices,
+                                &self.rep_len_prices,
+                                self.total_pos,
+                                opt,
+                                &mut len_end,
+                                cur,
+                                pb_mask,
+                                rlen,
+                                cur_backs[i],
+                                i as u32,
+                                full_rep_price,
+                                false,
+                                rep_after_state,
+                                rel_2,
+                                len_test_2,
+                            );
                         }
                     }
                 }
@@ -4409,6 +4665,7 @@ impl Lzma1EncoderCore {
                         len_end += 1;
                         opt[len_end & (K_NUM_OPTS - 1)].price = K_INFINITY_PRICE;
                     }
+                    let base_match = cur_price + cur_normal_match_price;
                     Self::relax_matches_slice(
                         &self.match_buf[..match_count],
                         opt,
@@ -4417,9 +4674,49 @@ impl Lzma1EncoderCore {
                         &self.align_prices,
                         &self.match_len_prices,
                         cur,
-                        cur_price + cur_normal_match_price,
+                        base_match,
                         ps,
                     );
+                    let match_after_state = if cur_state < 7 { 7 } else { 10 };
+                    let mlp = &self.match_len_prices.prices[ps & (K_NUM_POS_STATES_MAX - 1)];
+                    for m in &self.match_buf[..match_count] {
+                        let m_len = m.len as usize;
+                        if m.dist >= 8192
+                            || (m.dist >= 4 && (m_len != m_max_len || m_len < 6))
+                            || m_len < 2
+                            || cur_opt_cap < m_len + 3
+                        {
+                            continue;
+                        }
+                        let max_2 = (cur_opt_cap - (m_len + 1)).min(self.options.nice_len as usize);
+                        let rel_2 = -(mf_advanced as isize) + ((cur + m_len + 1) as isize);
+                        let len_test_2 = self.mf.match_len_at_rel(m.dist, rel_2, max_2);
+                        if len_test_2 < 2 {
+                            continue;
+                        }
+                        Self::relax_post_lit_rep0(
+                            &self.mf,
+                            &self.probs,
+                            self.options.props,
+                            &self.distances_prices,
+                            &self.pos_slot_prices,
+                            &self.align_prices,
+                            &self.rep_len_prices,
+                            self.total_pos,
+                            opt,
+                            &mut len_end,
+                            cur,
+                            pb_mask,
+                            m_len,
+                            m.dist,
+                            m.dist + 4,
+                            base_match + mlp[(m_len - K_MATCH_MIN_LEN).min(271)],
+                            true,
+                            match_after_state,
+                            rel_2,
+                            len_test_2,
+                        );
+                    }
                 }
 
                 if m_max_len >= cur_nice || max_rep_at_cur >= cur_nice {
@@ -4428,37 +4725,18 @@ impl Lzma1EncoderCore {
             }
             len_end
         };
-        self.opt = opt_vec;
 
         self.finish_opt_chain(len_end, mf_advanced)
     }
 
     #[inline(always)]
     #[allow(clippy::inline_always)]
-    fn compute_opt_state(opt: &[Optimal; K_NUM_OPTS], cur: usize) -> (usize, [u32; 4]) {
-        let opt_cur = opt[cur & (K_NUM_OPTS - 1)];
-        let mut p = opt_cur.pos_prev as usize;
-        let back = opt_cur.back_prev;
-        let len = cur.saturating_sub(p);
-        let mut state: usize;
-        let mut backs: [u32; 4];
-
-        if opt_cur.prev_1_is_char {
-            p = p.saturating_sub(1);
-            let o = &opt[p & (K_NUM_OPTS - 1)];
-            state = LITERAL_NEXT_STATE_16[usize::from(o.state) & 15];
-            backs = o.backs;
-        } else {
-            let o = &opt[p & (K_NUM_OPTS - 1)];
-            state = usize::from(o.state) & 15;
-            backs = o.backs;
-        }
-
+    fn advance_opt_back(state: &mut usize, backs: &mut [u32; 4], back: u32, len: usize) {
         if back == LITERAL_BACK {
-            state = LITERAL_NEXT_STATE_16[state & 15];
+            *state = LITERAL_NEXT_STATE_16[*state & 15];
         } else if back < 4 {
             if back == 0 && len == 1 {
-                state = if state < 7 { 9 } else { 11 };
+                *state = if *state < 7 { 9 } else { 11 };
             } else {
                 let d = backs[back as usize];
                 match back {
@@ -4477,15 +4755,47 @@ impl Lzma1EncoderCore {
                     }
                 }
                 backs[0] = d;
-                state = if state < 7 { 8 } else { 11 };
+                *state = if *state < 7 { 8 } else { 11 };
             }
         } else {
             backs[3] = backs[2];
             backs[2] = backs[1];
             backs[1] = backs[0];
             backs[0] = back - 4;
-            state = if state < 7 { 7 } else { 10 };
+            *state = if *state < 7 { 7 } else { 10 };
         }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn compute_opt_state(opt: &[Optimal; K_NUM_OPTS], cur: usize) -> (usize, [u32; 4]) {
+        let opt_cur = opt[cur & (K_NUM_OPTS - 1)];
+        let p = opt_cur.pos_prev();
+        let back = opt_cur.back_prev;
+        let len = cur.saturating_sub(p);
+        let mut state: usize;
+        let mut backs: [u32; 4];
+
+        if opt_cur.prev_1_is_char() {
+            if opt_cur.prev_2() {
+                let o = &opt[opt_cur.pos_prev_2() & (K_NUM_OPTS - 1)];
+                state = o.state();
+                backs = o.backs;
+                Self::advance_opt_back(&mut state, &mut backs, opt_cur.back_prev_2, 2);
+            } else {
+                let p_prev = p.saturating_sub(1);
+                let o = &opt[p_prev & (K_NUM_OPTS - 1)];
+                state = o.state();
+                backs = o.backs;
+            }
+            state = LITERAL_NEXT_STATE_16[state & 15];
+        } else {
+            let o = &opt[p & (K_NUM_OPTS - 1)];
+            state = o.state();
+            backs = o.backs;
+        }
+
+        Self::advance_opt_back(&mut state, &mut backs, back, len);
         (state.min(11), backs)
     }
 
@@ -4506,6 +4816,7 @@ impl Lzma1EncoderCore {
 }
 
 trait FastCircMode {
+    const IS_LINEAR: bool;
     fn valid_entry(dict_cap: usize, end: usize, pos_bias: usize) -> bool;
     fn win_work(out: &mut [u8], end: usize, dict_cap: usize) -> Option<&mut [u8]>;
     fn win_work_impl(dict_buf: &mut [u8], need: usize) -> Option<&mut [u8]>;
@@ -4545,6 +4856,7 @@ struct FastLinear;
 struct FastCircular;
 
 impl FastCircMode for FastLinear {
+    const IS_LINEAR: bool = true;
     #[inline(always)]
     #[allow(clippy::inline_always)]
     fn valid_entry(dict_cap: usize, end: usize, _pos_bias: usize) -> bool {
@@ -4626,6 +4938,7 @@ impl FastCircMode for FastLinear {
 }
 
 impl FastCircMode for FastCircular {
+    const IS_LINEAR: bool = false;
     #[inline(always)]
     #[allow(clippy::inline_always)]
     fn valid_entry(dict_cap: usize, end: usize, pos_bias: usize) -> bool {
@@ -4957,13 +5270,13 @@ mod tests {
         work[124..127].fill(b'Y');
         work[127] = b'Z';
         let (hist, dst) = work.split_at_mut(128);
-        Lzma1DecoderCore::copy_match_tail_lim(hist, dst, 64, 1, 16, true);
+        Lzma1DecoderCore::copy_match_tail_lim(hist, dst, 64, 1, 16);
         assert!(dst[..16].iter().all(|&b| b == b'X'));
-        Lzma1DecoderCore::copy_match_tail_lim(hist, dst, 0, 32, 20, true);
+        Lzma1DecoderCore::copy_match_tail_lim(hist, dst, 0, 32, 20);
         assert_eq!(&dst[..20], &[b'Y'; 20]);
-        Lzma1DecoderCore::copy_match_tail_lim(hist, dst, 0, 40, 36, true);
+        Lzma1DecoderCore::copy_match_tail_lim(hist, dst, 0, 40, 36);
         assert_eq!(&dst[..36], &[b'Y'; 36]);
-        Lzma1DecoderCore::copy_match_tail_lim(hist, dst, 124, 4, 10, false);
+        Lzma1DecoderCore::copy_match_tail_lim(hist, dst, 124, 4, 10);
         assert_eq!(&dst[..10], b"YYYZYYYZYY");
 
         let mut err_core = Lzma1DecoderCore::new(4096);
@@ -5678,5 +5991,143 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn test_dict_tls_cache_bounds_and_zeroing() {
+        // Large and small ring Dicts allocate independently and release on Drop without TLS retention.
+        let mut big = Dict::new(16 * 1024 * 1024);
+        big.ensure_chunk_cap(9 * 1024 * 1024);
+        assert!(big.buf.capacity() > 8 * 1024 * 1024);
+        assert!(big.buf.iter().all(|&b| b == 0));
+        drop(big);
+
+        let mut d4m = Dict::new(4 * 1024 * 1024);
+        d4m.ensure_chunk_cap(4 * 1024 * 1024);
+        let cap4m = d4m.buf.capacity();
+        assert!((65_536..=8 * 1024 * 1024).contains(&cap4m));
+        d4m.put_uncompressed(&[0xA5; 64]);
+        drop(d4m);
+
+        let mut d64k = Dict::new(65_536);
+        d64k.ensure_chunk_cap(1024);
+        assert!(d64k.buf.capacity() < cap4m);
+        assert!(d64k.buf.iter().all(|&b| b == 0));
+        drop(d64k);
+
+        let mut d4m_fresh = Dict::new(4 * 1024 * 1024);
+        d4m_fresh.ensure_chunk_cap(1024);
+        assert!(d4m_fresh.buf.iter().all(|&b| b == 0));
+        drop(d4m_fresh);
+
+        let mut core_full = Lzma1DecoderCore::new(4096);
+        core_full.dict.ensure_chunk_cap(4096);
+        core_full.dict.put_uncompressed(&vec![0x5Au8; 6000]);
+        assert!(core_full.dict.full);
+        core_full.dict.load_history(&[0x33u8; 32], 6032);
+        core_full.dict.put_uncompressed(&vec![0x44u8; 6000]);
+        assert!(core_full.dict.full);
+        core_full.reset_dict();
+        assert!(!core_full.dict.full);
+
+        std::thread::spawn(|| {
+            let mut d1 = Dict::new(65_536);
+            d1.ensure_chunk_cap(65_536);
+            let over = d1.ring_buf_limit() + 1;
+            d1.buf.resize(over, 0);
+            drop(d1);
+            let mut d2 = Dict::new(65_536);
+            d2.ensure_chunk_cap(4096);
+            assert!(d2.buf.len() <= d2.ring_buf_limit());
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn test_coverage_copy_match_tail_lim_edges() {
+        let hist = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let mut dst = [0u8; 32];
+        Lzma1DecoderCore::copy_match_tail_lim(&hist, &mut dst, 0, 10, 10);
+        assert_eq!(&dst[..10], &hist[..10]);
+        dst.fill(0);
+        Lzma1DecoderCore::copy_match_tail_lim(&hist, &mut dst, 2, 5, 1);
+        assert_eq!(dst[0], 3);
+        dst.fill(0);
+        Lzma1DecoderCore::copy_match_tail_lim(&hist, &mut dst, 0, 2, 11);
+        assert_eq!(&dst[..11], &[1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1]);
+        dst.fill(0);
+        Lzma1DecoderCore::copy_match_tail_lim(&hist, &mut dst, 0, 4, 13);
+        assert_eq!(&dst[..13], &[1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1]);
+        dst.fill(0);
+        Lzma1DecoderCore::copy_match_tail_lim(&hist, &mut dst, 0, 3, 20);
+        assert_eq!(
+            &dst[..20],
+            &[1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2]
+        );
+        let small_probs = LzmaDecProbs::new(LzmaProperties::default());
+        assert!(small_probs.lit_extra.is_empty());
+
+        // Cover 32B-aligned tail copy (`off == len`), short dst fallbacks, and copy_match_exact sizes.
+        let hist64 = [7u8; 64];
+        let mut dst64 = [0u8; 64];
+        Lzma1DecoderCore::copy_match_tail_lim(&hist64, &mut dst64, 0, 32, 64);
+        assert_eq!(dst64, hist64);
+        let mut short2 = [0u8; 2];
+        Lzma1DecoderCore::copy_match_tail_lim(&hist64, &mut short2, 0, 8, 8);
+        assert_eq!(short2, [0, 0]);
+        let mut work10 = [3u8; 10];
+        Lzma1DecoderCore::copy_match_lim(&mut work10, 8, 8, 8);
+        assert_eq!(work10[8..10], [3, 3]);
+        let mut work4 = [4u8; 4];
+        Lzma1DecoderCore::copy_match_lim(&mut work4, 8, 8, 8);
+        let mut exact_buf = [0u8; 20];
+        exact_buf[3] = 0x5A;
+        Lzma1DecoderCore::copy_match_exact(&mut exact_buf, 4, 1, 10);
+        assert_eq!(&exact_buf[4..14], &[0x5A; 10]);
+        exact_buf[4] = 0;
+        Lzma1DecoderCore::copy_match_exact(&mut exact_buf, 4, 1, 1);
+        assert_eq!(exact_buf[4], 0x5A);
+    }
+
+    #[test]
+    fn test_coverage_lzma_fallback_direct_corrupt_and_chunks() {
+        // Long compressed stream (>= 64B input) with non-default props (lc=2, lp=1, pb=1) + corrupt dist in direct mode.
+        let props = LzmaProperties {
+            lc: 2,
+            lp: 1,
+            pb: 1,
+        };
+        let mut dec = Lzma1DecoderCore::new(4096);
+        dec.props = props;
+        dec.probs = LzmaDecProbs::new(props);
+        dec.dict.direct = true;
+        dec.dict.ensure_chunk_cap(4096);
+        dec.dict.buf.resize(4096, 0);
+        dec.dict.pos = 16;
+        dec.dict.total_pos = 16;
+        dec.rc.range = u32::MAX;
+        dec.rc.code = 0xFFFF_FFFF;
+        // All-0xFF RC input triggers is_match=1, is_rep=0, long dist > 16 -> corrupt_dist in is_direct mode.
+        let fake_rc = [0xFFu8; 128];
+        let res = dec.decode_fast_fallback(&fake_rc, 512, false, false);
+        assert!(res.is_ok());
+
+        // Also cover copy_match_fallback non-default props with a valid 2KB incompressible+repeating pattern.
+        let mut pat = Vec::with_capacity(2048);
+        for i in 0..512 {
+            pat.extend_from_slice(&(i as u32).to_le_bytes());
+        }
+        let enc = crate::lzma2::encode_to_vec(
+            &pat,
+            LzmaOptions {
+                props,
+                ..LzmaOptions::from_preset(1).unwrap()
+            },
+        )
+        .unwrap();
+        let dec_out =
+            crate::lzma2::decode_to_vec(4096, &enc, &crate::Lzma2DecodeOptions::default()).unwrap();
+        assert_eq!(dec_out, pat);
     }
 }

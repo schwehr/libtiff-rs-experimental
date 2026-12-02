@@ -4,7 +4,7 @@
 //! Esri `Lerc2` (v2.0-v4.0 / file versions `2..=6`) codec implementation.
 
 use crate::bitstuffer::{
-    BitStuffFlavor, bit_width_for_max, bitstuff_decode_into, bitstuff_encode_with_bits,
+    BitStuffFlavor, bit_width_for_max, bitstuff_decode_into, bitstuff_encode_with_bits_budget,
     rle_compress_mask, rle_decompress_mask_into,
 };
 use crate::error::{
@@ -15,8 +15,8 @@ use crate::header::{
     read_i32_le, read_u32_le, same_f64,
 };
 use crate::huffman::{
-    FastByteHuffman, FastHuffmanScratch, decode_huffman_raw, decode_huffman_u8_into,
-    encode_huffman_stream_into, try_encode_huffman_u8,
+    FastByteHuffman, FastHuffmanScratch, HuffmanU8Plan, decode_huffman_raw, decode_huffman_u8_into,
+    encode_huffman_stream_into, pack_huffman_u8_plan, plan_huffman_u8,
 };
 use crate::lerc1;
 
@@ -81,7 +81,7 @@ impl LercSample for i8 {
         f64::from(self)
     }
     fn from_f64(v: f64) -> Self {
-        v.round().clamp(f64::from(Self::MIN), f64::from(Self::MAX)) as Self
+        v.trunc().clamp(f64::from(Self::MIN), f64::from(Self::MAX)) as Self
     }
     fn is_nan(self) -> bool {
         false
@@ -117,7 +117,7 @@ impl LercSample for u8 {
         f64::from(self)
     }
     fn from_f64(v: f64) -> Self {
-        v.round().clamp(0.0, f64::from(Self::MAX)) as Self
+        v.trunc().clamp(0.0, f64::from(Self::MAX)) as Self
     }
     fn is_nan(self) -> bool {
         false
@@ -152,7 +152,7 @@ impl LercSample for i16 {
         f64::from(self)
     }
     fn from_f64(v: f64) -> Self {
-        v.round().clamp(f64::from(Self::MIN), f64::from(Self::MAX)) as Self
+        v.trunc().clamp(f64::from(Self::MIN), f64::from(Self::MAX)) as Self
     }
     fn is_nan(self) -> bool {
         false
@@ -188,7 +188,7 @@ impl LercSample for u16 {
         f64::from(self)
     }
     fn from_f64(v: f64) -> Self {
-        v.round().clamp(0.0, f64::from(Self::MAX)) as Self
+        v.trunc().clamp(0.0, f64::from(Self::MAX)) as Self
     }
     fn is_nan(self) -> bool {
         false
@@ -224,7 +224,7 @@ impl LercSample for i32 {
         f64::from(self)
     }
     fn from_f64(v: f64) -> Self {
-        v.round().clamp(f64::from(Self::MIN), f64::from(Self::MAX)) as Self
+        v.trunc().clamp(f64::from(Self::MIN), f64::from(Self::MAX)) as Self
     }
     fn is_nan(self) -> bool {
         false
@@ -257,7 +257,7 @@ impl LercSample for u32 {
         f64::from(self)
     }
     fn from_f64(v: f64) -> Self {
-        v.round().clamp(0.0, f64::from(Self::MAX)) as Self
+        v.trunc().clamp(0.0, f64::from(Self::MAX)) as Self
     }
     fn is_nan(self) -> bool {
         false
@@ -360,82 +360,87 @@ trait LercSampleExt: LercSample + PartialOrd {
     fn exact_eq(self, other: Self) -> bool {
         self == other
     }
+    #[inline]
+    fn min_sample(self, other: Self) -> Self {
+        if other < self { other } else { self }
+    }
+    #[inline]
+    fn max_sample(self, other: Self) -> Self {
+        if other > self { other } else { self }
+    }
     fn from_f64_wrapping(v: f64) -> Self;
     #[inline]
-    fn from_f64_mode(v: f64, cross_wrap: bool) -> Self {
-        if cross_wrap {
-            Self::from_f64_wrapping(v)
-        } else {
-            Self::from_f64(v)
-        }
+    fn from_f64_mode(v: f64, _cross_wrap: bool) -> Self {
+        Self::from_f64_wrapping(v)
     }
     fn to_i64_sample(self) -> i64 {
         0
     }
-    fn from_i64_mode(v: i64, cross_wrap: bool) -> Self {
-        let _ = (v, cross_wrap);
+    fn from_i64_mode(_v: i64, _cross_wrap: bool) -> Self {
         Self::zero()
     }
     #[inline]
-    fn from_i64_unchecked_bounds(v: i64) -> Self {
-        let _ = v;
+    fn from_i64_unchecked_bounds(_v: i64) -> Self {
         Self::zero()
     }
-    fn try_quantize_le_1(vals: &[Self], quants: &mut [u32], base: f64) -> Option<u32> {
-        let _ = (vals, quants, base);
+    fn try_quantize_le_1(_vals: &[Self], _quants: &mut [u32], _base: f64) -> Option<u32> {
         None
+    }
+    #[inline]
+    fn no_data_fallback_max_err() -> f64 {
+        0.5
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn try_fast_int_nd_minmax(
+        _band_data: &[Self],
+        _n_depth: usize,
+        _depth_mins: &mut [f64],
+        _depth_maxs: &mut [f64],
+        _valid_min: &mut f64,
+        _valid_max: &mut f64,
+    ) -> bool {
+        false
     }
     fn try_compute_depth_diff(
-        cur: &[Self],
-        prev: &[Self],
-        diff_buf: &mut [i32],
+        _cur: &[Self],
+        _prev: &[Self],
+        _diff_buf: &mut [i32],
     ) -> Option<(i32, i32)> {
-        let _ = (cur, prev, diff_buf);
         None
     }
-    fn try_read_depth_diff_int_raw(
+    #[inline]
+    fn decode_depth_diff_raw_impl(
+        vals_dt: DataType,
         src: &[u8],
-        diff_buf: &mut [i32],
+        _diff_buf: &mut [i32],
         prev_buf: &[Self],
         dst_slice: &mut [Self],
+        zmax: f64,
         cross_wrap: bool,
-    ) -> bool {
-        let _ = (src, diff_buf, prev_buf, dst_slice, cross_wrap);
-        false
+    ) {
+        decode_depth_diff_raw_fallback(vals_dt, src, prev_buf, dst_slice, zmax, cross_wrap);
     }
     #[allow(clippy::too_many_arguments)]
     fn decode_huffman_8bit(
-        src: &[u8],
-        mode: u8,
-        n_cols: usize,
-        n_rows: usize,
-        n_depth: usize,
-        mask: Option<&[u8]>,
-        flavor: BitStuffFlavor,
-        signed_char: bool,
-        dst: &mut [Self],
+        _src: &[u8],
+        _mode: u8,
+        _n_cols: usize,
+        _n_rows: usize,
+        _n_depth: usize,
+        _mask: Option<&[u8]>,
+        _flavor: BitStuffFlavor,
+        _signed_char: bool,
+        _dst: &mut [Self],
     ) -> Result<bool> {
-        let _ = (
-            src,
-            mode,
-            n_cols,
-            n_rows,
-            n_depth,
-            mask,
-            flavor,
-            signed_char,
-            dst,
-        );
         Ok(false)
     }
     fn try_decode_bitplane(
-        src: &[u8],
-        n_cols: usize,
-        n_rows: usize,
-        n_depth: usize,
-        dst: &mut [Self],
+        _src: &[u8],
+        _n_cols: usize,
+        _n_rows: usize,
+        _n_depth: usize,
+        _dst: &mut [Self],
     ) -> Result<bool> {
-        let _ = (src, n_cols, n_rows, n_depth, dst);
         Ok(false)
     }
     fn write_raw_slice(src: &[Self], out: &mut Vec<u8>);
@@ -444,9 +449,37 @@ trait LercSampleExt: LercSample + PartialOrd {
 
 trait IntSample: Copy {
     fn to_i64(self) -> i64;
-    fn from_i64_clamped(v: i64) -> Self;
-    fn from_i64_wrapping(v: i64) -> Self;
+    fn from_i64_c_trunc(v: i64) -> Self;
     fn from_lerc1_f32(v: f32) -> Self;
+}
+
+#[inline]
+fn i64_to_i32_c_trunc(v: i64) -> i32 {
+    if v < i64::from(i32::MIN) || v > i64::from(i32::MAX) {
+        i32::MIN
+    } else {
+        v as i32
+    }
+}
+
+#[inline]
+fn f64_trunc_c_i32(v: f64) -> i32 {
+    let t = v.trunc();
+    if t.is_nan() || t < f64::from(i32::MIN) || t > f64::from(i32::MAX) {
+        i32::MIN
+    } else {
+        t as i32
+    }
+}
+
+#[inline]
+fn f64_trunc_c_u32(v: f64) -> u32 {
+    let t = v.trunc();
+    if t.is_nan() || !(-9_223_372_036_854_775_808.0..=9_223_372_036_854_774_784.0).contains(&t) {
+        0
+    } else {
+        (t as i64) as u32
+    }
 }
 
 impl IntSample for i8 {
@@ -455,12 +488,8 @@ impl IntSample for i8 {
         i64::from(self)
     }
     #[inline]
-    fn from_i64_clamped(v: i64) -> Self {
-        v.clamp(i64::from(Self::MIN), i64::from(Self::MAX)) as Self
-    }
-    #[inline]
-    fn from_i64_wrapping(v: i64) -> Self {
-        v as Self
+    fn from_i64_c_trunc(v: i64) -> Self {
+        i64_to_i32_c_trunc(v) as Self
     }
     #[inline]
     fn from_lerc1_f32(v: f32) -> Self {
@@ -474,12 +503,8 @@ impl IntSample for u8 {
         i64::from(self)
     }
     #[inline]
-    fn from_i64_clamped(v: i64) -> Self {
-        v.clamp(0, i64::from(Self::MAX)) as Self
-    }
-    #[inline]
-    fn from_i64_wrapping(v: i64) -> Self {
-        v as Self
+    fn from_i64_c_trunc(v: i64) -> Self {
+        i64_to_i32_c_trunc(v) as Self
     }
     #[inline]
     fn from_lerc1_f32(v: f32) -> Self {
@@ -493,12 +518,8 @@ impl IntSample for i16 {
         i64::from(self)
     }
     #[inline]
-    fn from_i64_clamped(v: i64) -> Self {
-        v.clamp(i64::from(Self::MIN), i64::from(Self::MAX)) as Self
-    }
-    #[inline]
-    fn from_i64_wrapping(v: i64) -> Self {
-        v as Self
+    fn from_i64_c_trunc(v: i64) -> Self {
+        i64_to_i32_c_trunc(v) as Self
     }
     #[inline]
     fn from_lerc1_f32(v: f32) -> Self {
@@ -512,12 +533,8 @@ impl IntSample for u16 {
         i64::from(self)
     }
     #[inline]
-    fn from_i64_clamped(v: i64) -> Self {
-        v.clamp(0, i64::from(Self::MAX)) as Self
-    }
-    #[inline]
-    fn from_i64_wrapping(v: i64) -> Self {
-        v as Self
+    fn from_i64_c_trunc(v: i64) -> Self {
+        i64_to_i32_c_trunc(v) as Self
     }
     #[inline]
     fn from_lerc1_f32(v: f32) -> Self {
@@ -531,12 +548,8 @@ impl IntSample for i32 {
         i64::from(self)
     }
     #[inline]
-    fn from_i64_clamped(v: i64) -> Self {
-        v.clamp(i64::from(Self::MIN), i64::from(Self::MAX)) as Self
-    }
-    #[inline]
-    fn from_i64_wrapping(v: i64) -> Self {
-        v as Self
+    fn from_i64_c_trunc(v: i64) -> Self {
+        i64_to_i32_c_trunc(v)
     }
     #[inline]
     fn from_lerc1_f32(v: f32) -> Self {
@@ -550,22 +563,13 @@ impl IntSample for u32 {
         i64::from(self)
     }
     #[inline]
-    fn from_i64_clamped(v: i64) -> Self {
-        v.clamp(0, i64::from(Self::MAX)) as Self
-    }
-    #[inline]
-    fn from_i64_wrapping(v: i64) -> Self {
+    fn from_i64_c_trunc(v: i64) -> Self {
         v as Self
     }
     #[inline]
     fn from_lerc1_f32(v: f32) -> Self {
         lerc1_f32_to_i64(v) as Self
     }
-}
-
-#[inline]
-fn f64_round_wrapping_i64(v: f64) -> i64 {
-    if v.is_nan() { 0 } else { v.round() as i64 }
 }
 
 impl LercSampleExt for i8 {
@@ -575,19 +579,15 @@ impl LercSampleExt for i8 {
     const MAX_I64: i64 = Self::MAX as i64;
     #[inline]
     fn from_f64_wrapping(v: f64) -> Self {
-        f64_round_wrapping_i64(v) as Self
+        f64_trunc_c_i32(v) as Self
     }
     #[inline]
     fn to_i64_sample(self) -> i64 {
         i64::from(self)
     }
     #[inline]
-    fn from_i64_mode(v: i64, cross_wrap: bool) -> Self {
-        if cross_wrap {
-            v as Self
-        } else {
-            Self::from_i64_clamped(v)
-        }
+    fn from_i64_mode(v: i64, _cross_wrap: bool) -> Self {
+        Self::from_i64_c_trunc(v)
     }
     #[inline]
     fn from_i64_unchecked_bounds(v: i64) -> Self {
@@ -598,23 +598,40 @@ impl LercSampleExt for i8 {
         Some(quantize_int_block(vals, quants, base))
     }
     #[inline]
+    fn try_fast_int_nd_minmax(
+        band_data: &[Self],
+        n_depth: usize,
+        depth_mins: &mut [f64],
+        depth_maxs: &mut [f64],
+        valid_min: &mut f64,
+        valid_max: &mut f64,
+    ) -> bool {
+        fast_int_nd_minmax(
+            band_data, n_depth, depth_mins, depth_maxs, valid_min, valid_max,
+        );
+        true
+    }
+    #[inline]
     fn try_compute_depth_diff(
         cur: &[Self],
         prev: &[Self],
         diff_buf: &mut [i32],
     ) -> Option<(i32, i32)> {
-        compute_depth_diff_typed(cur, prev, diff_buf)
+        Some(compute_depth_diff_i32(cur, prev, diff_buf))
     }
     #[inline]
-    fn try_read_depth_diff_int_raw(
+    fn decode_depth_diff_raw_impl(
+        vals_dt: DataType,
         src: &[u8],
         diff_buf: &mut [i32],
         prev_buf: &[Self],
         dst_slice: &mut [Self],
+        zmax: f64,
         cross_wrap: bool,
-    ) -> bool {
-        read_depth_diff_int_raw(src, diff_buf, prev_buf, dst_slice, cross_wrap);
-        true
+    ) {
+        decode_depth_diff_raw_int(
+            vals_dt, src, diff_buf, prev_buf, dst_slice, zmax, cross_wrap,
+        );
     }
     #[allow(clippy::too_many_arguments)]
     fn decode_huffman_8bit(
@@ -664,19 +681,15 @@ impl LercSampleExt for u8 {
     const MAX_I64: i64 = Self::MAX as i64;
     #[inline]
     fn from_f64_wrapping(v: f64) -> Self {
-        f64_round_wrapping_i64(v) as Self
+        f64_trunc_c_i32(v) as Self
     }
     #[inline]
     fn to_i64_sample(self) -> i64 {
         i64::from(self)
     }
     #[inline]
-    fn from_i64_mode(v: i64, cross_wrap: bool) -> Self {
-        if cross_wrap {
-            v as Self
-        } else {
-            Self::from_i64_clamped(v)
-        }
+    fn from_i64_mode(v: i64, _cross_wrap: bool) -> Self {
+        Self::from_i64_c_trunc(v)
     }
     #[inline]
     fn from_i64_unchecked_bounds(v: i64) -> Self {
@@ -687,23 +700,40 @@ impl LercSampleExt for u8 {
         Some(quantize_int_block(vals, quants, base))
     }
     #[inline]
+    fn try_fast_int_nd_minmax(
+        band_data: &[Self],
+        n_depth: usize,
+        depth_mins: &mut [f64],
+        depth_maxs: &mut [f64],
+        valid_min: &mut f64,
+        valid_max: &mut f64,
+    ) -> bool {
+        fast_int_nd_minmax(
+            band_data, n_depth, depth_mins, depth_maxs, valid_min, valid_max,
+        );
+        true
+    }
+    #[inline]
     fn try_compute_depth_diff(
         cur: &[Self],
         prev: &[Self],
         diff_buf: &mut [i32],
     ) -> Option<(i32, i32)> {
-        compute_depth_diff_typed(cur, prev, diff_buf)
+        Some(compute_depth_diff_i32(cur, prev, diff_buf))
     }
     #[inline]
-    fn try_read_depth_diff_int_raw(
+    fn decode_depth_diff_raw_impl(
+        vals_dt: DataType,
         src: &[u8],
         diff_buf: &mut [i32],
         prev_buf: &[Self],
         dst_slice: &mut [Self],
+        zmax: f64,
         cross_wrap: bool,
-    ) -> bool {
-        read_depth_diff_int_raw(src, diff_buf, prev_buf, dst_slice, cross_wrap);
-        true
+    ) {
+        decode_depth_diff_raw_int(
+            vals_dt, src, diff_buf, prev_buf, dst_slice, zmax, cross_wrap,
+        );
     }
     #[allow(clippy::too_many_arguments)]
     fn decode_huffman_8bit(
@@ -747,19 +777,15 @@ impl LercSampleExt for i16 {
     const MAX_I64: i64 = Self::MAX as i64;
     #[inline]
     fn from_f64_wrapping(v: f64) -> Self {
-        f64_round_wrapping_i64(v) as Self
+        f64_trunc_c_i32(v) as Self
     }
     #[inline]
     fn to_i64_sample(self) -> i64 {
         i64::from(self)
     }
     #[inline]
-    fn from_i64_mode(v: i64, cross_wrap: bool) -> Self {
-        if cross_wrap {
-            v as Self
-        } else {
-            Self::from_i64_clamped(v)
-        }
+    fn from_i64_mode(v: i64, _cross_wrap: bool) -> Self {
+        Self::from_i64_c_trunc(v)
     }
     #[inline]
     fn from_i64_unchecked_bounds(v: i64) -> Self {
@@ -770,29 +796,47 @@ impl LercSampleExt for i16 {
         Some(quantize_int_block(vals, quants, base))
     }
     #[inline]
+    fn try_fast_int_nd_minmax(
+        band_data: &[Self],
+        n_depth: usize,
+        depth_mins: &mut [f64],
+        depth_maxs: &mut [f64],
+        valid_min: &mut f64,
+        valid_max: &mut f64,
+    ) -> bool {
+        fast_int_nd_minmax(
+            band_data, n_depth, depth_mins, depth_maxs, valid_min, valid_max,
+        );
+        true
+    }
+    #[inline]
     fn try_compute_depth_diff(
         cur: &[Self],
         prev: &[Self],
         diff_buf: &mut [i32],
     ) -> Option<(i32, i32)> {
-        compute_depth_diff_typed(cur, prev, diff_buf)
+        Some(compute_depth_diff_i32(cur, prev, diff_buf))
     }
     #[inline]
-    fn try_read_depth_diff_int_raw(
+    fn decode_depth_diff_raw_impl(
+        vals_dt: DataType,
         src: &[u8],
         diff_buf: &mut [i32],
         prev_buf: &[Self],
         dst_slice: &mut [Self],
+        zmax: f64,
         cross_wrap: bool,
-    ) -> bool {
-        read_depth_diff_int_raw(src, diff_buf, prev_buf, dst_slice, cross_wrap);
-        true
+    ) {
+        decode_depth_diff_raw_int(
+            vals_dt, src, diff_buf, prev_buf, dst_slice, zmax, cross_wrap,
+        );
     }
     #[inline]
     fn write_raw_slice(src: &[Self], out: &mut Vec<u8>) {
-        out.reserve(src.len() * 2);
-        for &v in src {
-            out.extend_from_slice(&v.to_le_bytes());
+        let start = out.len();
+        out.resize(start + src.len() * 2, 0);
+        for (dst, &v) in out[start..].chunks_exact_mut(2).zip(src.iter()) {
+            dst.copy_from_slice(&v.to_le_bytes());
         }
     }
     #[inline]
@@ -810,19 +854,15 @@ impl LercSampleExt for u16 {
     const MAX_I64: i64 = Self::MAX as i64;
     #[inline]
     fn from_f64_wrapping(v: f64) -> Self {
-        f64_round_wrapping_i64(v) as Self
+        f64_trunc_c_i32(v) as Self
     }
     #[inline]
     fn to_i64_sample(self) -> i64 {
         i64::from(self)
     }
     #[inline]
-    fn from_i64_mode(v: i64, cross_wrap: bool) -> Self {
-        if cross_wrap {
-            v as Self
-        } else {
-            Self::from_i64_clamped(v)
-        }
+    fn from_i64_mode(v: i64, _cross_wrap: bool) -> Self {
+        Self::from_i64_c_trunc(v)
     }
     #[inline]
     fn from_i64_unchecked_bounds(v: i64) -> Self {
@@ -833,29 +873,47 @@ impl LercSampleExt for u16 {
         Some(quantize_int_block(vals, quants, base))
     }
     #[inline]
+    fn try_fast_int_nd_minmax(
+        band_data: &[Self],
+        n_depth: usize,
+        depth_mins: &mut [f64],
+        depth_maxs: &mut [f64],
+        valid_min: &mut f64,
+        valid_max: &mut f64,
+    ) -> bool {
+        fast_int_nd_minmax(
+            band_data, n_depth, depth_mins, depth_maxs, valid_min, valid_max,
+        );
+        true
+    }
+    #[inline]
     fn try_compute_depth_diff(
         cur: &[Self],
         prev: &[Self],
         diff_buf: &mut [i32],
     ) -> Option<(i32, i32)> {
-        compute_depth_diff_typed(cur, prev, diff_buf)
+        Some(compute_depth_diff_i32(cur, prev, diff_buf))
     }
     #[inline]
-    fn try_read_depth_diff_int_raw(
+    fn decode_depth_diff_raw_impl(
+        vals_dt: DataType,
         src: &[u8],
         diff_buf: &mut [i32],
         prev_buf: &[Self],
         dst_slice: &mut [Self],
+        zmax: f64,
         cross_wrap: bool,
-    ) -> bool {
-        read_depth_diff_int_raw(src, diff_buf, prev_buf, dst_slice, cross_wrap);
-        true
+    ) {
+        decode_depth_diff_raw_int(
+            vals_dt, src, diff_buf, prev_buf, dst_slice, zmax, cross_wrap,
+        );
     }
     #[inline]
     fn write_raw_slice(src: &[Self], out: &mut Vec<u8>) {
-        out.reserve(src.len() * 2);
-        for &v in src {
-            out.extend_from_slice(&v.to_le_bytes());
+        let start = out.len();
+        out.resize(start + src.len() * 2, 0);
+        for (dst, &v) in out[start..].chunks_exact_mut(2).zip(src.iter()) {
+            dst.copy_from_slice(&v.to_le_bytes());
         }
     }
     #[inline]
@@ -873,19 +931,15 @@ impl LercSampleExt for i32 {
     const MAX_I64: i64 = Self::MAX as i64;
     #[inline]
     fn from_f64_wrapping(v: f64) -> Self {
-        f64_round_wrapping_i64(v) as Self
+        f64_trunc_c_i32(v)
     }
     #[inline]
     fn to_i64_sample(self) -> i64 {
         i64::from(self)
     }
     #[inline]
-    fn from_i64_mode(v: i64, cross_wrap: bool) -> Self {
-        if cross_wrap {
-            v as Self
-        } else {
-            Self::from_i64_clamped(v)
-        }
+    fn from_i64_mode(v: i64, _cross_wrap: bool) -> Self {
+        Self::from_i64_c_trunc(v)
     }
     #[inline]
     fn from_i64_unchecked_bounds(v: i64) -> Self {
@@ -896,29 +950,47 @@ impl LercSampleExt for i32 {
         Some(quantize_int_block(vals, quants, base))
     }
     #[inline]
+    fn try_fast_int_nd_minmax(
+        band_data: &[Self],
+        n_depth: usize,
+        depth_mins: &mut [f64],
+        depth_maxs: &mut [f64],
+        valid_min: &mut f64,
+        valid_max: &mut f64,
+    ) -> bool {
+        fast_int_nd_minmax(
+            band_data, n_depth, depth_mins, depth_maxs, valid_min, valid_max,
+        );
+        true
+    }
+    #[inline]
     fn try_compute_depth_diff(
         cur: &[Self],
         prev: &[Self],
         diff_buf: &mut [i32],
     ) -> Option<(i32, i32)> {
-        compute_depth_diff_typed(cur, prev, diff_buf)
+        compute_depth_diff_checked(cur, prev, diff_buf)
     }
     #[inline]
-    fn try_read_depth_diff_int_raw(
+    fn decode_depth_diff_raw_impl(
+        vals_dt: DataType,
         src: &[u8],
         diff_buf: &mut [i32],
         prev_buf: &[Self],
         dst_slice: &mut [Self],
+        zmax: f64,
         cross_wrap: bool,
-    ) -> bool {
-        read_depth_diff_int_raw(src, diff_buf, prev_buf, dst_slice, cross_wrap);
-        true
+    ) {
+        decode_depth_diff_raw_int(
+            vals_dt, src, diff_buf, prev_buf, dst_slice, zmax, cross_wrap,
+        );
     }
     #[inline]
     fn write_raw_slice(src: &[Self], out: &mut Vec<u8>) {
-        out.reserve(src.len() * 4);
-        for &v in src {
-            out.extend_from_slice(&v.to_le_bytes());
+        let start = out.len();
+        out.resize(start + src.len() * 4, 0);
+        for (dst, &v) in out[start..].chunks_exact_mut(4).zip(src.iter()) {
+            dst.copy_from_slice(&v.to_le_bytes());
         }
     }
     #[inline]
@@ -936,19 +1008,15 @@ impl LercSampleExt for u32 {
     const MAX_I64: i64 = Self::MAX as i64;
     #[inline]
     fn from_f64_wrapping(v: f64) -> Self {
-        f64_round_wrapping_i64(v) as Self
+        f64_trunc_c_u32(v)
     }
     #[inline]
     fn to_i64_sample(self) -> i64 {
         i64::from(self)
     }
     #[inline]
-    fn from_i64_mode(v: i64, cross_wrap: bool) -> Self {
-        if cross_wrap {
-            v as Self
-        } else {
-            Self::from_i64_clamped(v)
-        }
+    fn from_i64_mode(v: i64, _cross_wrap: bool) -> Self {
+        Self::from_i64_c_trunc(v)
     }
     #[inline]
     fn from_i64_unchecked_bounds(v: i64) -> Self {
@@ -959,29 +1027,47 @@ impl LercSampleExt for u32 {
         Some(quantize_int_block(vals, quants, base))
     }
     #[inline]
+    fn try_fast_int_nd_minmax(
+        band_data: &[Self],
+        n_depth: usize,
+        depth_mins: &mut [f64],
+        depth_maxs: &mut [f64],
+        valid_min: &mut f64,
+        valid_max: &mut f64,
+    ) -> bool {
+        fast_int_nd_minmax(
+            band_data, n_depth, depth_mins, depth_maxs, valid_min, valid_max,
+        );
+        true
+    }
+    #[inline]
     fn try_compute_depth_diff(
         cur: &[Self],
         prev: &[Self],
         diff_buf: &mut [i32],
     ) -> Option<(i32, i32)> {
-        compute_depth_diff_typed(cur, prev, diff_buf)
+        compute_depth_diff_checked(cur, prev, diff_buf)
     }
     #[inline]
-    fn try_read_depth_diff_int_raw(
+    fn decode_depth_diff_raw_impl(
+        vals_dt: DataType,
         src: &[u8],
         diff_buf: &mut [i32],
         prev_buf: &[Self],
         dst_slice: &mut [Self],
+        zmax: f64,
         cross_wrap: bool,
-    ) -> bool {
-        read_depth_diff_int_raw(src, diff_buf, prev_buf, dst_slice, cross_wrap);
-        true
+    ) {
+        decode_depth_diff_raw_int(
+            vals_dt, src, diff_buf, prev_buf, dst_slice, zmax, cross_wrap,
+        );
     }
     #[inline]
     fn write_raw_slice(src: &[Self], out: &mut Vec<u8>) {
-        out.reserve(src.len() * 4);
-        for &v in src {
-            out.extend_from_slice(&v.to_le_bytes());
+        let start = out.len();
+        out.resize(start + src.len() * 4, 0);
+        for (dst, &v) in out[start..].chunks_exact_mut(4).zip(src.iter()) {
+            dst.copy_from_slice(&v.to_le_bytes());
         }
     }
     #[inline]
@@ -1005,6 +1091,10 @@ impl LercSampleExt for f32 {
     fn from_f64_wrapping(v: f64) -> Self {
         v as Self
     }
+    #[inline]
+    fn no_data_fallback_max_err() -> f64 {
+        0.0
+    }
     fn try_decode_bitplane(
         src: &[u8],
         n_cols: usize,
@@ -1017,9 +1107,10 @@ impl LercSampleExt for f32 {
     }
     #[inline]
     fn write_raw_slice(src: &[Self], out: &mut Vec<u8>) {
-        out.reserve(src.len() * 4);
-        for &v in src {
-            out.extend_from_slice(&v.to_le_bytes());
+        let start = out.len();
+        out.resize(start + src.len() * 4, 0);
+        for (dst, &v) in out[start..].chunks_exact_mut(4).zip(src.iter()) {
+            dst.copy_from_slice(&v.to_le_bytes());
         }
     }
     #[inline]
@@ -1043,6 +1134,10 @@ impl LercSampleExt for f64 {
     fn from_f64_wrapping(v: f64) -> Self {
         v
     }
+    #[inline]
+    fn no_data_fallback_max_err() -> f64 {
+        0.0
+    }
     fn try_decode_bitplane(
         src: &[u8],
         n_cols: usize,
@@ -1055,9 +1150,10 @@ impl LercSampleExt for f64 {
     }
     #[inline]
     fn write_raw_slice(src: &[Self], out: &mut Vec<u8>) {
-        out.reserve(src.len() * 8);
-        for &v in src {
-            out.extend_from_slice(&v.to_le_bytes());
+        let start = out.len();
+        out.resize(start + src.len() * 8, 0);
+        for (dst, &v) in out[start..].chunks_exact_mut(8).zip(src.iter()) {
+            dst.copy_from_slice(&v.to_le_bytes());
         }
     }
     #[inline]
@@ -1399,6 +1495,120 @@ fn encode_4d_typed<T: LercSampleExt>(
     Ok(out)
 }
 
+#[inline]
+fn init_1d_unmasked_no_nd(
+    data: &SampleSlice<'_>,
+    n_pixels: usize,
+    is_v6: bool,
+    eff_mask_vec: &mut Option<Vec<u8>>,
+    depth_mins: &mut [f64],
+    depth_maxs: &mut [f64],
+) -> (usize, f64, f64, bool) {
+    let (mut n_valid_px, mut valid_min, mut valid_max, all_valid_is_int_1d) =
+        scan_1d_minmax_or_nan(data, n_pixels, is_v6, eff_mask_vec);
+    if fast_int_minmax_1d(data).is_some() {
+        n_valid_px = apply_1d_minmax(
+            valid_min,
+            valid_max,
+            n_pixels,
+            &mut valid_min,
+            &mut valid_max,
+            depth_mins,
+            depth_maxs,
+        );
+    } else {
+        depth_mins[0] = valid_min;
+        depth_maxs[0] = valid_max;
+    }
+    (n_valid_px, valid_min, valid_max, all_valid_is_int_1d)
+}
+
+#[inline]
+fn fast_int_nd_minmax<T: LercSampleExt>(
+    band_data: &[T],
+    n_depth: usize,
+    depth_mins: &mut [f64],
+    depth_maxs: &mut [f64],
+    valid_min: &mut f64,
+    valid_max: &mut f64,
+) {
+    let mut mn_t = vec![band_data[0]; n_depth];
+    let mut mx_t = vec![band_data[0]; n_depth];
+    match n_depth {
+        2 => {
+            let (mut a0, mut a1) = (band_data[0], band_data[1]);
+            let (mut b0, mut b1) = (a0, a1);
+            for px in band_data.chunks_exact(2) {
+                a0 = a0.min_sample(px[0]);
+                b0 = b0.max_sample(px[0]);
+                a1 = a1.min_sample(px[1]);
+                b1 = b1.max_sample(px[1]);
+            }
+            mn_t[0] = a0;
+            mx_t[0] = b0;
+            mn_t[1] = a1;
+            mx_t[1] = b1;
+        }
+        3 => {
+            let (mut a0, mut a1, mut a2) = (band_data[0], band_data[1], band_data[2]);
+            let (mut b0, mut b1, mut b2) = (a0, a1, a2);
+            for px in band_data.chunks_exact(3) {
+                a0 = a0.min_sample(px[0]);
+                b0 = b0.max_sample(px[0]);
+                a1 = a1.min_sample(px[1]);
+                b1 = b1.max_sample(px[1]);
+                a2 = a2.min_sample(px[2]);
+                b2 = b2.max_sample(px[2]);
+            }
+            mn_t[0] = a0;
+            mx_t[0] = b0;
+            mn_t[1] = a1;
+            mx_t[1] = b1;
+            mn_t[2] = a2;
+            mx_t[2] = b2;
+        }
+        4 => {
+            let (mut a0, mut a1, mut a2, mut a3) =
+                (band_data[0], band_data[1], band_data[2], band_data[3]);
+            let (mut b0, mut b1, mut b2, mut b3) = (a0, a1, a2, a3);
+            for px in band_data.chunks_exact(4) {
+                a0 = a0.min_sample(px[0]);
+                b0 = b0.max_sample(px[0]);
+                a1 = a1.min_sample(px[1]);
+                b1 = b1.max_sample(px[1]);
+                a2 = a2.min_sample(px[2]);
+                b2 = b2.max_sample(px[2]);
+                a3 = a3.min_sample(px[3]);
+                b3 = b3.max_sample(px[3]);
+            }
+            mn_t[0] = a0;
+            mx_t[0] = b0;
+            mn_t[1] = a1;
+            mx_t[1] = b1;
+            mn_t[2] = a2;
+            mx_t[2] = b2;
+            mn_t[3] = a3;
+            mx_t[3] = b3;
+        }
+        _ => {
+            for px in band_data.chunks_exact(n_depth) {
+                for d in 0..n_depth {
+                    mn_t[d] = mn_t[d].min_sample(px[d]);
+                    mx_t[d] = mx_t[d].max_sample(px[d]);
+                }
+            }
+        }
+    }
+    for d in 0..n_depth {
+        let dmn = mn_t[d].to_f64();
+        let dmx = mx_t[d].to_f64();
+        depth_mins[d] = dmn;
+        depth_maxs[d] = dmx;
+        *valid_min = valid_min.min(dmn);
+        *valid_max = valid_max.max(dmx);
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn encode_single_band_typed<T: LercSampleExt>(
     band_data: &[T],
@@ -1435,26 +1645,14 @@ fn encode_single_band_typed<T: LercSampleExt>(
 
     let is_1d_unmasked_no_nd = user_mask.is_none() && !use_no_data_param && n_depth == 1;
     if is_1d_unmasked_no_nd {
-        (n_valid_px, valid_min, valid_max, all_valid_is_int_1d) = scan_1d_minmax_or_nan(
+        (n_valid_px, valid_min, valid_max, all_valid_is_int_1d) = init_1d_unmasked_no_nd(
             &T::sample_slice(band_data),
             n_pixels,
             version >= CodecVersion::Lerc2V6,
             &mut eff_mask_vec,
+            &mut depth_mins,
+            &mut depth_maxs,
         );
-        if fast_int_minmax_1d(&T::sample_slice(band_data)).is_some() {
-            n_valid_px = apply_1d_minmax(
-                valid_min,
-                valid_max,
-                n_pixels,
-                &mut valid_min,
-                &mut valid_max,
-                &mut depth_mins,
-                &mut depth_maxs,
-            );
-        } else {
-            depth_mins[0] = valid_min;
-            depth_maxs[0] = valid_max;
-        }
     } else if !use_no_data_param && n_depth == 1 && eff_mask_vec.is_some() {
         let em = eff_mask_vec.as_deref_mut().expect("checked is_some");
         let mut any_valid = false;
@@ -1464,7 +1662,7 @@ fn encode_single_band_typed<T: LercSampleExt>(
             if *mv == 0 {
                 continue;
             }
-            if T::IS_FLOAT && v.is_nan() {
+            if v.is_nan() {
                 *mv = 0;
                 continue;
             }
@@ -1488,6 +1686,19 @@ fn encode_single_band_typed<T: LercSampleExt>(
             depth_mins[0] = valid_min;
             depth_maxs[0] = valid_max;
         }
+    } else if !use_no_data_param
+        && eff_mask_vec.is_none()
+        && n_depth > 1
+        && T::try_fast_int_nd_minmax(
+            band_data,
+            n_depth,
+            &mut depth_mins,
+            &mut depth_maxs,
+            &mut valid_min,
+            &mut valid_max,
+        )
+    {
+        n_valid_px = n_pixels;
     } else {
         for px in 0..n_pixels {
             if let Some(em) = eff_mask_vec.as_deref()
@@ -1599,7 +1810,7 @@ fn encode_single_band_typed<T: LercSampleExt>(
                 }
             }
         } else {
-            eff_max_err = if dt.is_integer() { 0.5 } else { 0.0 };
+            eff_max_err = T::no_data_fallback_max_err();
             let safe_val = if no_data_orig_param.is_nan() {
                 T::zero()
             } else {
@@ -2338,20 +2549,22 @@ fn finish_8bit_band<T: LercSampleExt + IntSample>(
     flavor: BitStuffFlavor,
     scale: f64,
     raw_limit: usize,
-    huff_opt: Option<(u8, Vec<u8>)>,
+    huff_plan: Option<(&HuffmanU8Plan, &[u8])>,
     out: &mut Vec<u8>,
 ) {
-    let tile_limit = if let Some((_, ref hbytes)) = huff_opt {
-        hbytes.len()
-    } else {
-        raw_limit.saturating_sub(2)
-    };
+    let tile_limit = huff_plan
+        .as_ref()
+        .map_or_else(|| raw_limit.saturating_sub(2), |(p, _)| p.encoded_len());
     let try_tiles = tile_limit > 0
-        && (huff_opt.is_none()
+        && (huff_plan.is_none()
             || can_8bit_tiles_beat_huffman(
                 work_data, mask, n_cols, n_rows, n_depth, hdr, tile_limit,
             ));
-    let mut tiles_buf = Vec::new();
+    let mut tiles_buf = if try_tiles {
+        Vec::with_capacity(tile_limit.min(raw_limit) + 64)
+    } else {
+        Vec::new()
+    };
     let tiles_ok = try_tiles
         && encode_tiles_typed(
             work_data,
@@ -2372,7 +2585,9 @@ fn finish_8bit_band<T: LercSampleExt + IntSample>(
         out.extend_from_slice(&tiles_buf);
         return;
     }
-    if let Some((mode, hbytes)) = huff_opt {
+    if let Some((plan, u8_vals)) = huff_plan {
+        let (mode, hbytes) =
+            pack_huffman_u8_plan(plan, u8_vals, n_cols, n_rows, n_depth, mask, hdr.version);
         out.push(0x00);
         out.push(mode);
         out.extend_from_slice(&hbytes);
@@ -2436,13 +2651,13 @@ fn encode_band_payload(
     let raw_limit = 1 + n_valid_px * n_depth * dt_sz;
     let try_bitplane =
         hdr.version >= CodecVersion::Lerc2V6 && !hdr.is_int && hdr.max_z_error == 0.0;
-    let try_8bit = scale <= 1.0;
+    let try_8bit = same_f64(hdr.max_z_error, 0.5);
 
     match *slice {
         SampleSlice::I8(i8s) => {
             if try_8bit {
                 let u8_tmp: Vec<u8> = i8s.iter().map(|&v| v as u8).collect();
-                let huff_opt = try_encode_huffman_u8(
+                let plan = plan_huffman_u8(
                     &u8_tmp,
                     n_cols,
                     n_rows,
@@ -2453,7 +2668,16 @@ fn encode_band_payload(
                     true,
                 )?;
                 finish_8bit_band(
-                    i8s, mask, n_cols, n_rows, n_depth, hdr, flavor, scale, raw_limit, huff_opt,
+                    i8s,
+                    mask,
+                    n_cols,
+                    n_rows,
+                    n_depth,
+                    hdr,
+                    flavor,
+                    scale,
+                    raw_limit,
+                    plan.as_ref().map(|p| (p, u8_tmp.as_slice())),
                     out,
                 );
             } else {
@@ -2465,7 +2689,7 @@ fn encode_band_payload(
         }
         SampleSlice::U8(u8s) => {
             if try_8bit {
-                let huff_opt = try_encode_huffman_u8(
+                let plan = plan_huffman_u8(
                     u8s,
                     n_cols,
                     n_rows,
@@ -2476,7 +2700,16 @@ fn encode_band_payload(
                     false,
                 )?;
                 finish_8bit_band(
-                    u8s, mask, n_cols, n_rows, n_depth, hdr, flavor, scale, raw_limit, huff_opt,
+                    u8s,
+                    mask,
+                    n_cols,
+                    n_rows,
+                    n_depth,
+                    hdr,
+                    flavor,
+                    scale,
+                    raw_limit,
+                    plan.as_ref().map(|p| (p, u8s)),
                     out,
                 );
             } else {
@@ -2584,8 +2817,13 @@ fn encode_interior_8x8_nd<T: LercSampleExt, const D: usize>(
     out: &mut Vec<u8>,
 ) {
     let mut vals = [[T::zero(); 64]; D];
-    let mut mn = [f64::INFINITY; D];
-    let mut mx = [f64::NEG_INFINITY; D];
+    let mut mn_t = [T::zero(); D];
+    let mut mx_t = [T::zero(); D];
+    for d in 0..D {
+        let v = work_data[(r0 * n_cols + c0) * D + d];
+        mn_t[d] = v;
+        mx_t[d] = v;
+    }
     for rr in 0..8 {
         let row = &work_data[((r0 + rr) * n_cols + c0) * D..((r0 + rr) * n_cols + c0 + 8) * D];
         let k0 = rr * 8;
@@ -2594,27 +2832,21 @@ fn encode_interior_8x8_nd<T: LercSampleExt, const D: usize>(
             for d in 0..D {
                 let v = px[d];
                 vals[d][k] = v;
-                let vf = v.to_f64();
-                if vf < mn[d] {
-                    mn[d] = vf;
-                }
-                if vf > mx[d] {
-                    mx[d] = vf;
-                }
+                mn_t[d] = mn_t[d].min_sample(v);
+                mx_t[d] = mx_t[d].max_sample(v);
             }
         }
     }
     for d in 0..D {
-        let indep_start = out.len();
-        encode_one_block_typed(&vals[d], mn[d], mx[d], col_tag, scale, flavor, q_buf, out);
+        let mn_f = mn_t[d].to_f64();
+        let mx_f = mx_t[d].to_f64();
         if try_depth_diff
             && d > 0
-            && out.len() - indep_start > 1
+            && !(mn_f == 0.0 && mx_f == 0.0)
+            && !(same_f64(mn_f, mx_f) && vals[d][0] != vals[d - 1][0])
             && let Some((dmn, dmx)) = T::try_compute_depth_diff(&vals[d], &vals[d - 1], diff_buf)
         {
-            let indep_len = out.len() - indep_start;
-            if dmn == dmx || indep_len > 4 {
-                diff_out.clear();
+            if dmn == dmx && (dmn == 0 || !same_f64(mn_f, mx_f)) {
                 encode_one_block_typed(
                     diff_buf,
                     f64::from(dmn),
@@ -2623,14 +2855,46 @@ fn encode_interior_8x8_nd<T: LercSampleExt, const D: usize>(
                     1.0,
                     flavor,
                     q_buf,
-                    diff_out,
+                    out,
                 );
-                if diff_out.len() < indep_len {
+                continue;
+            }
+            let indep_start = out.len();
+            encode_one_block_typed(&vals[d], mn_f, mx_f, col_tag, scale, flavor, q_buf, out);
+            let indep_len = out.len() - indep_start;
+            let diff_nb = bit_width_for_max(dmx.wrapping_sub(dmn) as u32).max(1);
+            let diff_off_len = if (-128..=127).contains(&dmn) {
+                2
+            } else if (0..=65_535).contains(&dmn) {
+                3
+            } else {
+                5
+            };
+            let diff_flat_len = diff_off_len + 2 + 8 * diff_nb;
+            if indep_len > 11
+                && (dmn == dmx
+                    || diff_flat_len < indep_len
+                    || (diff_nb < 10 && diff_off_len + 12 < indep_len))
+            {
+                diff_out.clear();
+                if encode_one_block_budget(
+                    diff_buf,
+                    f64::from(dmn),
+                    f64::from(dmx),
+                    col_tag | 1,
+                    1.0,
+                    flavor,
+                    q_buf,
+                    Some(indep_len),
+                    diff_out,
+                ) {
                     out.truncate(indep_start);
                     out.extend_from_slice(diff_out);
                 }
             }
+            continue;
         }
+        encode_one_block_typed(&vals[d], mn_f, mx_f, col_tag, scale, flavor, q_buf, out);
     }
 }
 
@@ -2948,7 +3212,7 @@ fn encode_tiles_typed<T: LercSampleExt>(
                     let indep_len = out.len() - indep_start;
                     if dmn == dmx || indep_len > 4 {
                         diff_out.clear();
-                        encode_one_block_typed(
+                        if encode_one_block_budget(
                             &diff_buf[..n_blk_valid],
                             f64::from(dmn),
                             f64::from(dmx),
@@ -2956,9 +3220,9 @@ fn encode_tiles_typed<T: LercSampleExt>(
                             1.0,
                             flavor,
                             &mut q_buf[..n_blk_valid],
+                            Some(indep_len),
                             &mut diff_out,
-                        );
-                        if diff_out.len() < indep_len {
+                        ) {
                             out.truncate(indep_start);
                             out.extend_from_slice(&diff_out);
                         }
@@ -2975,7 +3239,20 @@ fn encode_tiles_typed<T: LercSampleExt>(
 }
 
 #[inline]
-fn compute_depth_diff_typed<I: IntSample>(
+fn compute_depth_diff_i32<I: IntSample>(cur: &[I], prev: &[I], diff_buf: &mut [i32]) -> (i32, i32) {
+    let mut dmn = i32::MAX;
+    let mut dmx = i32::MIN;
+    for ((dst, &a), &b) in diff_buf.iter_mut().zip(cur.iter()).zip(prev.iter()) {
+        let d32 = (a.to_i64() as i32) - (b.to_i64() as i32);
+        *dst = d32;
+        dmn = dmn.min(d32);
+        dmx = dmx.max(d32);
+    }
+    (dmn, dmx)
+}
+
+#[inline]
+fn compute_depth_diff_checked<I: IntSample>(
     cur: &[I],
     prev: &[I],
     diff_buf: &mut [i32],
@@ -2985,12 +3262,8 @@ fn compute_depth_diff_typed<I: IntSample>(
     for ((dst, &a), &b) in diff_buf.iter_mut().zip(cur.iter()).zip(prev.iter()) {
         let d32 = i32::try_from(a.to_i64() - b.to_i64()).ok()?;
         *dst = d32;
-        if d32 < dmn {
-            dmn = d32;
-        }
-        if d32 > dmx {
-            dmx = d32;
-        }
+        dmn = dmn.min(d32);
+        dmx = dmx.max(d32);
     }
     Some((dmn, dmx))
 }
@@ -3007,6 +3280,7 @@ fn quantize_int_block<I: IntSample>(vals: &[I], quants: &mut [u32], base: f64) -
     max_q
 }
 
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn encode_one_block_typed<T: LercSampleExt>(
     vals: &[T],
@@ -3018,21 +3292,50 @@ fn encode_one_block_typed<T: LercSampleExt>(
     quants: &mut [u32],
     out: &mut Vec<u8>,
 ) {
+    let _ = encode_one_block_budget(
+        vals, min_v, max_v, bits5_2, scale, flavor, quants, None, out,
+    );
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn encode_one_block_budget<T: LercSampleExt>(
+    vals: &[T],
+    min_v: f64,
+    max_v: f64,
+    bits5_2: u8,
+    scale: f64,
+    flavor: BitStuffFlavor,
+    quants: &mut [u32],
+    max_bytes: Option<usize>,
+    out: &mut Vec<u8>,
+) -> bool {
     let dt = T::DATA_TYPE;
     let dt_sz = dt.byte_size();
     let n_vals = vals.len();
+    let raw_bytes = 1 + n_vals * dt_sz;
+    let budget = max_bytes.map_or(raw_bytes, |b| b.min(raw_bytes));
     let tag = (bits5_2 & 0x0f) << 2;
 
     if min_v == 0.0 && max_v == 0.0 {
-        out.push(tag | 2);
-        return;
+        if 1 < budget {
+            out.push(tag | 2);
+            return true;
+        }
+        return false;
     }
     if same_f64(min_v, max_v) {
         let pos = out.len();
         out.push(0);
         let (ot, _) = encode_lerc2_offset(dt, min_v, out);
         out[pos] = (ot << 6) | tag | 3;
-        return;
+        if let Some(limit) = max_bytes
+            && out.len() - pos >= limit
+        {
+            out.truncate(pos);
+            return false;
+        }
+        return true;
     }
 
     if scale > 0.0 {
@@ -3040,9 +3343,37 @@ fn encode_one_block_typed<T: LercSampleExt>(
         out.push(0);
         let (ot, base) = encode_lerc2_offset(dt, min_v, out);
         let off_end = out.len();
+        let off_len = off_end - hdr_pos;
         let span = (max_v - base) / scale;
         let max_bs2_val = f64::from(1u32 << 31);
-        if span.is_finite() && span >= 0.0 && span < max_bs2_val {
+        let span_i = max_v - base;
+        let can_try_pack = if !T::IS_FLOAT
+            && n_vals <= 255
+            && scale <= 1.0
+            && span_i >= 0.0
+            && span_i < max_bs2_val
+            && span_i.fract() == 0.0
+        {
+            let est_nb = bit_width_for_max(span_i as u32).max(1);
+            let flat_bytes = match flavor {
+                BitStuffFlavor::V2 => (n_vals * est_nb).div_ceil(32) * 4,
+                BitStuffFlavor::V3Plus => (n_vals * est_nb).div_ceil(8),
+            };
+            let can_flat = off_len + 2 + flat_bytes < budget;
+            let can_lut = flavor == BitStuffFlavor::V3Plus
+                && n_vals >= 8
+                && (4..32).contains(&est_nb)
+                && off_len + 2 + 1 + est_nb.div_ceil(8) + n_vals.div_ceil(8) < budget;
+            can_flat || can_lut
+        } else {
+            true
+        };
+        if can_try_pack
+            && span.is_finite()
+            && span >= 0.0
+            && span < max_bs2_val
+            && off_len + 2 < budget
+        {
             let mut ok = true;
             let mut max_q = 0u32;
             if scale <= 1.0
@@ -3081,22 +3412,30 @@ fn encode_one_block_typed<T: LercSampleExt>(
                         out.truncate(off_end);
                         out[hdr_pos] = (ot << 6) | tag | 3;
                     }
-                    return;
+                    // `off_len + 2 < budget <= limit` already holds, so `1 <= off_len < limit`.
+                    return true;
                 }
                 let num_bits = bit_width_for_max(max_q);
                 out[hdr_pos] = (ot << 6) | tag | 1;
-                bitstuff_encode_with_bits(quants, num_bits, flavor, out)
-                    .expect("block element count <= u32::MAX");
-                if out.len() - hdr_pos < 1 + n_vals * dt_sz {
-                    return;
+                let bs_budget = budget - off_len;
+                if bitstuff_encode_with_bits_budget(quants, num_bits, flavor, bs_budget, out)
+                    .expect("block element count <= u32::MAX")
+                {
+                    return true;
                 }
             }
         }
         out.truncate(hdr_pos);
     }
 
+    if let Some(limit) = max_bytes
+        && raw_bytes >= limit
+    {
+        return false;
+    }
     out.push(tag); // mode 0 raw
     T::write_raw_slice(vals, out);
+    true
 }
 
 fn encode_lerc2_offset(dt: DataType, val: f64, out: &mut Vec<u8>) -> (u8, f64) {
@@ -4152,6 +4491,7 @@ fn decode_typed_dispatch<T: LercSample>(
             "uses_no_data_out and no_data_vals_out length must equal n_bands",
         ));
     }
+    let valid_bytes_out = if n_masks == 0 { None } else { valid_bytes_out };
 
     decode_4d_dispatch(
         blob,
@@ -4194,7 +4534,9 @@ fn decode_lerc1_to_slice(
             "masked LERC1 blob requires n_masks >= 1",
         ));
     }
-    if let Some(m_out) = valid_bytes_out {
+    if n_masks > 0
+        && let Some(m_out) = valid_bytes_out
+    {
         m_out.copy_from_slice(&mask);
     }
     match out_slice {
@@ -4298,6 +4640,7 @@ fn decode_4d_dispatch(
     no_data_vals_out: &mut [f64],
     allow_4d: bool,
 ) -> Result<()> {
+    let valid_bytes_out = if n_masks == 0 { None } else { valid_bytes_out };
     if blob.len() >= LERC1_MAGIC.len() && &blob[..10] == LERC1_MAGIC {
         return decode_lerc1_to_slice(
             blob,
@@ -4500,7 +4843,9 @@ fn prepare_lerc2_band(
         0.0
     };
 
-    if let Some(m_out) = valid_bytes_out {
+    if n_masks > 0
+        && let Some(m_out) = valid_bytes_out
+    {
         if n_masks == 1 {
             if b == 0 {
                 let dst_m = &mut m_out[..n_pixels];
@@ -4594,12 +4939,13 @@ fn decode_lerc2_typed_impl<T: LercSampleExt, const CROSS: bool>(
     n_rows: usize,
     n_bands: usize,
     n_masks: usize,
-    mut valid_bytes_out: Option<&mut [u8]>,
+    valid_bytes_out: Option<&mut [u8]>,
     data_out: &mut [T],
     uses_no_data_out: &mut [bool],
     no_data_vals_out: &mut [f64],
     allow_4d: bool,
 ) -> Result<()> {
+    let mut valid_bytes_out = if n_masks == 0 { None } else { valid_bytes_out };
     let n_pixels = n_cols * n_rows;
     let per_band_elems = n_pixels * n_depth;
     let mut off = 0usize;
@@ -4777,7 +5123,7 @@ fn decode_to_f64_impl(
             "unrecognized LERC magic (expected CntZImage or Lerc2)",
         ));
     };
-    let mut mask_out = valid_bytes_out;
+    let mut mask_out = if n_masks == 0 { None } else { valid_bytes_out };
     macro_rules! dec_into_f64 {
         ($t:ty) => {{
             let mut tmp = vec![<$t>::zero(); total];
@@ -4895,7 +5241,7 @@ fn decode_8bit_band<T: LercSampleExt, const CROSS: bool>(
     depth_maxs: &[f64],
     band_out: &mut [T],
 ) -> Result<()> {
-    let tiles_body = if effective_quant_scale(hdr) <= 1.0 {
+    let tiles_body = if same_f64(hdr.max_z_error, 0.5) {
         let &sub_mode = body
             .first()
             .ok_or(LercError::Truncated("LERC2 8-bit sub-mode missing"))?;
@@ -5069,18 +5415,13 @@ fn read_depth_diff_int_raw<I: IntSample>(
     diff_buf: &mut [i32],
     prev_buf: &[I],
     dst_slice: &mut [I],
-    cross_wrap: bool,
+    zmax_i: i64,
 ) {
     let n = dst_slice.len();
     i32::read_raw_slice(src, &mut diff_buf[..n]);
-    if cross_wrap {
-        for k in 0..n {
-            dst_slice[k] = I::from_i64_wrapping(prev_buf[k].to_i64() + i64::from(diff_buf[k]));
-        }
-    } else {
-        for k in 0..n {
-            dst_slice[k] = I::from_i64_clamped(prev_buf[k].to_i64() + i64::from(diff_buf[k]));
-        }
+    for k in 0..n {
+        let v = (prev_buf[k].to_i64() + i64::from(diff_buf[k])).min(zmax_i);
+        dst_slice[k] = I::from_i64_c_trunc(v);
     }
 }
 
@@ -5211,12 +5552,12 @@ fn clamp_zmax(vf: f64, zmax: f64) -> f64 {
 
 #[inline]
 fn zmax_to_i64(zmax: f64) -> i64 {
-    if zmax > 4_294_967_296.0 {
+    if zmax > 9_007_199_254_740_992.0 {
         i64::MAX
-    } else if zmax < -4_294_967_296.0 {
+    } else if zmax < -9_007_199_254_740_992.0 {
         i64::MIN
     } else {
-        zmax.round() as i64
+        zmax.trunc() as i64
     }
 }
 
@@ -5382,7 +5723,7 @@ fn decode_interior_1d_quants_float<T: LercSampleExt, const CROSS: bool>(
             let qs = &q_buf[rr * 8..(rr + 1) * 8];
             let dst = &mut band_out[row_off..row_off + 8];
             for cc in 0..8 {
-                dst[cc] = T::from_f64_mode(offset + f64::from(qs[cc] as i32) * scale, CROSS);
+                dst[cc] = T::from_f64_mode(offset + f64::from(qs[cc]) * scale, CROSS);
             }
         }
     } else {
@@ -5405,16 +5746,75 @@ fn decode_depth_diff_raw<T: LercSampleExt, const CROSS: bool>(
     diff_buf: &mut [i32],
     prev_buf: &[T],
     dst_slice: &mut [T],
+    zmax: f64,
 ) {
-    if vals_dt == DataType::Int
-        && T::try_read_depth_diff_int_raw(src, diff_buf, prev_buf, dst_slice, CROSS)
-    {
+    T::decode_depth_diff_raw_impl(vals_dt, src, diff_buf, prev_buf, dst_slice, zmax, CROSS);
+}
+
+#[inline]
+fn decode_depth_diff_raw_int<T: LercSampleExt + IntSample>(
+    vals_dt: DataType,
+    src: &[u8],
+    diff_buf: &mut [i32],
+    prev_buf: &[T],
+    dst_slice: &mut [T],
+    zmax: f64,
+    cross_wrap: bool,
+) {
+    if vals_dt == DataType::Int && zmax.is_finite() {
+        read_depth_diff_int_raw(src, diff_buf, prev_buf, dst_slice, zmax_to_i64(zmax));
         return;
     }
+    decode_depth_diff_raw_fallback(vals_dt, src, prev_buf, dst_slice, zmax, cross_wrap);
+}
+
+#[inline]
+fn decode_depth_diff_raw_fallback<T: LercSampleExt>(
+    vals_dt: DataType,
+    src: &[u8],
+    prev_buf: &[T],
+    dst_slice: &mut [T],
+    zmax: f64,
+    cross_wrap: bool,
+) {
     let sz = vals_dt.byte_size();
     for k in 0..dst_slice.len() {
         let df = sample_bytes_to_f64(vals_dt, &src[k * sz..]);
-        dst_slice[k] = T::from_f64_mode(prev_buf[k].to_f64() + df, CROSS);
+        dst_slice[k] = T::from_f64_mode(clamp_zmax(prev_buf[k].to_f64() + df, zmax), cross_wrap);
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn decode_depth_diff_quants<T: LercSampleExt, const CROSS: bool>(
+    q_buf: &[u32],
+    offset: f64,
+    scale: f64,
+    int_scale_i: Option<i64>,
+    zmax: f64,
+    prev_buf: &[T],
+    dst: &mut [T],
+) {
+    if can_use_int_fast(int_scale_i, offset, zmax) {
+        let scale_i = int_scale_i.expect("checked Some");
+        let off_i = offset as i64;
+        let max_i = zmax_to_i64(zmax);
+        if scale_i == 1 {
+            for ((slot, &prev), &q) in dst.iter_mut().zip(prev_buf.iter()).zip(q_buf.iter()) {
+                let v = (prev.to_i64_sample() + off_i + i64::from(q)).min(max_i);
+                *slot = T::from_i64_mode(v, CROSS);
+            }
+        } else {
+            for ((slot, &prev), &q) in dst.iter_mut().zip(prev_buf.iter()).zip(q_buf.iter()) {
+                let v = (prev.to_i64_sample() + off_i + i64::from(q) * scale_i).min(max_i);
+                *slot = T::from_i64_mode(v, CROSS);
+            }
+        }
+    } else {
+        for ((slot, &prev), &q) in dst.iter_mut().zip(prev_buf.iter()).zip(q_buf.iter()) {
+            let vf = clamp_zmax(prev.to_f64() + offset + f64::from(q) * scale, zmax);
+            *slot = T::from_f64_mode(vf, CROSS);
+        }
     }
 }
 
@@ -5508,6 +5908,28 @@ fn decode_partial_scatter_float<T: LercSampleExt, const CROSS: bool>(
     }
 }
 
+#[inline]
+fn decode_depth_diff_const<T: LercSampleExt, const CROSS: bool>(
+    prev_buf: &[T],
+    offset: f64,
+    int_scale_i: Option<i64>,
+    zmax: f64,
+    dst: &mut [T],
+) {
+    if can_use_int_fast(int_scale_i, offset, zmax) {
+        let off_i = offset as i64;
+        let max_i = zmax_to_i64(zmax);
+        for (slot, &prev) in dst.iter_mut().zip(prev_buf.iter()) {
+            let v = (prev.to_i64_sample() + off_i).min(max_i);
+            *slot = T::from_i64_mode(v, CROSS);
+        }
+    } else {
+        for (slot, &prev) in dst.iter_mut().zip(prev_buf.iter()) {
+            *slot = T::from_f64_mode(clamp_zmax(prev.to_f64() + offset, zmax), CROSS);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_interior_nd<T: LercSampleExt, const D: usize, const CROSS: bool>(
     hdr: &Lerc2Header,
@@ -5546,22 +5968,13 @@ fn decode_interior_nd<T: LercSampleExt, const D: usize, const CROSS: bool>(
             let offset = read_lerc2_offset(vals_dt, otype, src, pos)?;
             if is_depth_diff {
                 let (before, cur_and_after) = tile.split_at_mut(d);
-                let prev = &before[d - 1];
-                let dst = &mut cur_and_after[0];
-                if int_scale_i.is_some()
-                    && offset.is_finite()
-                    && offset.fract() == 0.0
-                    && offset.abs() <= 4_294_967_296.0
-                {
-                    let off_i = offset as i64;
-                    for k in 0..64 {
-                        dst[k] = T::from_i64_mode(prev[k].to_i64_sample() + off_i, CROSS);
-                    }
-                } else {
-                    for k in 0..64 {
-                        dst[k] = T::from_f64_mode(prev[k].to_f64() + offset, CROSS);
-                    }
-                }
+                decode_depth_diff_const::<T, CROSS>(
+                    &before[d - 1],
+                    offset,
+                    int_scale_i,
+                    depth_maxs[d],
+                    &mut cur_and_after[0],
+                );
             } else {
                 tile[d].fill(T::from_f64_mode(offset, CROSS));
             }
@@ -5579,6 +5992,7 @@ fn decode_interior_nd<T: LercSampleExt, const D: usize, const CROSS: bool>(
                     diff_buf,
                     &before[d - 1],
                     &mut cur_and_after[0],
+                    depth_maxs[d],
                 );
             } else {
                 T::read_raw_slice(&src[*pos..end], &mut tile[d]);
@@ -5591,32 +6005,15 @@ fn decode_interior_nd<T: LercSampleExt, const D: usize, const CROSS: bool>(
             *pos += used;
             if is_depth_diff {
                 let (before, cur_and_after) = tile.split_at_mut(d);
-                let prev = &before[d - 1];
-                let dst = &mut cur_and_after[0];
-                if can_use_int_fast(int_scale_i, offset, 0.0) {
-                    let scale_i = int_scale_i.expect("checked Some");
-                    let off_i = offset as i64;
-                    if scale_i == 1 {
-                        for k in 0..64 {
-                            dst[k] = T::from_i64_mode(
-                                prev[k].to_i64_sample() + off_i + i64::from(q_buf[k]),
-                                CROSS,
-                            );
-                        }
-                    } else {
-                        for k in 0..64 {
-                            dst[k] = T::from_i64_mode(
-                                prev[k].to_i64_sample() + off_i + i64::from(q_buf[k]) * scale_i,
-                                CROSS,
-                            );
-                        }
-                    }
-                } else {
-                    for k in 0..64 {
-                        let vf = offset + f64::from(q_buf[k]) * scale;
-                        dst[k] = T::from_f64_mode(prev[k].to_f64() + vf, CROSS);
-                    }
-                }
+                decode_depth_diff_quants::<T, CROSS>(
+                    &q_buf[..64],
+                    offset,
+                    scale,
+                    int_scale_i,
+                    depth_maxs[d],
+                    &before[d - 1],
+                    &mut cur_and_after[0],
+                );
             } else if !hdr.uses_no_data && can_use_int_fast(int_scale_i, offset, depth_maxs[d]) {
                 decode_tile_quants_flat_int::<T, CROSS>(
                     &q_buf[..64],
@@ -5873,10 +6270,8 @@ fn decode_tiles_typed<T: LercSampleExt, const CROSS: bool>(
                             let row_bytes = 8 * dt_sz;
                             for rr in 0..8 {
                                 let row_off = (r0 + rr) * n_cols + c0;
-                                T::read_raw_slice(
-                                    &src[p..p + row_bytes],
-                                    &mut band_out[row_off..row_off + 8],
-                                );
+                                let row_dst = &mut band_out[row_off..row_off + 8];
+                                T::read_raw_slice(&src[p..p + row_bytes], row_dst);
                                 p += row_bytes;
                             }
                             pos = end;
@@ -5964,22 +6359,13 @@ fn decode_tiles_typed<T: LercSampleExt, const CROSS: bool>(
                 } else if mode == 3 {
                     let offset = read_lerc2_offset(vals_dt, otype, src, &mut pos)?;
                     if is_depth_diff {
-                        if int_scale_i.is_some()
-                            && offset.is_finite()
-                            && offset.fract() == 0.0
-                            && offset.abs() <= 4_294_967_296.0
-                        {
-                            let off_i = offset as i64;
-                            for k in 0..n_blk_valid {
-                                dst_slice[k] =
-                                    T::from_i64_mode(prev_buf[k].to_i64_sample() + off_i, CROSS);
-                            }
-                        } else {
-                            for k in 0..n_blk_valid {
-                                dst_slice[k] =
-                                    T::from_f64_mode(prev_buf[k].to_f64() + offset, CROSS);
-                            }
-                        }
+                        decode_depth_diff_const::<T, CROSS>(
+                            &prev_buf[..n_blk_valid],
+                            offset,
+                            int_scale_i,
+                            zmax,
+                            dst_slice,
+                        );
                     } else {
                         dst_slice.fill(T::from_f64_mode(offset, CROSS));
                     }
@@ -5997,6 +6383,7 @@ fn decode_tiles_typed<T: LercSampleExt, const CROSS: bool>(
                             diff_buf,
                             &prev_buf[..n_blk_valid],
                             dst_slice,
+                            zmax,
                         );
                     } else {
                         T::read_raw_slice(&src[pos..end], dst_slice);
@@ -6009,32 +6396,15 @@ fn decode_tiles_typed<T: LercSampleExt, const CROSS: bool>(
                         bitstuff_decode_into(&src[pos..], flavor, &mut q_buf[..n_blk_valid])?;
                     pos += used;
                     if is_depth_diff {
-                        if can_use_int_fast(int_scale_i, offset, 0.0) {
-                            let scale_i = int_scale_i.expect("checked Some");
-                            let off_i = offset as i64;
-                            if scale_i == 1 {
-                                for k in 0..n_blk_valid {
-                                    dst_slice[k] = T::from_i64_mode(
-                                        prev_buf[k].to_i64_sample() + off_i + i64::from(q_buf[k]),
-                                        CROSS,
-                                    );
-                                }
-                            } else {
-                                for k in 0..n_blk_valid {
-                                    dst_slice[k] = T::from_i64_mode(
-                                        prev_buf[k].to_i64_sample()
-                                            + off_i
-                                            + i64::from(q_buf[k]) * scale_i,
-                                        CROSS,
-                                    );
-                                }
-                            }
-                        } else {
-                            for k in 0..n_blk_valid {
-                                let vf = offset + f64::from(q_buf[k]) * scale;
-                                dst_slice[k] = T::from_f64_mode(prev_buf[k].to_f64() + vf, CROSS);
-                            }
-                        }
+                        decode_depth_diff_quants::<T, CROSS>(
+                            &q_buf[..n_blk_valid],
+                            offset,
+                            scale,
+                            int_scale_i,
+                            zmax,
+                            &prev_buf[..n_blk_valid],
+                            dst_slice,
+                        );
                     } else if !hdr.uses_no_data && can_use_int_fast(int_scale_i, offset, zmax) {
                         decode_tile_quants_flat_int::<T, CROSS>(
                             &q_buf[..n_blk_valid],
@@ -6163,8 +6533,12 @@ fn decode_bitplane_planes(dt_sz: usize, total: usize, src: &[u8]) -> Result<(u8,
 
         // Esri v6 BitPlane byte-delta flags `0..=5`: `flg` iterated prefix sums.
         for k in (1..=usize::from(flg)).rev() {
-            for i in k..plane.len() {
-                plane[i] = plane[i].wrapping_add(plane[i - 1]);
+            if k < plane.len() {
+                let mut acc = plane[k - 1];
+                for byte in &mut plane[k..] {
+                    acc = acc.wrapping_add(*byte);
+                    *byte = acc;
+                }
             }
         }
         planes.push(plane);
@@ -6183,15 +6557,20 @@ fn decode_bitplane_f32_into(
     let total = n_cols * n_rows * n_depth;
     let (pred, planes) = decode_bitplane_planes(4, total, src)?;
     let (rows, cols) = bitplane_grid_dims(n_cols, n_rows, n_depth);
-    let p0 = &planes[0];
-    let p1 = &planes[1];
-    let p2 = &planes[2];
-    let p3 = &planes[3];
+    let p0 = &planes[0][..total];
+    let p1 = &planes[1][..total];
+    let p2 = &planes[2][..total];
+    let p3 = &planes[3][..total];
 
     if pred == 0 {
-        for idx in 0..total {
-            let enc_u = u32::from_le_bytes([p0[idx], p1[idx], p2[idx], p3[idx]]);
-            out[idx] = f32::from_bits(inv_rot_top9_f32(enc_u));
+        for (((dst, &b0), &b1), (&b2, &b3)) in out[..total]
+            .iter_mut()
+            .zip(p0.iter())
+            .zip(p1.iter())
+            .zip(p2.iter().zip(p3.iter()))
+        {
+            let enc_u = u32::from_le_bytes([b0, b1, b2, b3]);
+            *dst = f32::from_bits(inv_rot_top9_f32(enc_u));
         }
         return Ok(());
     }
@@ -6199,11 +6578,15 @@ fn decode_bitplane_f32_into(
     let mut prev_row = vec![0u32; cols];
     for r in 0..rows {
         let row_off = r * cols;
+        let r0 = &p0[row_off..row_off + cols];
+        let r1 = &p1[row_off..row_off + cols];
+        let r2 = &p2[row_off..row_off + cols];
+        let r3 = &p3[row_off..row_off + cols];
+        let dst_row = &mut out[row_off..row_off + cols];
         let mut left = 0u32;
         let mut above_left = 0u32;
-        for (c, above_slot) in prev_row.iter_mut().enumerate() {
-            let idx = row_off + c;
-            let enc_u = u32::from_le_bytes([p0[idx], p1[idx], p2[idx], p3[idx]]);
+        for (c, (above_slot, dst)) in prev_row.iter_mut().zip(dst_row.iter_mut()).enumerate() {
+            let enc_u = u32::from_le_bytes([r0[c], r1[c], r2[c], r3[c]]);
             let above = *above_slot;
             let raw_u = if pred == 1 {
                 if c == 0 {
@@ -6226,7 +6609,7 @@ fn decode_bitplane_f32_into(
             above_left = above;
             *above_slot = raw_u;
             left = raw_u;
-            out[idx] = f32::from_bits(inv_rot_top9_f32(raw_u));
+            *dst = f32::from_bits(inv_rot_top9_f32(raw_u));
         }
     }
     Ok(())
@@ -6308,13 +6691,25 @@ mod lerc2_cov_tests {
         );
         assert!(f32::try_quantize_le_1(&[1.0], &mut [0], 0.0).is_none());
         assert!(f32::try_compute_depth_diff(&[1.0], &[1.0], &mut [0]).is_none());
-        assert!(!f32::try_read_depth_diff_int_raw(
-            &[],
-            &mut [0],
+        assert!(!f32::try_fast_int_nd_minmax(
             &[0.0],
-            &mut [0.0],
-            false,
+            2,
+            &mut [0.0; 2],
+            &mut [0.0; 2],
+            &mut 0.0,
+            &mut 0.0,
         ));
+        let mut dd_f32 = [0.0f32; 1];
+        f32::decode_depth_diff_raw_impl(
+            DataType::Byte,
+            &[2u8],
+            &mut [0],
+            &[1.0],
+            &mut dd_f32,
+            10.0,
+            false,
+        );
+        assert_eq!(dd_f32[0].to_bits(), 3.0f32.to_bits());
         assert!(
             !f32::decode_huffman_8bit(
                 &[],
@@ -6331,5 +6726,137 @@ mod lerc2_cov_tests {
         );
         assert!(!u8::try_decode_bitplane(&[], 1, 1, 1, &mut [0u8]).unwrap());
         assert!(Lerc2Header::patch_size_and_checksum(CodecVersion::Lerc1, &mut [0u8; 4]).is_err());
+        assert_eq!(f64_trunc_c_i32(1e30), i32::MIN);
+        assert_eq!(f64_trunc_c_u32(1e30), 0);
+
+        let mut tmp_out = Vec::new();
+        assert!(!encode_one_block_budget(
+            &[1000i32; 4],
+            1000.0,
+            1000.0,
+            0,
+            1.0,
+            BitStuffFlavor::V3Plus,
+            &mut [0; 4],
+            Some(2),
+            &mut tmp_out,
+        ));
+        assert!(!encode_one_block_budget(
+            &[1.0f64, 1.4],
+            1.0,
+            1.4,
+            0,
+            1.0,
+            BitStuffFlavor::V3Plus,
+            &mut [0; 2],
+            Some(2),
+            &mut tmp_out,
+        ));
+        let max_qf_edge = f64::from(1u32 << 31) - 0.4;
+        assert!(encode_one_block_budget(
+            &[0.0f64, max_qf_edge],
+            0.0,
+            max_qf_edge,
+            0,
+            1.0,
+            BitStuffFlavor::V3Plus,
+            &mut [0; 2],
+            None,
+            &mut tmp_out,
+        ));
+        assert!(!encode_one_block_budget(
+            &[0i32, 100_000, 200_000, 300_000],
+            0.0,
+            300_000.0,
+            0,
+            1.0,
+            BitStuffFlavor::V3Plus,
+            &mut [0; 4],
+            Some(4),
+            &mut tmp_out,
+        ));
+        let mut wide_u32 = [0u16; 256];
+        wide_u32[0] = 1;
+        assert!(encode_one_block_budget(
+            &wide_u32,
+            0.0,
+            1.0,
+            0,
+            1.0,
+            BitStuffFlavor::V3Plus,
+            &mut [0; 256],
+            None,
+            &mut tmp_out,
+        ));
+        let h4 = Lerc2Header {
+            version: CodecVersion::Lerc2V6,
+            checksum: 0,
+            n_rows: 8,
+            n_cols: 8,
+            n_depth: 1,
+            num_valid_pixel: 64,
+            micro_block_size: 4,
+            blob_size: 0,
+            data_type: DataType::Byte,
+            n_remaining_bands: 0,
+            uses_no_data: false,
+            is_int: false,
+            max_z_error: 0.0,
+            z_min: 0.0,
+            z_max: 0.0,
+            no_data_val: 0.0,
+            no_data_val_orig: 0.0,
+            num_bytes_mask: 0,
+            mask_offset: 0,
+        };
+        assert!(can_8bit_tiles_beat_huffman(
+            &[0u8; 64], None, 8, 8, 1, &h4, 1
+        ));
+        assert!(!encode_one_block_budget(
+            &[0i32; 4],
+            0.0,
+            0.0,
+            0,
+            1.0,
+            BitStuffFlavor::V3Plus,
+            &mut [0; 4],
+            Some(1),
+            &mut tmp_out,
+        ));
+        assert!(encode_one_block_budget(
+            &[1i8, 1],
+            1.0,
+            1.4,
+            0,
+            1.0,
+            BitStuffFlavor::V3Plus,
+            &mut [0; 2],
+            Some(10),
+            &mut tmp_out,
+        ));
+        assert!(!encode_one_block_budget(
+            &[1i8, 1],
+            1.0,
+            1.4,
+            0,
+            1.0,
+            BitStuffFlavor::V3Plus,
+            &mut [0; 2],
+            Some(2),
+            &mut tmp_out,
+        ));
+        fill_bitplane_f32_chunk(&mut [], &mut [], &[], 0, 0, 0, 0);
+        fill_bitplane_f64_chunk(&mut [], &mut [], &[], 0, 0, 0, 0);
+        let mut dd_u8 = [0u8; 4];
+        decode_depth_diff_raw::<u8, false>(
+            DataType::Byte,
+            &[2u8; 4],
+            &mut [0; 4],
+            &[10u8; 4],
+            &mut dd_u8,
+            255.0,
+        );
+        assert_eq!(dd_u8, [12u8; 4]);
+        assert!(compute_depth_diff_checked(&[u32::MAX], &[0u32], &mut [0i32; 1]).is_none());
     }
 }

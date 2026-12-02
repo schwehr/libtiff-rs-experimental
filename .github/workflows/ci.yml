@@ -26,18 +26,32 @@ jobs:
       - name: Install LLVM 21 & C reference libs
         run: |
           sudo apt-get update
-          sudo apt-get install -y ca-certificates curl gnupg pkg-config libtiff-dev libgeotiff-dev python3-coverage
+          sudo apt-get install -y ca-certificates curl gnupg pkg-config libtiff-dev libgeotiff-dev gdal-bin imagemagick python3-pil python3-coverage
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm-archive.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm-21.list
           sudo apt-get update && sudo apt-get install -y clang-21 llvm-21
       - name: Format, Clippy, Licenses, Python & Rust >99% Coverage
         env:
           COVERAGE_FILE: /tmp/libtiff_rs_py.coverage
+          LIBTIFF_REQUIRE_STAGED_GEOTIFF: "1"
         run: |
           rustc --version | grep -F "1.95.0"
           cargo fmt --check
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace --offline
+          cargo clippy --offline --no-deps -p c-variadic-abi --features c-abi-probes --all-targets -- -D warnings
+          cargo check --manifest-path fuzz/Cargo.toml --offline --bins
+          cargo clippy --manifest-path fuzz/Cargo.toml --offline --bins -- -D warnings
+          cargo test --workspace --exclude diff-harness --offline
+          cargo test --offline -p c-variadic-abi --features c-abi-probes
+          cargo build --release --offline -p libtiff-cabi -p libgeotiff-cabi
+          mkdir -p target/release/soname
+          ln -sf ../libtiff.so target/release/soname/libtiff.so
+          ln -sf libtiff.so target/release/soname/libtiff.so.6
+          ln -sf ../libgeotiff.so target/release/soname/libgeotiff.so
+          ln -sf libgeotiff.so target/release/soname/libgeotiff.so.5
+          python3 scripts/check_abi_symbols.py target/release/soname/libtiff.so.6 crates/libtiff-cabi/libtiff.map
+          python3 scripts/check_abi_symbols.py target/release/soname/libgeotiff.so.5 crates/libgeotiff-cabi/libgeotiff.map
+          cargo test -p diff-harness --offline
           python3 -m coverage run --branch --source=scripts --omit='scripts/tests/*' -m unittest discover -s scripts/tests -v
           python3 -m coverage report --show-missing --fail-under=99.01
           python3 scripts/check_licenses.py
@@ -86,12 +100,16 @@ jobs:
         run: |
           docker build -f docker/${{ matrix.distro }}/Dockerfile -t libtiff-rs-${{ matrix.distro }} .
           docker run --rm libtiff-rs-${{ matrix.distro }} sh -c '
-            set -euo pipefail
+            set -eu; (set -o pipefail) 2>/dev/null && set -o pipefail
             rustc --version | grep -F "1.95.0"
-            RUSTFLAGS="${{ matrix.rustflags }}" cargo test --workspace --offline --target "${{ matrix.target }}"
+            RUSTFLAGS="${{ matrix.rustflags }}" cargo test --workspace --exclude diff-harness --offline --target "${{ matrix.target }}"
+            RUSTFLAGS="${{ matrix.rustflags }}" cargo test -p diff-harness --test oracle_tests --test geotiff_suite --offline --target "${{ matrix.target }}"
+            RUSTFLAGS="${{ matrix.rustflags }}" cargo test -p c-variadic-abi --features c-abi-probes --offline --target "${{ matrix.target }}"
+            cargo check --manifest-path fuzz/Cargo.toml --offline --bins
+
             LIBTIFF_REAL_CC=clang LIBTIFF_VERSION_SCRIPT=/src/include/c_tests/variadic_abi.map \
               RUSTFLAGS="${{ matrix.rustflags }} -C linker=/src/scripts/versioned_cc.sh" \
-              cargo build -p c-variadic-abi --offline --target "${{ matrix.target }}"
+              cargo build -p c-variadic-abi --features c-abi-probes --offline --target "${{ matrix.target }}"
             SO_PATH="target/${{ matrix.target }}/debug/libc_variadic_abi.so"
             python3 scripts/check_abi_symbols.py "${SO_PATH}" include/c_tests/variadic_abi.map
             make -C include/c_tests CC=clang LIB_DIR="/src/target/${{ matrix.target }}/debug" OUT_DIR=/tmp/c_tests_dyn run
@@ -99,6 +117,45 @@ jobs:
             test -f "${STATIC_A}"
             clang -std=c11 -Wall -Wextra -Werror include/c_tests/variadic_abi_test.c "${STATIC_A}" -lpthread -ldl -lm -o /tmp/vtest_static
             /tmp/vtest_static
+
+            LIBTIFF_REAL_CC=clang RUSTFLAGS="${{ matrix.rustflags }}" \
+              cargo build --release -p libtiff-cabi --offline --target "${{ matrix.target }}"
+            LIBTIFF_SO="target/${{ matrix.target }}/release/libtiff.so"
+            LIBTIFF_A="target/${{ matrix.target }}/release/libtiff.a"
+            python3 scripts/check_abi_symbols.py "${LIBTIFF_SO}" crates/libtiff-cabi/libtiff.map
+            test -z "$(nm --defined-only "${LIBTIFF_A}" | grep "libtiff_rs_.*_probe" || true)"
+
+            mkdir -p /tmp/pc_stage/lib /tmp/pc_stage/lib/pkgconfig
+            cp "${LIBTIFF_A}" /tmp/pc_stage/lib/libtiff.a
+            sed -e "s|@prefix@|/tmp/pc_stage|g" \
+                -e "s|@exec_prefix@|/tmp/pc_stage|g" \
+                -e "s|@libdir@|/tmp/pc_stage/lib|g" \
+                -e "s|@includedir@|/src/include/tiff|g" \
+                crates/libtiff-cabi/libtiff-4.pc.in > /tmp/pc_stage/lib/pkgconfig/libtiff-4.pc
+            PKG_CONFIG_PATH=/tmp/pc_stage/lib/pkgconfig pkg-config --validate libtiff-4
+            printf "#include <string.h>\n#include \"tiffio.h\"\nint main(void){TIFF *t=TIFFOpen(\"/tmp/pc_smoke.tif\",\"w\");if(t){TIFFSetField(t,TIFFTAG_IMAGEWIDTH,1u);TIFFClose(t);}return strstr(TIFFGetVersion(),\"4.7.2\")==NULL;}\n" > /tmp/pc_smoke.c
+            clang -std=c11 -Wall -Wextra -Werror /tmp/pc_smoke.c \
+              $(PKG_CONFIG_PATH=/tmp/pc_stage/lib/pkgconfig pkg-config --cflags --static --libs libtiff-4) \
+              -o /tmp/pc_smoke
+            /tmp/pc_smoke
+
+            LIBTIFF_REAL_CC=clang RUSTFLAGS="${{ matrix.rustflags }}" \
+              cargo build --release -p libgeotiff-cabi --offline --target "${{ matrix.target }}"
+            LIBGEOTIFF_SO="target/${{ matrix.target }}/release/libgeotiff.so"
+            LIBGEOTIFF_A="target/${{ matrix.target }}/release/libgeotiff.a"
+            python3 scripts/check_abi_symbols.py "${LIBGEOTIFF_SO}" crates/libgeotiff-cabi/libgeotiff.map
+            test -z "$(nm --defined-only "${LIBGEOTIFF_A}" | grep -E "lib(geo)?tiff_rs_.*_probe" || true)"
+            cp "${LIBGEOTIFF_A}" /tmp/pc_stage/lib/libgeotiff.a
+            sed -e "s|@CMAKE_INSTALL_PREFIX@|/tmp/pc_stage|g" \
+                -e "s|@CMAKE_INSTALL_FULL_LIBDIR@|/tmp/pc_stage/lib|g" \
+                -e "s|@CMAKE_INSTALL_FULL_INCLUDEDIR@|/src/include/geotiff|g" \
+                crates/libgeotiff-cabi/libgeotiff.pc.in > /tmp/pc_stage/lib/pkgconfig/libgeotiff.pc
+            PKG_CONFIG_PATH=/tmp/pc_stage/lib/pkgconfig pkg-config --validate libgeotiff
+            printf "#include <stdio.h>\n#include \"xtiffio.h\"\n#include \"geotiff.h\"\n#include \"geokeys.h\"\nint main(void){TIFF *t=XTIFFOpen(\"/tmp/pc_geotiff_smoke.tif\",\"w\");if(!t)return 1;if(!TIFFSetField(t,TIFFTAG_IMAGEWIDTH,4u)||!TIFFSetField(t,TIFFTAG_IMAGELENGTH,4u)||!TIFFSetField(t,TIFFTAG_BITSPERSAMPLE,8u)||!TIFFSetField(t,TIFFTAG_SAMPLESPERPIXEL,1u)||!TIFFSetField(t,TIFFTAG_PHOTOMETRIC,PHOTOMETRIC_MINISBLACK)||!TIFFSetField(t,TIFFTAG_ROWSPERSTRIP,4u)){XTIFFClose(t);return 2;}GTIF *g=GTIFNew(t);if(!g){XTIFFClose(t);return 3;}if(!GTIFKeySet(g,GTModelTypeGeoKey,TYPE_SHORT,1,1)||!GTIFKeySet(g,ProjectedCRSGeoKey,TYPE_SHORT,1,32610)||!GTIFWriteKeys(g)){GTIFFree(g);XTIFFClose(t);return 4;}unsigned char px[16]={0};if(TIFFWriteEncodedStrip(t,0,px,(tmsize_t)sizeof(px))!=(tmsize_t)sizeof(px)){GTIFFree(g);XTIFFClose(t);return 5;}GTIFFree(g);XTIFFClose(t);t=XTIFFOpen(\"/tmp/pc_geotiff_smoke.tif\",\"r\");if(!t)return 6;g=GTIFNew(t);if(!g){XTIFFClose(t);return 7;}unsigned short pcs=0;int ok=GTIFKeyGetSHORT(g,ProjectedCRSGeoKey,&pcs,0,1);GTIFFree(g);XTIFFClose(t);return(ok==1&&pcs==32610)?0:8;}\n" > /tmp/pc_geotiff_smoke.c
+            clang -std=c11 -Wall -Wextra -Werror /tmp/pc_geotiff_smoke.c \
+              $(PKG_CONFIG_PATH=/tmp/pc_stage/lib/pkgconfig pkg-config --cflags --static --libs libgeotiff) \
+              -o /tmp/pc_geotiff_smoke
+            /tmp/pc_geotiff_smoke
           '
 
   windows-11-and-2011:
@@ -121,13 +178,21 @@ jobs:
         with:
           toolchain: "1.95.0"
           targets: ${{ matrix.target }}
-      - name: Build & Test Dynamic CRT + C Variadic ABI (${{ matrix.target }})
+      - name: Build & Test Dynamic CRT + libtiff-cabi + C Variadic ABI (${{ matrix.target }})
+        shell: bash
         env:
           RUSTFLAGS: "-C target-feature=-crt-static"
           LIBTIFF_ORACLE_OPTIONAL: "1"
         run: |
-          cargo build -p c-variadic-abi --workspace --offline --target ${{ matrix.target }}
-          cargo test --workspace --offline --target ${{ matrix.target }}
+          cargo build -p c-variadic-abi --features c-abi-probes --offline --target ${{ matrix.target }}
+          cargo build --release -p libtiff-cabi --offline --target ${{ matrix.target }}
+          test -f target/${{ matrix.target }}/release/tiff.dll
+          cargo build --release -p libgeotiff-cabi --offline --target ${{ matrix.target }}
+          test -f target/${{ matrix.target }}/release/geotiff.dll
+          cargo test --workspace --exclude diff-harness --offline --target ${{ matrix.target }}
+          cargo test -p diff-harness --test oracle_tests --test geotiff_suite --offline --target ${{ matrix.target }}
+          cargo test -p c-variadic-abi --features c-abi-probes --offline --target ${{ matrix.target }}
+          cargo check --manifest-path fuzz/Cargo.toml --offline --bins
 
   windows-2011-nt61-smoke:
     name: Windows 2011 (NT 6.1 / x86_64-win7-windows-msvc) Import Check
@@ -139,10 +204,14 @@ jobs:
         with:
           toolchain: nightly-2026-10-15
           components: rust-src
-      - name: Build x86_64-win7-windows-msvc cdylib & verify NT 6.1 imports
+      - name: Build x86_64-win7-windows-msvc cdylibs & verify NT 6.1 imports
         run: |
-          cargo build -p c-variadic-abi --target x86_64-win7-windows-msvc -Zbuild-std=std,panic_unwind
+          cargo build -p c-variadic-abi --features c-abi-probes --target x86_64-win7-windows-msvc -Zbuild-std=std,panic_unwind
+          cargo build -p libtiff-cabi --target x86_64-win7-windows-msvc -Zbuild-std=std,panic_unwind
+          cargo build -p libgeotiff-cabi --target x86_64-win7-windows-msvc -Zbuild-std=std,panic_unwind
           python scripts/check_win2011_imports.py target/x86_64-win7-windows-msvc/debug/c_variadic_abi.dll
+          python scripts/check_win2011_imports.py target/x86_64-win7-windows-msvc/debug/tiff.dll
+          python scripts/check_win2011_imports.py target/x86_64-win7-windows-msvc/debug/geotiff.dll
 
   macos-universal2:
     name: Recent macOS (${{ matrix.target }}) & Universal2
@@ -171,18 +240,33 @@ jobs:
           brew install libtiff libgeotiff
       - name: Build, Test & Verify Universal2 + @rpath + C ABI
         env:
-          RUSTFLAGS: "-C link-arg=-Wl,-install_name,@rpath/libc_variadic_abi.dylib"
           DYLD_FALLBACK_LIBRARY_PATH: "/opt/homebrew/lib:/usr/local/lib"
           LIBTIFF_ORACLE_OPTIONAL: ${{ matrix.oracle_optional }}
         run: |
-          cargo test --workspace --offline --target ${{ matrix.target }}
+          cargo test --workspace --exclude diff-harness --offline --target ${{ matrix.target }}
+          cargo test -p diff-harness --test oracle_tests --test geotiff_suite --offline --target ${{ matrix.target }}
+          cargo test -p c-variadic-abi --features c-abi-probes --offline --target ${{ matrix.target }}
+          cargo check --manifest-path fuzz/Cargo.toml --offline --bins
+
+          RUSTFLAGS="-C link-arg=-Wl,-install_name,@rpath/libc_variadic_abi.dylib" \
+            cargo build -p c-variadic-abi --features c-abi-probes --offline --target ${{ matrix.target }}
           clang -arch ${{ matrix.clang_arch }} -std=c11 -Wall -Wextra -Werror \
             include/c_tests/variadic_abi_test.c \
             -Ltarget/${{ matrix.target }}/debug -lc_variadic_abi \
             -Wl,-rpath,"$(pwd)/target/${{ matrix.target }}/debug" -lm -o /tmp/vtest
           ${{ matrix.run_prefix }} /tmp/vtest
+
+          cargo build --release -p libtiff-cabi --offline --target ${{ matrix.target }}
+          otool -D target/${{ matrix.target }}/release/libtiff.dylib | grep -F "@rpath/libtiff.6.dylib"
+          otool -L target/${{ matrix.target }}/release/libtiff.dylib
+
+          cargo build --release -p libgeotiff-cabi --offline --target ${{ matrix.target }}
+          otool -D target/${{ matrix.target }}/release/libgeotiff.dylib | grep -F "@rpath/libgeotiff.5.dylib"
+          otool -L target/${{ matrix.target }}/release/libgeotiff.dylib
+
           if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
-            cargo build -p c-variadic-abi --offline --target x86_64-apple-darwin
+            RUSTFLAGS="-C link-arg=-Wl,-install_name,@rpath/libc_variadic_abi.dylib" \
+              cargo build -p c-variadic-abi --features c-abi-probes --offline --target x86_64-apple-darwin
             lipo -create \
               target/aarch64-apple-darwin/debug/libc_variadic_abi.dylib \
               target/x86_64-apple-darwin/debug/libc_variadic_abi.dylib \
@@ -190,6 +274,10 @@ jobs:
             lipo -info /tmp/libc_variadic_abi_universal.dylib
             otool -D /tmp/libc_variadic_abi_universal.dylib | grep -F "@rpath/libc_variadic_abi.dylib"
             otool -L /tmp/libc_variadic_abi_universal.dylib
+
+            cargo build --release -p libtiff-cabi --offline --target x86_64-apple-darwin
+            cargo build --release -p libgeotiff-cabi --offline --target x86_64-apple-darwin
+            bash scripts/package_macos_universal2.sh --profile release --with-geotiff
           fi
 
   release-perf-gate:

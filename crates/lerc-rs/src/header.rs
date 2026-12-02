@@ -3,8 +3,10 @@
 
 //! LERC1 (`CntZImage`) and LERC2 (`Lerc2`) header parsing, serialization, checksums, and blob info.
 
-use crate::bitstuffer::rle_decompress_mask;
-use crate::error::{DEFAULT_MAX_ALLOC_BYTES, LercError, Result, checked_alloc_bytes};
+use crate::bitstuffer::rle_decode_bytes;
+use crate::error::{
+    DEFAULT_MAX_ALLOC_BYTES, LercError, Result, checked_alloc_bytes, reserve_exact_or_limit,
+};
 use crate::lerc1;
 
 /// Magic header prefix for legacy LERC1 (`CntZImage`) streams.
@@ -764,10 +766,11 @@ impl Lerc2Header {
     }
 }
 
-/// Inspect a LERC1 or (single/multi-band) LERC2 blob without decoding all raster pixels.
-pub fn parse_blob_info(blob: &[u8]) -> Result<BlobInfo> {
+/// Inspect a LERC1 or (single/multi-band) LERC2 blob without decoding all raster pixels,
+/// enforcing `max_alloc_bytes` on any temporary LERC1 inspection allocations.
+pub fn parse_blob_info_with_limit(blob: &[u8], max_alloc_bytes: usize) -> Result<BlobInfo> {
     if blob.len() >= LERC1_MAGIC.len() && &blob[..10] == LERC1_MAGIC {
-        return lerc1::inspect_blob(blob, DEFAULT_MAX_ALLOC_BYTES);
+        return lerc1::inspect_blob(blob, max_alloc_bytes);
     }
     if blob.len() < LERC2_MAGIC.len() || &blob[..6] != LERC2_MAGIC {
         return Err(LercError::InvalidHeader(
@@ -856,6 +859,11 @@ pub fn parse_blob_info(blob: &[u8]) -> Result<BlobInfo> {
     })
 }
 
+/// Inspect a LERC1 or (single/multi-band) LERC2 blob without decoding all raster pixels.
+pub fn parse_blob_info(blob: &[u8]) -> Result<BlobInfo> {
+    parse_blob_info_with_limit(blob, DEFAULT_MAX_ALLOC_BYTES)
+}
+
 #[inline]
 fn sample_bytes_as_f64(b: &[u8], dt: DataType) -> f64 {
     match dt {
@@ -870,17 +878,88 @@ fn sample_bytes_as_f64(b: &[u8], dt: DataType) -> f64 {
     }
 }
 
-/// Extract per-depth, per-band `[min, max]` ranges without decoding full pixel arrays.
-pub fn get_data_ranges(blob: &[u8], n_depth: usize, n_bands: usize) -> Result<DataRanges> {
+fn validate_data_range_band(
+    band_slice: &[u8],
+    band_idx: usize,
+    n_depth: usize,
+    prev_valid: &mut usize,
+    ranges_bytes: usize,
+    max_alloc_bytes: usize,
+) -> Result<usize> {
+    let hdr = Lerc2Header::parse(band_slice, false)?;
+    let n_px = hdr.n_rows * hdr.n_cols;
+    let n_valid = if band_idx > 0
+        && hdr.num_bytes_mask == 0
+        && hdr.num_valid_pixel > 0
+        && hdr.num_valid_pixel < n_px
+    {
+        if hdr.num_valid_pixel != *prev_valid {
+            return Err(LercError::InvalidHeader(
+                "shared-mask band num_valid_pixel disagrees with preceding band",
+            ));
+        }
+        *prev_valid
+    } else {
+        hdr.num_valid_pixel
+    };
+    *prev_valid = hdr.num_valid_pixel;
+
+    if hdr.num_bytes_mask > 0 {
+        let packed_len = n_px.div_ceil(8);
+        let mask_limit = max_alloc_bytes - ranges_bytes;
+        if packed_len > mask_limit {
+            return Err(LercError::AllocationLimit {
+                requested: ranges_bytes.saturating_add(packed_len),
+                limit: max_alloc_bytes,
+            });
+        }
+        let _packed = rle_decode_bytes(
+            &band_slice[hdr.mask_offset..hdr.mask_offset + hdr.num_bytes_mask],
+            packed_len,
+            mask_limit,
+        )?;
+    }
+
+    if n_valid > 0 && hdr.version >= CodecVersion::Lerc2V4 && !same_f64(hdr.z_min, hdr.z_max) {
+        let dt_sz = hdr.data_type.byte_size();
+        let depth_arr_bytes = n_depth.saturating_mul(dt_sz);
+        let zmin_off = hdr.mask_offset + hdr.num_bytes_mask;
+        let zmax_off = zmin_off.saturating_add(depth_arr_bytes);
+        let zmax_end = zmax_off.saturating_add(depth_arr_bytes);
+        if zmax_end > hdr.blob_size {
+            return Err(LercError::Truncated("per-depth zMin/zMax truncated"));
+        }
+        for d in 0..n_depth {
+            let mn = sample_bytes_as_f64(&band_slice[zmin_off + d * dt_sz..], hdr.data_type);
+            let mx = sample_bytes_as_f64(&band_slice[zmax_off + d * dt_sz..], hdr.data_type);
+            if mn.is_nan() || mx.is_nan() || mn > mx {
+                return Err(LercError::InvalidHeader(
+                    "invalid per-depth zMin/zMax range",
+                ));
+            }
+        }
+    }
+
+    Ok(hdr.blob_size)
+}
+
+/// Extract per-depth, per-band `[min, max]` ranges without decoding full pixel arrays,
+/// enforcing `max_alloc_bytes` across `mins`, `maxs`, and any packed RLE mask buffer.
+pub fn get_data_ranges_with_limit(
+    blob: &[u8],
+    n_depth: usize,
+    n_bands: usize,
+    max_alloc_bytes: usize,
+) -> Result<DataRanges> {
     if n_depth == 0 || n_bands == 0 {
         return Err(LercError::WrongParam("n_depth and n_bands must be >= 1"));
     }
     let total = n_depth
         .checked_mul(n_bands)
         .ok_or(LercError::Overflow("n_depth * n_bands"))?;
-    let _ = checked_alloc_bytes(total, 16, DEFAULT_MAX_ALLOC_BYTES)?;
+    let ranges_bytes = checked_alloc_bytes(total, 16, max_alloc_bytes)?;
 
-    let info = parse_blob_info(blob)?;
+    let info = parse_blob_info_with_limit(blob, max_alloc_bytes.saturating_sub(ranges_bytes))?;
     if info.n_depth != n_depth || info.n_bands != n_bands {
         return Err(LercError::WrongParam(
             "n_depth or n_bands does not match LERC blob header",
@@ -891,47 +970,49 @@ pub fn get_data_ranges(blob: &[u8], n_depth: usize, n_bands: usize) -> Result<Da
     }
 
     if info.version == 0 {
-        return Ok(DataRanges {
-            mins: vec![info.z_min],
-            maxs: vec![info.z_max],
-        });
+        let mut mins = Vec::new();
+        let mut maxs = Vec::new();
+        reserve_exact_or_limit(&mut mins, 1, ranges_bytes, max_alloc_bytes)?;
+        reserve_exact_or_limit(&mut maxs, 1, ranges_bytes, max_alloc_bytes)?;
+        mins.push(info.z_min);
+        maxs.push(info.z_max);
+        return Ok(DataRanges { mins, maxs });
     }
 
-    let mut mins = Vec::with_capacity(total);
-    let mut maxs = Vec::with_capacity(total);
+    let mut val_off = 0usize;
+    let mut val_prev_valid = 0usize;
+    for band_idx in 0..n_bands {
+        val_off += validate_data_range_band(
+            &blob[val_off..],
+            band_idx,
+            n_depth,
+            &mut val_prev_valid,
+            ranges_bytes,
+            max_alloc_bytes,
+        )?;
+    }
+
+    let mut mins = Vec::new();
+    let mut maxs = Vec::new();
+    reserve_exact_or_limit(&mut mins, total, ranges_bytes, max_alloc_bytes)?;
+    reserve_exact_or_limit(&mut maxs, total, ranges_bytes, max_alloc_bytes)?;
     let mut off = 0usize;
     let mut prev_valid = 0usize;
 
     for band_idx in 0..n_bands {
         let band_slice = &blob[off..];
         let hdr = Lerc2Header::parse(band_slice, false)?;
-        let n_px = hdr
-            .n_rows
-            .checked_mul(hdr.n_cols)
-            .ok_or(LercError::Overflow("n_rows * n_cols"))?;
+        let n_px = hdr.n_rows * hdr.n_cols;
         let n_valid = if band_idx > 0
             && hdr.num_bytes_mask == 0
             && hdr.num_valid_pixel > 0
             && hdr.num_valid_pixel < n_px
         {
-            if hdr.num_valid_pixel != prev_valid {
-                return Err(LercError::InvalidHeader(
-                    "shared-mask band num_valid_pixel disagrees with preceding band",
-                ));
-            }
             prev_valid
         } else {
             hdr.num_valid_pixel
         };
         prev_valid = hdr.num_valid_pixel;
-
-        if hdr.num_bytes_mask > 0 {
-            let _ = rle_decompress_mask(
-                &band_slice[hdr.mask_offset..hdr.mask_offset + hdr.num_bytes_mask],
-                n_px,
-                DEFAULT_MAX_ALLOC_BYTES,
-            )?;
-        }
 
         if n_valid == 0 {
             mins.resize(mins.len() + n_depth, 0.0);
@@ -941,30 +1022,11 @@ pub fn get_data_ranges(blob: &[u8], n_depth: usize, n_bands: usize) -> Result<Da
             maxs.resize(maxs.len() + n_depth, hdr.z_max);
         } else {
             let dt_sz = hdr.data_type.byte_size();
-            let depth_arr_bytes = n_depth
-                .checked_mul(dt_sz)
-                .ok_or(LercError::Overflow("n_depth * sizeof(T)"))?;
-            let zmin_off = hdr
-                .mask_offset
-                .checked_add(hdr.num_bytes_mask)
-                .ok_or(LercError::Overflow("zmin offset"))?;
-            let zmax_off = zmin_off
-                .checked_add(depth_arr_bytes)
-                .ok_or(LercError::Overflow("zmax offset"))?;
-            let zmax_end = zmax_off
-                .checked_add(depth_arr_bytes)
-                .ok_or(LercError::Overflow("zmax end"))?;
-            if zmax_end > hdr.blob_size {
-                return Err(LercError::Truncated("per-depth zMin/zMax truncated"));
-            }
+            let zmin_off = hdr.mask_offset + hdr.num_bytes_mask;
+            let zmax_off = zmin_off + n_depth * dt_sz;
             for d in 0..n_depth {
                 let mn = sample_bytes_as_f64(&band_slice[zmin_off + d * dt_sz..], hdr.data_type);
                 let mx = sample_bytes_as_f64(&band_slice[zmax_off + d * dt_sz..], hdr.data_type);
-                if mn.is_nan() || mx.is_nan() || mn > mx {
-                    return Err(LercError::InvalidHeader(
-                        "invalid per-depth zMin/zMax range",
-                    ));
-                }
                 mins.push(mn);
                 maxs.push(mx);
             }
@@ -973,4 +1035,9 @@ pub fn get_data_ranges(blob: &[u8], n_depth: usize, n_bands: usize) -> Result<Da
     }
 
     Ok(DataRanges { mins, maxs })
+}
+
+/// Extract per-depth, per-band `[min, max]` ranges without decoding full pixel arrays.
+pub fn get_data_ranges(blob: &[u8], n_depth: usize, n_bands: usize) -> Result<DataRanges> {
+    get_data_ranges_with_limit(blob, n_depth, n_bands, DEFAULT_MAX_ALLOC_BYTES)
 }

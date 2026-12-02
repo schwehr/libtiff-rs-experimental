@@ -58,7 +58,7 @@ impl Drop for TempFileGuard {
 }
 
 struct TiffOracle {
-    _lib: DynLibrary,
+    lib: DynLibrary,
     open: unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_void,
     close: unsafe extern "C" fn(*mut c_void),
     set_field: unsafe extern "C" fn(*mut c_void, u32, ...) -> c_int,
@@ -109,7 +109,7 @@ impl TiffOracle {
                 strip_size: core::mem::transmute_copy(&ss_ptr),
                 raw_strip_size: core::mem::transmute_copy(&rss_ptr),
                 is_codec_configured: core::mem::transmute_copy(&icc_ptr),
-                _lib: lib,
+                lib,
             }
         };
 
@@ -710,5 +710,203 @@ fn verify_bug_codec_002_libjbig_abort_27b() {
             Some(6),
             "expected libjbig abort() SIGABRT (6) on 27-byte reproducer, status={status:?}"
         );
+    }
+}
+
+struct HandlerGuard {
+    set_err: Option<*mut c_void>,
+    prev_err: Option<*mut c_void>,
+    set_warn: Option<*mut c_void>,
+    prev_warn: Option<*mut c_void>,
+}
+
+impl Drop for HandlerGuard {
+    fn drop(&mut self) {
+        // SAFETY: Any non-None function pointer comes from resolving `TIFFSetErrorHandler` / `TIFFSetWarningHandler` on the live `libtiff.so.6` library and restores the previously returned handler pointer.
+        unsafe {
+            if let (Some(p), Some(prev)) = (self.set_err, self.prev_err) {
+                let f: unsafe extern "C" fn(*mut c_void) -> *mut c_void =
+                    core::mem::transmute_copy(&p);
+                f(prev);
+            }
+            if let (Some(p), Some(prev)) = (self.set_warn, self.prev_warn) {
+                let f: unsafe extern "C" fn(*mut c_void) -> *mut c_void =
+                    core::mem::transmute_copy(&p);
+                f(prev);
+            }
+        }
+    }
+}
+
+#[test]
+fn oracle_round3_conformance_markers_newlen_and_corrupt_fuzz() {
+    let Some(oracle) = TiffOracle::open_optional() else {
+        return;
+    };
+
+    // Silence libtiff stderr during negative/fuzz conformance tests.
+    let set_err_ptr = oracle.lib.resolve_raw("TIFFSetErrorHandler").ok();
+    let set_warn_ptr = oracle.lib.resolve_raw("TIFFSetWarningHandler").ok();
+    // SAFETY: `TIFFSetErrorHandler` and `TIFFSetWarningHandler` accept a nullable handler pointer and return the previous handler pointer under `libtiff`'s C ABI.
+    let (prev_err, prev_warn) = unsafe {
+        (
+            set_err_ptr.map(|p| {
+                let f: unsafe extern "C" fn(*mut c_void) -> *mut c_void =
+                    core::mem::transmute_copy(&p);
+                f(core::ptr::null_mut())
+            }),
+            set_warn_ptr.map(|p| {
+                let f: unsafe extern "C" fn(*mut c_void) -> *mut c_void =
+                    core::mem::transmute_copy(&p);
+                f(core::ptr::null_mut())
+            }),
+        )
+    };
+    let _handler_guard = HandlerGuard {
+        set_err: set_err_ptr,
+        prev_err,
+        set_warn: set_warn_ptr,
+        prev_warn,
+    };
+
+    // 1. S1-T04-CONF-R3-002: Repeated NEWLEN (last wins) matches libtiff.so.6
+    let w = 48u32;
+    let h = 16u32;
+    let data = lcg_image(w, h, 777, 110);
+    let plane = BitPlane::from_raw(w, h, data.clone()).unwrap();
+    let mut cfg = EncodeConfig::t85(w, h, 8, true, false);
+    let mut bie_nl = encode_bie(&[plane], &cfg).unwrap();
+    bie_nl[8..12].copy_from_slice(&40u32.to_be_bytes());
+    bie_nl[19] |= options::VLENGTH;
+    // Emit NEWLEN=24 followed by NEWLEN=16 before final SDNORM (last wins: yd = 16)
+    bie_nl.splice(
+        bie_nl.len() - 2..bie_nl.len() - 2,
+        [
+            marker::ESC,
+            marker::NEWLEN,
+            0,
+            0,
+            0,
+            24,
+            marker::ESC,
+            marker::NEWLEN,
+            0,
+            0,
+            0,
+            16,
+        ],
+    );
+    let rev_nl: Vec<u8> = bie_nl.iter().map(|b| b.reverse_bits()).collect();
+    let c_nl = oracle
+        .decode_raw_strip(&rev_nl, w, h, PHOTOMETRIC_MINISBLACK)
+        .expect("libtiff accepts repeated NEWLEN");
+    let r_nl = decode_t85_strip(&bie_nl, w, h).expect("jbig1-rs accepts repeated NEWLEN");
+    assert_eq!(r_nl, c_nl);
+    assert_eq!(r_nl, data);
+    let _ = &mut cfg;
+
+    // 2. S1-T04-CONF-R3-001: Mid-PSCD floating ATMOVE / COMMENT / NEWLEN rejected by both libtiff & jbig1-rs
+    let base = encode_t85_strip(&data, w, h, true, false).unwrap();
+    let mid = 20 + (base.len() - 22) / 2;
+    for seg in [
+        vec![marker::ESC, marker::ATMOVE, 0, 0, 0, 2, 3, 0],
+        vec![marker::ESC, marker::COMMENT, 0, 0, 0, 2, b'o', b'k'],
+        vec![marker::ESC, marker::NEWLEN, 0, 0, 0, 16],
+        vec![marker::ESC, marker::ABORT],
+        vec![marker::ESC, marker::RESERVE],
+    ] {
+        let mut s = base.clone();
+        if seg[1] == marker::NEWLEN {
+            s[8..12].copy_from_slice(&32u32.to_be_bytes());
+            s[19] |= options::VLENGTH;
+        }
+        s.splice(mid..mid, seg);
+        let s_rev: Vec<u8> = s.iter().map(|b| b.reverse_bits()).collect();
+        assert!(
+            oracle
+                .decode_raw_strip(&s_rev, w, h, PHOTOMETRIC_MINISBLACK)
+                .is_none()
+        );
+        assert!(decode_t85_strip(&s, w, h).is_err());
+    }
+
+    // 3. Corrupted BIE black-box differential regression across 300 mutations (0 C_err_R_ok, 0 pixel mismatches)
+    let seeds = [
+        (32u32, 16u32, 16u32, false, false, 90u8),
+        (48, 24, 8, true, false, 128),
+        (45, 29, 7, true, true, 60),
+    ];
+    let encoded: Vec<(u32, u32, Vec<u8>)> = seeds
+        .iter()
+        .map(|&(sw, sh, l0, tpbon, lrltwo, thresh)| {
+            let img = lcg_image(sw, sh, u64::from(sw) * 19 + u64::from(sh), thresh);
+            let pl = BitPlane::from_raw(sw, sh, img).unwrap();
+            (
+                sw,
+                sh,
+                encode_bie(&[pl], &EncodeConfig::t85(sw, sh, l0, tpbon, lrltwo)).unwrap(),
+            )
+        })
+        .collect();
+
+    let mut rng = 0x5EED_CAFE_1234_5678u64;
+    let next_u64 = |state: &mut u64| -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    };
+    let next_idx = |state: &mut u64, len: usize| -> usize {
+        usize::try_from(next_u64(state) % u64::try_from(len).unwrap()).unwrap()
+    };
+
+    for i in 0..300usize {
+        let (sw, sh, ref orig) = encoded[i % encoded.len()];
+        let mut mut_bie = orig.clone();
+        let body_len = mut_bie.len() - 20;
+        match i % 7 {
+            0 => {
+                let idx = 20 + next_idx(&mut rng, body_len);
+                mut_bie[idx] ^= 1u8 << (next_u64(&mut rng) % 8);
+            }
+            1 => {
+                let idx = 20 + next_idx(&mut rng, body_len);
+                mut_bie[idx] = (next_u64(&mut rng) & 0xFF) as u8;
+            }
+            2 => {
+                let idx = 20 + next_idx(&mut rng, body_len);
+                mut_bie.insert(idx, (next_u64(&mut rng) & 0xFF) as u8);
+            }
+            3 => {
+                let idx = 20 + next_idx(&mut rng, body_len);
+                mut_bie.remove(idx);
+            }
+            4 => {
+                let cut = 1 + next_idx(&mut rng, mut_bie.len() - 1);
+                mut_bie.truncate(cut);
+            }
+            5 => {
+                let idx = 20 + next_idx(&mut rng, body_len);
+                mut_bie.splice(idx..idx, [marker::ESC, marker::ATMOVE, 0, 0, 0, 1, 3, 0]);
+            }
+            _ => {
+                for pos in 20..mut_bie.len() - 1 {
+                    if mut_bie[pos] == marker::ESC && mut_bie[pos + 1] == marker::SDNORM {
+                        mut_bie[pos + 1] = marker::SDRST;
+                        break;
+                    }
+                }
+            }
+        }
+        let rev: Vec<u8> = mut_bie.iter().map(|b| b.reverse_bits()).collect();
+        let c_res = oracle.decode_raw_strip(&rev, sw, sh, PHOTOMETRIC_MINISBLACK);
+        let r_res = decode_t85_strip(&mut_bie, sw, sh);
+        match (c_res, r_res) {
+            (Some(cv), Ok(rv)) => assert_eq!(cv, rv, "corrupt fuzz case #{i} pixel mismatch"),
+            (None, Ok(_)) => {
+                panic!("corrupt fuzz case #{i}: libtiff rejected but jbig1-rs accepted")
+            }
+            _ => {}
+        }
     }
 }

@@ -317,6 +317,27 @@ impl BitPlane {
     }
 }
 
+#[inline]
+fn get_in_reset_bounds(
+    plane: &BitPlane,
+    x: usize,
+    dx: isize,
+    y: usize,
+    dy: isize,
+    y_reset: usize,
+) -> usize {
+    let Some(px) = x.checked_add_signed(dx) else {
+        return 0;
+    };
+    let Some(py) = y.checked_add_signed(dy) else {
+        return 0;
+    };
+    if py < y_reset || px >= plane.width as usize || py >= plane.height as usize {
+        return 0;
+    }
+    usize::from(plane.get_in_bounds(px, py))
+}
+
 /// Compute the 10-bit context for lowest-resolution 3-line template (`LRLTWO = 0`, T.82 Fig. 14).
 ///
 /// Fixed 9 pixels: `y - 2` (`x - 1..=x + 1`, bits 9..=7),
@@ -327,18 +348,7 @@ impl BitPlane {
 #[inline]
 #[must_use]
 pub fn context_3line(plane: &BitPlane, x: usize, y: usize, y_reset: usize, at: AtOffset) -> usize {
-    let xi = x.cast_signed();
-    let yi = y.cast_signed();
-    let yr = y_reset.cast_signed();
-
-    let g = |dx: isize, dy: isize| -> usize {
-        let py = yi + dy;
-        if py < yr {
-            0
-        } else {
-            usize::from(plane.get(xi + dx, py))
-        }
-    };
+    let g = |dx: isize, dy: isize| -> usize { get_in_reset_bounds(plane, x, dx, y, dy, y_reset) };
 
     let at_val = g(isize::from(at.tx), -isize::from(at.ty));
     (g(-1, -2) << 9)
@@ -361,18 +371,7 @@ pub fn context_3line(plane: &BitPlane, x: usize, y: usize, y_reset: usize, at: A
 #[inline]
 #[must_use]
 pub fn context_2line(plane: &BitPlane, x: usize, y: usize, y_reset: usize, at: AtOffset) -> usize {
-    let xi = x.cast_signed();
-    let yi = y.cast_signed();
-    let yr = y_reset.cast_signed();
-
-    let g = |dx: isize, dy: isize| -> usize {
-        let py = yi + dy;
-        if py < yr {
-            0
-        } else {
-            usize::from(plane.get(xi + dx, py))
-        }
-    };
+    let g = |dx: isize, dy: isize| -> usize { get_in_reset_bounds(plane, x, dx, y, dy, y_reset) };
 
     let at_val = g(isize::from(at.tx), -isize::from(at.ty));
     (g(-3, -1) << 9)
@@ -424,29 +423,26 @@ pub(crate) fn context_differential_in_stripe(
     low_stripe_end: isize,
     at: AtOffset,
 ) -> usize {
-    let xi = x.cast_signed();
-    let yi = y.cast_signed();
-    let yr = y_reset.cast_signed();
     let phase = ((y & 1) << 1) | (x & 1);
+    let gh = |dx: isize, dy: isize| -> usize { get_in_reset_bounds(high, x, dx, y, dy, y_reset) };
 
-    let gh = |dx: isize, dy: isize| -> usize {
-        let py = yi + dy;
-        if py < yr {
-            0
-        } else {
-            usize::from(high.get(xi + dx, py))
-        }
-    };
-
-    let lx = (x >> 1).cast_signed();
-    let ly = (y >> 1).cast_signed();
+    let lx = x >> 1;
+    let ly = y >> 1;
+    let low_end = low_stripe_end.max(0).cast_unsigned();
     let gl = |dx: isize, dy: isize| -> usize {
-        let py = if dy > 0 && low_stripe_end > 0 {
-            (ly + dy).min(low_stripe_end - 1)
-        } else {
-            ly + dy
+        let Some(px) = lx.checked_add_signed(dx) else {
+            return 0;
         };
-        usize::from(low.get(lx + dx, py))
+        let raw_py = ly.saturating_add_signed(dy);
+        let py = if dy > 0 && low_end > 0 {
+            raw_py.min(low_end - 1)
+        } else {
+            raw_py
+        };
+        if px >= low.width as usize || py >= low.height as usize {
+            return 0;
+        }
+        usize::from(low.get_in_bounds(px, py))
     };
 
     let lo_dx = if phase & 1 == 0 { -1 } else { 0 };
@@ -732,35 +728,29 @@ impl DpTable {
         y: usize,
         y_reset: usize,
     ) -> Option<u8> {
-        let lx = (x >> 1).cast_signed();
-        let ly = (y >> 1).cast_signed();
-        let yr = y_reset.cast_signed();
-        let gl = |dx: isize, dy: isize| -> usize { usize::from(low.get(lx + dx, ly + dy)) };
-        let gh = |hx: isize, hy: isize| -> usize {
-            if hy < yr {
-                0
-            } else {
-                usize::from(high.get(hx, hy))
-            }
-        };
+        let lx = x >> 1;
+        let ly = y >> 1;
+        let gl = |dx: isize, dy: isize| -> usize { get_in_reset_bounds(low, lx, dx, ly, dy, 0) };
+        let hx = x & !1;
+        let hy = y & !1;
+        let gh =
+            |dx: isize, dy: isize| -> usize { get_in_reset_bounds(high, hx, dx, hy, dy, y_reset) };
         let low4 = (gl(0, 0) << 3) | (gl(-1, 0) << 2) | (gl(0, -1) << 1) | gl(-1, -1);
-        let hx = lx * 2;
-        let hy = ly * 2;
         let phase = ((y & 1) << 1) | (x & 1);
-        let a = gh(hx - 1, hy - 1);
-        let b = gh(hx, hy - 1);
-        let c = gh(hx + 1, hy - 1);
-        let d = gh(hx - 1, hy);
+        let a = gh(-1, -1);
+        let b = gh(0, -1);
+        let c = gh(1, -1);
+        let d = gh(-1, 0);
         let val = match phase {
             0 => self.phase0[(d << 7) | (c << 6) | (b << 5) | (a << 4) | low4],
             1 => {
-                let e = gh(hx, hy);
+                let e = gh(0, 0);
                 self.phase1[(e << 8) | (d << 7) | (c << 6) | (b << 5) | (a << 4) | low4]
             }
             2 => {
-                let e = gh(hx, hy);
-                let f = gh(hx + 1, hy);
-                let g = gh(hx - 1, hy + 1);
+                let e = gh(0, 0);
+                let f = gh(1, 0);
+                let g = gh(-1, 1);
                 let idx = (g << 10)
                     | (f << 9)
                     | (e << 8)
@@ -772,10 +762,10 @@ impl DpTable {
                 self.phase2.get(idx).copied().unwrap_or(2)
             }
             _ => {
-                let e = gh(hx, hy);
-                let f = gh(hx + 1, hy);
-                let g = gh(hx - 1, hy + 1);
-                let h = gh(hx, hy + 1);
+                let e = gh(0, 0);
+                let f = gh(1, 0);
+                let g = gh(-1, 1);
+                let h = gh(0, 1);
                 let idx = (h << 11)
                     | (g << 10)
                     | (f << 9)
@@ -811,12 +801,16 @@ pub(crate) fn low_3x3_is_uniform_in_stripe(
     let center = low.get(lx, ly);
     for dy in -1..=1 {
         let py = if dy > 0 && low_stripe_end > 0 {
-            (ly + 1).min(low_stripe_end - 1)
+            ly.checked_add(1).map(|y_val| y_val.min(low_stripe_end - 1))
         } else {
-            ly + dy
+            ly.checked_add(dy)
         };
         for dx in -1..=1 {
-            if low.get(lx + dx, py) != center {
+            let val = match (lx.checked_add(dx), py) {
+                (Some(px), Some(y_coord)) => low.get(px, y_coord),
+                _ => 0,
+            };
+            if val != center {
                 return None;
             }
         }

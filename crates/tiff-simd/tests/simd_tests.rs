@@ -1360,3 +1360,382 @@ fn test_dispatch_fast_and_pclmul_checksum_parity() {
     let c64_chained = crc64_ecma182(crc64_ecma182(0, &payload[..split]), &payload[split..]);
     assert_eq!(c64_chained, crc64_ecma182(0, &payload));
 }
+
+#[test]
+#[allow(unsafe_code)]
+fn test_read_only_mmap_bounds_and_lifecycle() {
+    use std::io::Write;
+    use tiff_simd::mmap::ReadOnlyMmap;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ReadOnlyMmap>();
+
+    let mut path = std::env::temp_dir();
+    path.push(format!(
+        "tiff_simd_mmap_test_{}_{:?}.bin",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let payload: Vec<u8> = (0..1027usize)
+        .map(|i| ((i * 37 + 11) & 0xFF) as u8)
+        .collect();
+    {
+        let mut f = std::fs::File::create(&path).expect("create temp file");
+        f.write_all(&payload).expect("write temp file");
+    }
+    let file = std::fs::File::open(&path).expect("open temp file");
+
+    // SAFETY: `file` is read-only and never truncated or mutated while tests run.
+    unsafe {
+        assert!(ReadOnlyMmap::from_file(&file, 0).is_none());
+        assert!(ReadOnlyMmap::from_file(&file, (isize::MAX as u64).saturating_add(1)).is_none());
+        assert!(ReadOnlyMmap::from_file(&file, u64::MAX).is_none());
+        assert!(ReadOnlyMmap::from_file(&file, (payload.len() as u64) + 1).is_none());
+    }
+
+    // SAFETY: `file` is read-only, non-empty, `payload.len() <= file.metadata().len()`, and
+    // stays untouched for the lifetime of `mmap`.
+    let mmap =
+        unsafe { ReadOnlyMmap::from_file(&file, payload.len() as u64) }.expect("mmap temp file");
+    assert_eq!(mmap.as_slice(), payload.as_slice());
+    let dbg = format!("{mmap:?}");
+    assert!(dbg.contains("ReadOnlyMmap"));
+    drop(mmap);
+    drop(file);
+    let _ = std::fs::remove_file(&path);
+
+    // Non-mappable file descriptor (directory or pipe) cleanly returns None on Unix.
+    #[cfg(unix)]
+    {
+        let dir = std::fs::File::open(std::env::temp_dir()).expect("open temp dir");
+        // SAFETY: directory descriptor; OS/metadata check rejects mapping.
+        assert!(unsafe { ReadOnlyMmap::from_file(&dir, 64) }.is_none());
+    }
+}
+
+#[test]
+fn test_swab_bytes_unaligned_and_all_levels() {
+    use tiff_simd::swab::{
+        swab_u16_bytes, swab_u16_bytes_with_level, swab_u32_bytes, swab_u32_bytes_with_level,
+        swab_u64_bytes, swab_u64_bytes_with_level,
+    };
+
+    fn scalar_swab(buf: &mut [u8], w: usize) {
+        for chunk in buf.chunks_exact_mut(w) {
+            chunk.reverse();
+        }
+    }
+
+    let levels = [
+        SimdLevel::Scalar,
+        SimdLevel::Sse41,
+        SimdLevel::Avx2,
+        SimdLevel::Neon,
+    ];
+    let byte_lens = [
+        0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 48, 64, 65, 95, 131,
+    ];
+    for &len in &byte_lens {
+        for &offset in &[0usize, 1] {
+            let mut raw = vec![0u8; len + offset];
+            for (i, b) in raw.iter_mut().enumerate() {
+                *b = ((i * 53 + 19) & 0xFF) as u8;
+            }
+            // u16
+            let mut exp16 = raw.clone();
+            scalar_swab(&mut exp16[offset..], 2);
+            let mut def16 = raw.clone();
+            swab_u16_bytes(&mut def16[offset..]);
+            assert_eq!(def16, exp16);
+            for level in levels {
+                let mut got = raw.clone();
+                swab_u16_bytes_with_level(&mut got[offset..], level);
+                assert_eq!(got, exp16, "u16 len={len} offset={offset} level={level:?}");
+            }
+            // u32
+            let mut exp32 = raw.clone();
+            scalar_swab(&mut exp32[offset..], 4);
+            let mut def32 = raw.clone();
+            swab_u32_bytes(&mut def32[offset..]);
+            assert_eq!(def32, exp32);
+            for level in levels {
+                let mut got = raw.clone();
+                swab_u32_bytes_with_level(&mut got[offset..], level);
+                assert_eq!(got, exp32, "u32 len={len} offset={offset} level={level:?}");
+            }
+            // u64
+            let mut exp64 = raw.clone();
+            scalar_swab(&mut exp64[offset..], 8);
+            let mut def64 = raw.clone();
+            swab_u64_bytes(&mut def64[offset..]);
+            assert_eq!(def64, exp64);
+            for level in levels {
+                let mut got = raw.clone();
+                swab_u64_bytes_with_level(&mut got[offset..], level);
+                assert_eq!(got, exp64, "u64 len={len} offset={offset} level={level:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_predictor_u64_strides_byte_slices_and_fp_widths() {
+    use tiff_simd::predictor::{
+        decode_fp_predictor_with_level, decode_horizontal_u8_with_level,
+        decode_horizontal_u16_bytes_inplace_with_level, decode_horizontal_u16_bytes_with_level,
+        decode_horizontal_u16_with_level, decode_horizontal_u32_bytes_inplace_with_level,
+        decode_horizontal_u32_bytes_with_level, decode_horizontal_u32_with_level,
+        decode_horizontal_u64, decode_horizontal_u64_bytes_inplace_with_level,
+        decode_horizontal_u64_bytes_with_level, decode_horizontal_u64_with_level,
+        encode_fp_predictor_with_level, encode_horizontal_u8_with_level,
+        encode_horizontal_u16_bytes_with_level, encode_horizontal_u16_with_level,
+        encode_horizontal_u32_bytes_with_level, encode_horizontal_u32_with_level,
+        encode_horizontal_u64, encode_horizontal_u64_bytes_with_level,
+        encode_horizontal_u64_with_level,
+    };
+
+    let levels = [
+        SimdLevel::Scalar,
+        SimdLevel::Sse41,
+        SimdLevel::Avx2,
+        SimdLevel::Neon,
+    ];
+
+    // Multi-lane u8/u16/u32/u64 horizontal round-trip across strides 0..=5 (esp. 3 and 4).
+    for stride in 0..=5usize {
+        for &count in &[0usize, 1, 2, 3, 4, 7, 12, 16, 17, 36, 75, 131] {
+            let orig_u8: Vec<u8> = (0..count).map(|i| ((i * 41 + 7) & 0xFF) as u8).collect();
+            let mut ref_u8 = orig_u8.clone();
+            encode_horizontal_u8_with_level(&mut ref_u8, stride, SimdLevel::Scalar);
+            for level in levels {
+                let mut row = orig_u8.clone();
+                encode_horizontal_u8_with_level(&mut row, stride, level);
+                assert_eq!(row, ref_u8);
+                decode_horizontal_u8_with_level(&mut row, stride, level);
+                assert_eq!(row, orig_u8);
+            }
+
+            let orig_u16: Vec<u16> = (0..count)
+                .map(|i| ((i * 257 + 13) & 0xFFFF) as u16)
+                .collect();
+            let mut ref_u16 = orig_u16.clone();
+            encode_horizontal_u16_with_level(&mut ref_u16, stride, SimdLevel::Scalar);
+            for level in levels {
+                let mut row = orig_u16.clone();
+                encode_horizontal_u16_with_level(&mut row, stride, level);
+                assert_eq!(row, ref_u16);
+                decode_horizontal_u16_with_level(&mut row, stride, level);
+                assert_eq!(row, orig_u16);
+            }
+
+            let orig_u32: Vec<u32> = (0..count)
+                .map(|i| (i as u32).wrapping_mul(0x0101_0007).wrapping_add(19))
+                .collect();
+            let mut ref_u32 = orig_u32.clone();
+            encode_horizontal_u32_with_level(&mut ref_u32, stride, SimdLevel::Scalar);
+            for level in levels {
+                let mut row = orig_u32.clone();
+                encode_horizontal_u32_with_level(&mut row, stride, level);
+                assert_eq!(row, ref_u32);
+                decode_horizontal_u32_with_level(&mut row, stride, level);
+                assert_eq!(row, orig_u32);
+            }
+
+            let orig_u64: Vec<u64> = (0..count)
+                .map(|i| {
+                    (i as u64)
+                        .wrapping_mul(0x0102_0304_0506_0709)
+                        .wrapping_add(23)
+                })
+                .collect();
+            let mut def_u64 = orig_u64.clone();
+            encode_horizontal_u64(&mut def_u64, stride);
+            let mut ref_u64 = orig_u64.clone();
+            encode_horizontal_u64_with_level(&mut ref_u64, stride, SimdLevel::Scalar);
+            assert_eq!(def_u64, ref_u64);
+            decode_horizontal_u64(&mut def_u64, stride);
+            assert_eq!(def_u64, orig_u64);
+            for level in levels {
+                let mut row = orig_u64.clone();
+                encode_horizontal_u64_with_level(&mut row, stride, level);
+                assert_eq!(row, ref_u64);
+                decode_horizontal_u64_with_level(&mut row, stride, level);
+                assert_eq!(row, orig_u64);
+            }
+        }
+    }
+
+    // Byte-slice horizontal encode/decode/inplace with all (swap_src, swap_dst) flags & unaligned offsets.
+    for stride in 0..=5usize {
+        for &count in &[0usize, 1, 2, 3, 5, 9, 17, 36] {
+            for (swap_src, swap_dst) in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                // u16 bytes
+                let src16: Vec<u8> = (0..count * 2)
+                    .map(|i| ((i * 29 + 3) & 0xFF) as u8)
+                    .collect();
+                let mut exp_enc16 = vec![0u8; src16.len()];
+                encode_horizontal_u16_bytes_with_level(
+                    &src16,
+                    &mut exp_enc16,
+                    swap_src,
+                    swap_dst,
+                    stride,
+                    SimdLevel::Scalar,
+                );
+                let mut exp_dec16 = vec![0u8; src16.len()];
+                decode_horizontal_u16_bytes_with_level(
+                    &exp_enc16,
+                    &mut exp_dec16,
+                    swap_dst,
+                    swap_src,
+                    stride,
+                    SimdLevel::Scalar,
+                );
+                if stride > 0 {
+                    assert_eq!(exp_dec16, src16);
+                }
+                for level in levels {
+                    let mut enc = vec![0u8; src16.len()];
+                    encode_horizontal_u16_bytes_with_level(
+                        &src16, &mut enc, swap_src, swap_dst, stride, level,
+                    );
+                    assert_eq!(enc, exp_enc16);
+                    let mut dec = vec![0u8; src16.len()];
+                    decode_horizontal_u16_bytes_with_level(
+                        &enc, &mut dec, swap_dst, swap_src, stride, level,
+                    );
+                    assert_eq!(dec, exp_dec16);
+                    let mut inp = enc.clone();
+                    decode_horizontal_u16_bytes_inplace_with_level(
+                        &mut inp, swap_dst, swap_src, stride, level,
+                    );
+                    if stride > 0 {
+                        assert_eq!(inp, src16);
+                    }
+                }
+
+                // u32 bytes
+                let src32: Vec<u8> = (0..count * 4)
+                    .map(|i| ((i * 31 + 5) & 0xFF) as u8)
+                    .collect();
+                let mut exp_enc32 = vec![0u8; src32.len()];
+                encode_horizontal_u32_bytes_with_level(
+                    &src32,
+                    &mut exp_enc32,
+                    swap_src,
+                    swap_dst,
+                    stride,
+                    SimdLevel::Scalar,
+                );
+                let mut exp_dec32 = vec![0u8; src32.len()];
+                decode_horizontal_u32_bytes_with_level(
+                    &exp_enc32,
+                    &mut exp_dec32,
+                    swap_dst,
+                    swap_src,
+                    stride,
+                    SimdLevel::Scalar,
+                );
+                if stride > 0 {
+                    assert_eq!(exp_dec32, src32);
+                }
+                for level in levels {
+                    let mut enc = vec![0u8; src32.len()];
+                    encode_horizontal_u32_bytes_with_level(
+                        &src32, &mut enc, swap_src, swap_dst, stride, level,
+                    );
+                    assert_eq!(enc, exp_enc32);
+                    let mut dec = vec![0u8; src32.len()];
+                    decode_horizontal_u32_bytes_with_level(
+                        &enc, &mut dec, swap_dst, swap_src, stride, level,
+                    );
+                    assert_eq!(dec, exp_dec32);
+                    let mut inp = enc.clone();
+                    decode_horizontal_u32_bytes_inplace_with_level(
+                        &mut inp, swap_dst, swap_src, stride, level,
+                    );
+                    if stride > 0 {
+                        assert_eq!(inp, src32);
+                    }
+                }
+
+                // u64 bytes
+                let src64: Vec<u8> = (0..count * 8)
+                    .map(|i| ((i * 37 + 9) & 0xFF) as u8)
+                    .collect();
+                let mut exp_enc64 = vec![0u8; src64.len()];
+                encode_horizontal_u64_bytes_with_level(
+                    &src64,
+                    &mut exp_enc64,
+                    swap_src,
+                    swap_dst,
+                    stride,
+                    SimdLevel::Scalar,
+                );
+                let mut exp_dec64 = vec![0u8; src64.len()];
+                decode_horizontal_u64_bytes_with_level(
+                    &exp_enc64,
+                    &mut exp_dec64,
+                    swap_dst,
+                    swap_src,
+                    stride,
+                    SimdLevel::Scalar,
+                );
+                if stride > 0 {
+                    assert_eq!(exp_dec64, src64);
+                }
+                for level in levels {
+                    let mut enc = vec![0u8; src64.len()];
+                    encode_horizontal_u64_bytes_with_level(
+                        &src64, &mut enc, swap_src, swap_dst, stride, level,
+                    );
+                    assert_eq!(enc, exp_enc64);
+                    let mut dec = vec![0u8; src64.len()];
+                    decode_horizontal_u64_bytes_with_level(
+                        &enc, &mut dec, swap_dst, swap_src, stride, level,
+                    );
+                    assert_eq!(dec, exp_dec64);
+                    let mut inp = enc.clone();
+                    decode_horizontal_u64_bytes_inplace_with_level(
+                        &mut inp, swap_dst, swap_src, stride, level,
+                    );
+                    if stride > 0 {
+                        assert_eq!(inp, src64);
+                    }
+                }
+            }
+        }
+    }
+
+    // FP predictor widths 2 (fp16), 3 (fp24), 4 (f32), 5 (generic), 8 (f64) with LE/BE.
+    for &bps in &[2usize, 3, 4, 5, 8] {
+        for &count in &[1usize, 7, 16, 35] {
+            for &host_le in &[true, false] {
+                let orig: Vec<u8> = (0..count * bps)
+                    .map(|i| ((i * 43 + 17) & 0xFF) as u8)
+                    .collect();
+                let mut exp_enc = vec![0u8; orig.len()];
+                encode_fp_predictor_with_level(
+                    &orig,
+                    &mut exp_enc,
+                    bps,
+                    3,
+                    host_le,
+                    SimdLevel::Scalar,
+                )
+                .expect("fp encode scalar");
+                for level in levels {
+                    let mut enc = vec![0u8; orig.len()];
+                    encode_fp_predictor_with_level(&orig, &mut enc, bps, 3, host_le, level)
+                        .expect("fp encode");
+                    assert_eq!(enc, exp_enc);
+                    let mut dec = vec![0u8; orig.len()];
+                    decode_fp_predictor_with_level(&mut enc, &mut dec, bps, 3, host_le, level)
+                        .expect("fp decode");
+                    assert_eq!(dec, orig);
+                }
+            }
+        }
+    }
+}

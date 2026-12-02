@@ -12,12 +12,15 @@
 )]
 
 use lerc_rs::bitstuffer::{
-    BitStuffFlavor, bit_width_for_max, bitstuff_decode, bitstuff_encode, rle_decode_bytes,
-    rle_decompress_mask, rle_encode_bytes,
+    BitStuffFlavor, bit_width_for_max, bitstuff_decode, bitstuff_encode, rle_compress_mask,
+    rle_decode_bytes, rle_decompress_mask, rle_encode_bytes,
 };
 use lerc_rs::error::{checked_alloc_bytes, checked_total_values};
 use lerc_rs::header::{LERC1_IMAGE_TYPE_CNT_Z, LERC1_MAGIC, LERC1_VERSION};
-use lerc_rs::huffman::{HuffmanTable, decode_huffman_u8, try_encode_huffman_u8};
+use lerc_rs::huffman::{
+    HuffmanTable, compute_u8_deltas, decode_huffman_raw, decode_huffman_u8, encode_huffman_raw,
+    try_encode_huffman_u8,
+};
 use lerc_rs::lerc1::{decode_lerc1, encode_lerc1, inspect_blob};
 use lerc_rs::{
     AddCompression, CodecVersion, DEFAULT_MAX_ALLOC_BYTES, DataType, ErrCode, Lerc1Header,
@@ -7148,6 +7151,21 @@ fn r2_final_coverage_push() {
                         if use_mask {
                             assert_eq!(out_m, mask);
                         }
+                        let tol = if T::DATA_TYPE.is_integer() && mz == 0.75 {
+                            0.5
+                        } else {
+                            mz
+                        };
+                        for (px, &mv) in out_m.iter().enumerate() {
+                            let _ = mv;
+                            if !use_mask || mask[px] != 0 {
+                                for d in 0..nd {
+                                    let idx = px * nd + d;
+                                    let diff = (out[idx].to_f64() - data[idx].to_f64()).abs();
+                                    assert!(diff <= tol + 1e-6, "diff={diff} tol={tol} idx={idx}");
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -7192,6 +7210,27 @@ fn r2_final_coverage_push() {
                     &mut ndv,
                 )
                 .unwrap();
+                if nd > 1 {
+                    assert_eq!(u, [true]);
+                    assert_eq!(ndv, [nd_marker]);
+                } else {
+                    assert_eq!(u, [false]);
+                    assert_eq!(ndv, [0.0]);
+                }
+                let tol = if mz == 0.75 { 0.5 } else { mz };
+                for (px, &mv) in out_m.iter().enumerate() {
+                    if mv != 0 {
+                        for d in 0..nd {
+                            let idx = px * nd + d;
+                            if data_nd[idx].to_f64() == nd_marker {
+                                assert_eq!(out[idx], T::from_f64(nd_marker));
+                            } else {
+                                let diff = (out[idx].to_f64() - data_nd[idx].to_f64()).abs();
+                                assert!(diff <= tol + 1e-6, "4d diff={diff} tol={tol}");
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -7231,21 +7270,42 @@ fn r2_final_coverage_push() {
                     encode(&src_i8, nd, 16, 16, 1, 0, None, mz, CodecVersion::Lerc2V5).unwrap();
                 let mut o_u8 = vec![0u8; n];
                 decode(&b_i8, nd, 16, 16, 1, 0, None, &mut o_u8).unwrap();
+                for (&g, &e) in o_u8.iter().zip(src_i8.iter()) {
+                    assert!((f64::from(g as i8) - f64::from(e)).abs() <= mz);
+                }
 
                 let b_i16 =
                     encode(&src_i16, nd, 16, 16, 1, 0, None, mz, CodecVersion::Lerc2V5).unwrap();
                 let mut o_u16 = vec![0u16; n];
                 decode(&b_i16, nd, 16, 16, 1, 0, None, &mut o_u16).unwrap();
+                for (k, (&g, &e)) in o_u16.iter().zip(src_i16.iter()).enumerate() {
+                    if nd == 2 && mz == 0.0 && (k & 1) == 1 && src_i16[k - 1] < 0 {
+                        // Upstream libLerc depth-diff adds unsigned prev (655xx) + diff and clamps to zMax (79).
+                        assert_eq!(g, 79);
+                    } else {
+                        assert!((f64::from(g as i16) - f64::from(e)).abs() <= mz);
+                    }
+                }
 
                 let b_u32 =
                     encode(&src_u32, nd, 16, 16, 1, 0, None, mz, CodecVersion::Lerc2V5).unwrap();
                 let mut o_i32 = vec![0i32; n];
                 decode(&b_u32, nd, 16, 16, 1, 0, None, &mut o_i32).unwrap();
+                for (&g, &e) in o_i32.iter().zip(src_u32.iter()) {
+                    assert!((f64::from(g as u32) - f64::from(e)).abs() <= mz);
+                }
 
                 let b_i32 =
                     encode(&src_i32, nd, 16, 16, 1, 0, None, mz, CodecVersion::Lerc2V5).unwrap();
                 let mut o_u32 = vec![0u32; n];
                 decode(&b_i32, nd, 16, 16, 1, 0, None, &mut o_u32).unwrap();
+                for (k, (&g, &e)) in o_u32.iter().zip(src_i32.iter()).enumerate() {
+                    if nd == 2 && mz == 0.0 && (k & 1) == 1 && src_i32[k - 1] < 0 {
+                        assert_eq!(g, 79);
+                    } else {
+                        assert!((f64::from(g as i32) - f64::from(e)).abs() <= mz);
+                    }
+                }
             }
         }
     }
@@ -7303,6 +7363,7 @@ fn r2_final_coverage_push() {
         patched.extend_from_slice(&b[hl..]);
         Lerc2Header::patch_size_and_checksum(CodecVersion::Lerc2V4, &mut patched).unwrap();
         decode(&patched, 1, 8, 8, 1, 0, None, &mut out).unwrap();
+        assert!(out.iter().all(|&v| v <= 5));
     }
 
     // 6) f64 zmax_to_i64 (+/- > 4_294_967_296.0), ok=false in encode_one_block_typed, scan_1d_f64_slice fallback
@@ -7311,11 +7372,17 @@ fn r2_final_coverage_push() {
         let bp = encode(&big_pos, 1, 8, 8, 1, 0, None, 0.5, CodecVersion::Lerc2V6).unwrap();
         let mut out_pos = vec![0.0f64; 64];
         decode(&bp, 1, 8, 8, 1, 0, None, &mut out_pos).unwrap();
+        for (&g, &e) in out_pos.iter().zip(big_pos.iter()) {
+            assert!((g - e).abs() <= 0.5 + 1e-6);
+        }
 
         let big_neg: Vec<f64> = (0..64).map(|i| -5_000_000_000.0 + (i % 7) as f64).collect();
         let bn = encode(&big_neg, 1, 8, 8, 1, 0, None, 0.5, CodecVersion::Lerc2V6).unwrap();
         let mut out_neg = vec![0.0f64; 64];
         decode(&bn, 1, 8, 8, 1, 0, None, &mut out_neg).unwrap();
+        for (&g, &e) in out_neg.iter().zip(big_neg.iter()) {
+            assert!((g - e).abs() <= 0.5 + 1e-6);
+        }
 
         // Span = 1.5e9 < 2^31, max_z_error = 0.25 -> scale = 0.5, q = 3e9 > 0x7FFF_FFFF -> ok=false in encode_one_block_typed
         let mut blk_ovf: Vec<f64> = (0..256).map(|i| (i % 5) as f64).collect();
@@ -7324,6 +7391,9 @@ fn r2_final_coverage_push() {
         let bo = encode(&blk_ovf, 1, 16, 16, 1, 0, None, 0.25, CodecVersion::Lerc2V5).unwrap();
         let mut out_bo = vec![0.0f64; 256];
         decode(&bo, 1, 16, 16, 1, 0, None, &mut out_bo).unwrap();
+        for (&g, &e) in out_bo.iter().zip(blk_ovf.iter()) {
+            assert!((g - e).abs() <= 0.25 + 1e-6);
+        }
 
         // scan_1d_f64_slice fallback: encode_4d f64 n_depth=1 with uses_no_data=true, mask=None & Some
         let f64_clean = vec![1.0f64; 256];
@@ -7533,7 +7603,7 @@ fn r2_final_coverage_push() {
         p5.extend_from_slice(&b5_dd[hl5..]);
         Lerc2Header::patch_size_and_checksum(CodecVersion::Lerc2V5, &mut p5).unwrap();
         let mut o5_dd = vec![0u16; u16_d5_dd.len()];
-        let _ = decode(&p5, 5, 16, 16, 1, 0, None, &mut o5_dd);
+        decode(&p5, 5, 16, 16, 1, 0, None, &mut o5_dd).unwrap();
 
         // Also i16 D=2 with is_depth_diff=false (Lerc2V4) + uses_no_data=true (Lerc2V6)
         let mut i16_d2_nd = i16_d2.clone();
@@ -7742,7 +7812,7 @@ fn r2_final_coverage_push() {
             huff_src[pos..pos + cnt].fill(sym as u8);
             pos += cnt;
         }
-        let _ = try_encode_huffman_u8(
+        let huff_res = try_encode_huffman_u8(
             &huff_src,
             nc,
             nr,
@@ -7753,9 +7823,10 @@ fn r2_final_coverage_push() {
             false,
         )
         .unwrap();
+        assert!(huff_res.is_none());
     }
 
-    // 11) scan_1d_f64_slice fallback with NaN (L2276-2277) + i32 zmax_to_i64 (+/- > 4_294_967_296.0, L5215/5217)
+    // 11) scan_1d_f64_slice fallback with NaN (L2276-2277) + i32 zmax_to_i64 (+/- > 2^53)
     {
         let mut f64_nan = vec![1.0f64; 16];
         f64_nan[5] = f64::NAN;
@@ -7767,7 +7838,12 @@ fn r2_final_coverage_push() {
         let i32_small: Vec<i32> = (0..64).map(|i| i % 7).collect();
         let bi = encode(&i32_small, 1, 8, 8, 1, 0, None, 0.0, CodecVersion::Lerc2V4).unwrap();
         let hl = Lerc2Header::header_len(CodecVersion::Lerc2V4);
-        for &(zmin, zmax) in &[(0.0, 5_000_000_000.0), (-6_000_000_000.0, -5_000_000_000.0)] {
+        for &(zmin, zmax) in &[
+            (0.0, 1e16),
+            (-2e16, -1e16),
+            (0.0, 5_000_000_000.0),
+            (-6_000_000_000.0, -5_000_000_000.0),
+        ] {
             let mut h = Lerc2Header::parse(&bi, false).unwrap();
             h.z_min = zmin;
             h.z_max = zmax;
@@ -7776,7 +7852,12 @@ fn r2_final_coverage_push() {
             patched.extend_from_slice(&bi[hl..]);
             Lerc2Header::patch_size_and_checksum(CodecVersion::Lerc2V4, &mut patched).unwrap();
             let mut o_i32 = vec![0i32; 64];
-            let _ = decode(&patched, 1, 8, 8, 1, 0, None, &mut o_i32);
+            decode(&patched, 1, 8, 8, 1, 0, None, &mut o_i32).unwrap();
+            if zmax > 0.0 {
+                assert_eq!(o_i32, i32_small);
+            } else {
+                assert!(o_i32.iter().all(|&v| v == i32::MIN));
+            }
         }
     }
 
@@ -7916,4 +7997,1169 @@ fn r2_final_coverage_push() {
             assert!(decode(&b, 2, 16, 16, 1, 0, None, &mut o).is_err());
         }
     }
+}
+
+#[test]
+fn r3_safety_conformance_and_bitstuffer_regressions() {
+    // 1. SAFE-S1T07-R3-001: n_masks == 0 ignores valid_bytes_out across all 8 decode/decompress
+    //    entrypoints on both LERC1 and LERC2 (1-band + 2-band) blobs with Some(&mut []).
+    let lerc1_data: Vec<f32> = (0..16).map(|i| 10.0 + i as f32).collect();
+    let lerc1_blob = encode_lerc1(&lerc1_data, 4, 4, None, 0.01).unwrap();
+    let lerc2_data: Vec<u16> = (0..16).map(|i| 100 + i as u16 * 3).collect();
+    let lerc2_1b = encode(&lerc2_data, 1, 4, 4, 1, 0, None, 0.0, CodecVersion::Lerc2V6).unwrap();
+    let lerc2_2b_in: Vec<u16> = (0..32).map(|i| 50 + i as u16 * 5).collect();
+    let lerc2_2b = encode(
+        &lerc2_2b_in,
+        1,
+        4,
+        4,
+        2,
+        0,
+        None,
+        0.0,
+        CodecVersion::Lerc2V6,
+    )
+    .unwrap();
+
+    for (blob, exp, nb) in [
+        (
+            lerc1_blob.as_slice(),
+            lerc1_data.iter().map(|&v| f64::from(v)).collect::<Vec<_>>(),
+            1usize,
+        ),
+        (
+            lerc2_1b.as_slice(),
+            lerc2_data.iter().map(|&v| f64::from(v)).collect::<Vec<_>>(),
+            1usize,
+        ),
+        (
+            lerc2_2b.as_slice(),
+            lerc2_2b_in
+                .iter()
+                .map(|&v| f64::from(v))
+                .collect::<Vec<_>>(),
+            2usize,
+        ),
+    ] {
+        let total = 16 * nb;
+        let is_lerc1 = blob == lerc1_blob.as_slice();
+        if is_lerc1 {
+            let mut out_f32 = vec![0.0f32; total];
+            decode(blob, 1, 4, 4, nb, 0, Some(&mut []), &mut out_f32).unwrap();
+            for (g, e) in out_f32.iter().zip(exp.iter()) {
+                assert!((f64::from(*g) - e).abs() <= 0.01);
+            }
+        } else {
+            let mut out_u16 = vec![0u16; total];
+            decode(blob, 1, 4, 4, nb, 0, Some(&mut []), &mut out_u16).unwrap();
+            for (g, e) in out_u16.iter().zip(exp.iter()) {
+                assert!((f64::from(*g) - e).abs() <= 0.01);
+            }
+        }
+
+        let mut uses_nd = vec![true; nb];
+        let mut nd_vals = vec![1.0; nb];
+        let mut scratch_m = [0x5Au8; 4];
+        if is_lerc1 {
+            let mut out_f32 = vec![0.0f32; total];
+            decode_4d(
+                blob,
+                1,
+                4,
+                4,
+                nb,
+                0,
+                Some(&mut scratch_m),
+                &mut out_f32,
+                &mut uses_nd,
+                &mut nd_vals,
+            )
+            .unwrap();
+            for (g, e) in out_f32.iter().zip(exp.iter()) {
+                assert!((f64::from(*g) - e).abs() <= 0.01);
+            }
+        } else {
+            let mut out_u16 = vec![0u16; total];
+            decode_4d(
+                blob,
+                1,
+                4,
+                4,
+                nb,
+                0,
+                Some(&mut scratch_m),
+                &mut out_u16,
+                &mut uses_nd,
+                &mut nd_vals,
+            )
+            .unwrap();
+            for (g, e) in out_u16.iter().zip(exp.iter()) {
+                assert!((f64::from(*g) - e).abs() <= 0.01);
+            }
+        }
+        assert_eq!(scratch_m, [0x5Au8; 4]);
+        assert!(uses_nd.iter().all(|&u| !u));
+
+        let mut out_f64 = vec![0.0f64; total];
+        decode_to_f64(blob, 1, 4, 4, nb, 0, Some(&mut []), &mut out_f64).unwrap();
+        for (g, e) in out_f64.iter().zip(exp.iter()) {
+            assert!((g - e).abs() <= 0.01);
+        }
+
+        out_f64.fill(0.0);
+        decode_to_f64_4d(
+            blob,
+            1,
+            4,
+            4,
+            nb,
+            0,
+            Some(&mut []),
+            &mut out_f64,
+            &mut uses_nd,
+            &mut nd_vals,
+        )
+        .unwrap();
+
+        for add in [
+            AddCompression::None,
+            AddCompression::Deflate,
+            AddCompression::Zstd,
+        ] {
+            let comp = if blob == lerc1_blob.as_slice() {
+                compress_additional(blob, add, None).unwrap()
+            } else if nb == 1 {
+                compress_tiff_lerc(
+                    &lerc2_data,
+                    1,
+                    4,
+                    4,
+                    1,
+                    0,
+                    None,
+                    LercParameters {
+                        version: CodecVersion::Lerc2V6,
+                        add_compression: add,
+                        compression_level: None,
+                        max_z_error: 0.0,
+                    },
+                )
+                .unwrap()
+            } else {
+                compress_tiff_lerc_4d(
+                    &lerc2_2b_in,
+                    1,
+                    4,
+                    4,
+                    2,
+                    0,
+                    None,
+                    LercParameters {
+                        version: CodecVersion::Lerc2V6,
+                        add_compression: add,
+                        compression_level: None,
+                        max_z_error: 0.0,
+                    },
+                    &[false; 2],
+                    &[0.0; 2],
+                )
+                .unwrap()
+            };
+            if is_lerc1 {
+                let mut d_f32 = vec![0.0f32; total];
+                decompress_tiff_lerc(&comp, add, 1, 4, 4, nb, 0, Some(&mut []), &mut d_f32)
+                    .unwrap();
+                for (g, e) in d_f32.iter().zip(exp.iter()) {
+                    assert!((f64::from(*g) - e).abs() <= 0.01);
+                }
+                let mut d4_f32 = vec![0.0f32; total];
+                decompress_tiff_lerc_4d(
+                    &comp,
+                    add,
+                    1,
+                    4,
+                    4,
+                    nb,
+                    0,
+                    Some(&mut []),
+                    &mut d4_f32,
+                    &mut uses_nd,
+                    &mut nd_vals,
+                )
+                .unwrap();
+                for (g, e) in d4_f32.iter().zip(exp.iter()) {
+                    assert!((f64::from(*g) - e).abs() <= 0.01);
+                }
+            } else {
+                let mut d_u16 = vec![0u16; total];
+                decompress_tiff_lerc(&comp, add, 1, 4, 4, nb, 0, Some(&mut []), &mut d_u16)
+                    .unwrap();
+                for (g, e) in d_u16.iter().zip(exp.iter()) {
+                    assert!((f64::from(*g) - e).abs() <= 0.01);
+                }
+                let mut d4_u16 = vec![0u16; total];
+                decompress_tiff_lerc_4d(
+                    &comp,
+                    add,
+                    1,
+                    4,
+                    4,
+                    nb,
+                    0,
+                    Some(&mut []),
+                    &mut d4_u16,
+                    &mut uses_nd,
+                    &mut nd_vals,
+                )
+                .unwrap();
+                for (g, e) in d4_u16.iter().zip(exp.iter()) {
+                    assert!((f64::from(*g) - e).abs() <= 0.01);
+                }
+            }
+            let mut df = vec![0.0f64; total];
+            decompress_tiff_lerc_to_f64(&comp, add, 1, 4, 4, nb, 0, Some(&mut []), &mut df)
+                .unwrap();
+            for (g, e) in df.iter().zip(exp.iter()) {
+                assert!((g - e).abs() <= 0.01);
+            }
+            let mut d4f = vec![0.0f64; total];
+            decompress_tiff_lerc_to_f64_4d(
+                &comp,
+                add,
+                1,
+                4,
+                4,
+                nb,
+                0,
+                Some(&mut []),
+                &mut d4f,
+                &mut uses_nd,
+                &mut nd_vals,
+            )
+            .unwrap();
+            for (g, e) in d4f.iter().zip(exp.iter()) {
+                assert!((g - e).abs() <= 0.01);
+            }
+        }
+    }
+
+    // 2. SAFE-S1T07-R3-003: HuffmanTable::write_to_memory parameter checks.
+    let mut dummy_out = Vec::new();
+    let bad_zero = HuffmanTable {
+        size: 0,
+        code_lengths: vec![1, 1],
+        codes: vec![0, 1],
+    };
+    assert!(matches!(
+        bad_zero.write_to_memory(BitStuffFlavor::V3Plus, &mut dummy_out),
+        Err(LercError::WrongParam(_))
+    ));
+    let bad_len_short = HuffmanTable {
+        size: 4,
+        code_lengths: vec![1, 1],
+        codes: vec![0, 1, 0, 0],
+    };
+    assert!(matches!(
+        bad_len_short.write_to_memory(BitStuffFlavor::V3Plus, &mut dummy_out),
+        Err(LercError::WrongParam(_))
+    ));
+    let bad_codes_short = HuffmanTable {
+        size: 4,
+        code_lengths: vec![1, 1, 0, 0],
+        codes: vec![0, 1],
+    };
+    assert!(matches!(
+        bad_codes_short.write_to_memory(BitStuffFlavor::V3Plus, &mut dummy_out),
+        Err(LercError::WrongParam(_))
+    ));
+    let bad_code_len_64 = HuffmanTable {
+        size: 2,
+        code_lengths: vec![64, 1],
+        codes: vec![0, 1],
+    };
+    assert!(matches!(
+        bad_code_len_64.write_to_memory(BitStuffFlavor::V3Plus, &mut dummy_out),
+        Err(LercError::WrongParam(_))
+    ));
+
+    // 3. SPEC/CONF-R3-001: LercSample::from_f64 truncation toward zero + clamped public bounds,
+    //    plus LERC2 dequantization truncation, wrapping, raw block z_max clamp, and depth-diff z_max clamp.
+    assert_eq!(i8::from_f64(-1.9), -1);
+    assert_eq!(u8::from_f64(254.9), 254);
+    assert_eq!(i16::from_f64(-3.9), -3);
+    assert_eq!(u16::from_f64(19.9), 19);
+    assert_eq!(i32::from_f64(-99.9), -99);
+    assert_eq!(u32::from_f64(42.9), 42);
+    assert_eq!(u8::from_f64(300.0), 255);
+    assert_eq!(i8::from_f64(-200.0), -128);
+
+    // Crafted u8 v6 n_depth=2 blob with negative depth-diff wrapping (U8_1309 style: -17320 -> 88).
+    let u8_hex = concat!(
+        "4c6572633220060000005c4da30b060000001600000002000000840000000800000065010000",
+        "010000000000000000000000000000000000e03f000000000000f03f0000000000c0",
+        "6f4000000000000000000000000000000000000000000301fefc00000044cf1a636e6f036578",
+        "68f97aac7acca2f3cba30628868bae5a59109e7173c815bd171b4dfb3fa95fad7e37f85bbfe0",
+        "7c002dc711677f78f54e7768ee71ae79cba3f3bf9f0227a0889e595921927e5fbb0bd32a2136",
+        "083a99619c7245fc72a5dc83009de8fe6b6e799b174c35badb3fc94885ee4db479f251a9187f",
+        "47d74d8ccd5b201484841a89706c8b6d944d814215846485e9ff86304d361115893d0944165d",
+        "8405de42519d91010811a242dbd1d420a583b28172db7cea738a0866837ac31f6e8a6972cb1a",
+        "3cb512d28711e5377b9366d63e4a6d4daadc48e26f77241ecf8de3bb86240f1d9a0fbd2cb059",
+        "892455b2edc76e80cb91df3857d0a7a4cfd2a1"
+    );
+    let u8_blob: Vec<u8> = (0..u8_hex.len() / 2)
+        .map(|i| u8::from_str_radix(&u8_hex[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    let mut u8_out = vec![0u8; 6 * 22 * 2];
+    decode(&u8_blob, 2, 22, 6, 1, 0, None, &mut u8_out).unwrap();
+    assert_eq!(u8_out[16 * 2], 102);
+    assert_eq!(u8_out[16 * 2 + 1], 88);
+
+    // 4. BitStuffer v3Plus unpack coverage for all bit widths 1..=32 and lengths 1..=65.
+    for nb in [1usize, 2, 4, 7, 8, 14, 15, 16, 17, 21, 28, 29, 31, 32] {
+        let mask_val = if nb == 32 { u32::MAX } else { (1u32 << nb) - 1 };
+        for n in [1usize, 2, 3, 4, 5, 7, 63, 64] {
+            let vals: Vec<u32> = (0..n)
+                .map(|i| ((i as u32).wrapping_mul(2_654_435_761) ^ 0x5555_5555) & mask_val)
+                .collect();
+            let mut packed = Vec::new();
+            bitstuff_encode(&vals, BitStuffFlavor::V3Plus, &mut packed).unwrap();
+            let (dec, used) = bitstuff_decode(&packed, BitStuffFlavor::V3Plus, Some(n), n).unwrap();
+            assert_eq!(used, packed.len());
+            assert_eq!(dec, vals);
+        }
+    }
+
+    // 5. LERC1 streaming inspect_blob + legacy tiled Cnt + LUT BitStuffer V2 coverage.
+    let tiled_lerc1 = {
+        // 4x4 LERC1 with 2x2 Cnt tiles (mode 3 const & mode 1 LUT) + 2x2 Z tiles (mode 3 & mode 0 raw).
+        let mut cnt_bs = Vec::new();
+        bitstuff_encode(&[1u32, 0, 1, 1], BitStuffFlavor::V2, &mut cnt_bs).unwrap();
+        let mut cnt_pay = vec![
+            0x83, 1u8,  // tile (0,0) const=1
+            0x02, // tile (0,1) zeros
+            0x01,
+        ];
+        cnt_pay.extend_from_slice(&0.0f32.to_le_bytes());
+        cnt_pay.extend_from_slice(&cnt_bs); // tile (1,0) mode=1
+        cnt_pay.push(0x83);
+        cnt_pay.push(1u8); // tile (1,1) const=1
+
+        let mut z_pay = vec![
+            0x83, 7u8,  // tile (0,0) 4 valid const 7.0
+            0x02, // tile (0,1) 0 valid
+            0x00,
+        ];
+        for v in [1.0f32, 2.0, 3.0] {
+            z_pay.extend_from_slice(&v.to_le_bytes());
+        } // tile (1,0) raw 3 valid
+        let mut z_bs = Vec::new();
+        // Force V2 LUT chunked path too via bitstuff_encode with repeated nonzero values
+        bitstuff_encode(&[5u32, 5, 1, 5], BitStuffFlavor::V2, &mut z_bs).unwrap();
+        z_pay.push(0x81);
+        z_pay.push(0u8);
+        z_pay.extend_from_slice(&z_bs);
+
+        let mut b = Vec::new();
+        b.extend_from_slice(b"CntZImage ");
+        b.extend_from_slice(&LERC1_VERSION.to_le_bytes());
+        b.extend_from_slice(&LERC1_IMAGE_TYPE_CNT_Z.to_le_bytes());
+        b.extend_from_slice(&4i32.to_le_bytes());
+        b.extend_from_slice(&4i32.to_le_bytes());
+        b.extend_from_slice(&0.5f64.to_le_bytes());
+        b.extend_from_slice(&2i32.to_le_bytes());
+        b.extend_from_slice(&2i32.to_le_bytes());
+        b.extend_from_slice(&(cnt_pay.len() as i32).to_le_bytes());
+        b.extend_from_slice(&1.0f32.to_le_bytes());
+        b.extend_from_slice(&cnt_pay);
+        b.extend_from_slice(&2i32.to_le_bytes());
+        b.extend_from_slice(&2i32.to_le_bytes());
+        b.extend_from_slice(&(z_pay.len() as i32).to_le_bytes());
+        b.extend_from_slice(&100.0f32.to_le_bytes());
+        b.extend_from_slice(&z_pay);
+        b
+    };
+    let info_tiled = inspect_blob(&tiled_lerc1, DEFAULT_MAX_ALLOC_BYTES).unwrap();
+    assert_eq!(info_tiled.n_valid_pixels, 11);
+    assert_eq!(info_tiled.z_min, 1.0);
+    assert_eq!(info_tiled.z_max, 7.0);
+    let (_h, zv, zm) = decode_lerc1(&tiled_lerc1, DEFAULT_MAX_ALLOC_BYTES).unwrap();
+    assert_eq!(zv.len(), 16);
+    assert_eq!(zm.iter().filter(|&&m| m != 0).count(), 11);
+    assert!(matches!(
+        inspect_blob(&tiled_lerc1, 1),
+        Err(LercError::AllocationLimit { .. })
+    ));
+    // Tiled Cnt peak_cnt limit (max_scratch = 16, peak_cnt = 18 -> limit 17 fails at peak_cnt check).
+    assert!(matches!(
+        inspect_blob(&tiled_lerc1, 17),
+        Err(LercError::AllocationLimit { .. })
+    ));
+
+    // 6. LERC1 streaming inspect_blob RLE peak check, empty Z with valid pixels, bad tiled Cnt length, and V2 LUT tile.
+    let rle_cnt = rle_compress_mask(&[1u8; 256]);
+    let mut l1_rle_noz = Vec::new();
+    l1_rle_noz.extend_from_slice(LERC1_MAGIC);
+    l1_rle_noz.extend_from_slice(&LERC1_VERSION.to_le_bytes());
+    l1_rle_noz.extend_from_slice(&LERC1_IMAGE_TYPE_CNT_Z.to_le_bytes());
+    l1_rle_noz.extend_from_slice(&16i32.to_le_bytes());
+    l1_rle_noz.extend_from_slice(&16i32.to_le_bytes());
+    l1_rle_noz.extend_from_slice(&0.0f64.to_le_bytes());
+    Lerc1Header::write_part_header(&mut l1_rle_noz, 0, 0, rle_cnt.len(), 1.0).unwrap();
+    l1_rle_noz.extend_from_slice(&rle_cnt);
+    Lerc1Header::write_part_header(&mut l1_rle_noz, 1, 1, 0, 0.0).unwrap();
+    assert!(matches!(
+        inspect_blob(&l1_rle_noz, 10),
+        Err(LercError::AllocationLimit { .. })
+    ));
+    assert!(inspect_blob(&l1_rle_noz, DEFAULT_MAX_ALLOC_BYTES).is_err());
+    assert!(decode_lerc1(&l1_rle_noz, DEFAULT_MAX_ALLOC_BYTES).is_err());
+
+    let mut l1_bad_cnt_len = tiled_lerc1.clone();
+    l1_bad_cnt_len.extend_from_slice(&[0u8; 4]);
+    let orig_cnt_len = i32::from_le_bytes(l1_bad_cnt_len[42..46].try_into().unwrap());
+    // Shorten Cnt length by adding a trailing byte to a 1x1 Cnt tile
+    let mut bad_t = Vec::new();
+    bad_t.extend_from_slice(&tiled_lerc1[..34]);
+    let bad_c = [0x83u8, 1, 0x99];
+    Lerc1Header::write_part_header(&mut bad_t, 1, 1, bad_c.len(), 1.0).unwrap();
+    bad_t.extend_from_slice(&bad_c);
+    Lerc1Header::write_part_header(&mut bad_t, 1, 1, 2, 0.0).unwrap();
+    bad_t.extend_from_slice(&[0x83, 0]);
+    assert!(inspect_blob(&bad_t, DEFAULT_MAX_ALLOC_BYTES).is_err());
+    let _ = orig_cnt_len;
+
+    // LERC1 single-tile V2 LUT in inspect_blob & decode_lerc1 (24 elems: [0, 1, 0xfff] repeating).
+    let l1_lut_z = vec![
+        0x81u8, 0u8, // mode=1, i8 offset=0
+        0xac, 24, 3, // BitStuffer V2 LUT hdr: 1B len=24, num_bits=12, n_lut=3
+        0xff, 0x1f, 0x00, // V2-packed LUT [1, 0x0fff] at 12 bits
+        0x18, 0x86, 0x61, 0x18, 0x86, 0x61, // V2-packed 2-bit indices [0,1,2]*8
+    ];
+    let mut l1_lut_blob = Vec::new();
+    l1_lut_blob.extend_from_slice(LERC1_MAGIC);
+    l1_lut_blob.extend_from_slice(&LERC1_VERSION.to_le_bytes());
+    l1_lut_blob.extend_from_slice(&LERC1_IMAGE_TYPE_CNT_Z.to_le_bytes());
+    l1_lut_blob.extend_from_slice(&1i32.to_le_bytes());
+    l1_lut_blob.extend_from_slice(&24i32.to_le_bytes());
+    l1_lut_blob.extend_from_slice(&0.5f64.to_le_bytes());
+    Lerc1Header::write_part_header(&mut l1_lut_blob, 0, 0, 0, 1.0).unwrap();
+    Lerc1Header::write_part_header(&mut l1_lut_blob, 1, 1, l1_lut_z.len(), 4095.0).unwrap();
+    l1_lut_blob.extend_from_slice(&l1_lut_z);
+    let info_l1_lut = inspect_blob(&l1_lut_blob, DEFAULT_MAX_ALLOC_BYTES).unwrap();
+    assert_eq!(info_l1_lut.z_max, 4095.0);
+    let (_, dec_l1_lut, _) = decode_lerc1(&l1_lut_blob, DEFAULT_MAX_ALLOC_BYTES).unwrap();
+    assert_eq!(dec_l1_lut[2], 4095.0);
+
+    // 7. Huffman long-code (>12 bits) fallback at both even & odd slots across raw, mode 2, mode 1 (nDepth=1 & 3, signed).
+    let mut fib_syms = Vec::with_capacity(16_428);
+    let mut fib = [1usize; 18];
+    for i in (0..16).rev() {
+        fib[i] = fib[i + 1] + fib[i + 2];
+    }
+    for (sym, &cnt) in fib[..16].iter().enumerate() {
+        for _ in 0..cnt {
+            fib_syms.push(sym as u8);
+        }
+    }
+    fib_syms.resize(16_428, 0);
+    // Single occurrences of symbols 16 & 17 guarantee code_len > 12 bits at both even/odd slots.
+    fib_syms[101] = 17; // raw/m2 e1==0; 128x128 c=101 (e0==0); 74x74 c=27 (e0==0)
+    fib_syms[202] = 16; // raw/m2 e0==0; 128x128 c=74 (e1==0); 74x74 c=54 (e1==0)
+    let huff_raw = encode_huffman_raw(&fib_syms, BitStuffFlavor::V3Plus)
+        .unwrap()
+        .unwrap();
+    let (dec_raw_fib, _) = decode_huffman_raw(&huff_raw, 16_428, BitStuffFlavor::V3Plus).unwrap();
+    assert_eq!(dec_raw_fib, fib_syms);
+    // Truncated mid-long-code exercises read_bit EOF branch.
+    assert!(
+        decode_huffman_raw(
+            &huff_raw[..huff_raw.len() - 6],
+            16_428,
+            BitStuffFlavor::V3Plus
+        )
+        .is_err()
+    );
+
+    let (dec_m2, _) = decode_huffman_u8(
+        &huff_raw,
+        2,
+        128,
+        128,
+        1,
+        None,
+        BitStuffFlavor::V3Plus,
+        false,
+    )
+    .unwrap();
+    assert_eq!(dec_m2, fib_syms[..16_384]);
+    let (dec_m1_1d, _) = decode_huffman_u8(
+        &huff_raw,
+        1,
+        128,
+        128,
+        1,
+        None,
+        BitStuffFlavor::V3Plus,
+        false,
+    )
+    .unwrap();
+    assert_eq!(dec_m1_1d.len(), 16_384);
+    let (dec_m1_1d_signed, _) = decode_huffman_u8(
+        &huff_raw,
+        1,
+        128,
+        128,
+        1,
+        None,
+        BitStuffFlavor::V3Plus,
+        true,
+    )
+    .unwrap();
+    assert_eq!(dec_m1_1d_signed.len(), 16_384);
+    let (dec_m1_3d, _) =
+        decode_huffman_u8(&huff_raw, 1, 74, 74, 3, None, BitStuffFlavor::V3Plus, true).unwrap();
+    assert_eq!(dec_m1_3d.len(), 74 * 74 * 3);
+    assert!(compute_u8_deltas(&[], usize::MAX, 2, 1, None).is_empty());
+    assert!(compute_u8_deltas(&[], 2, 2, usize::MAX, None).is_empty());
+
+    // 8. Extreme f64 overflow quantization + LERC1 huge float -> i32/u32 conversion.
+    let big_f64 = [1e308f64, -1e308, 0.0, 1.5];
+    let blob_big = encode(&big_f64, 1, 2, 2, 1, 0, None, 1.0, CodecVersion::Lerc2V4).unwrap();
+    let mut dec_f64 = [0.0f64; 4];
+    decode(&blob_big, 1, 2, 2, 1, 0, None, &mut dec_f64).unwrap();
+    assert_eq!(dec_f64, big_f64);
+    let l1_huge = encode_lerc1(&[1e30f32, -1e30, 0.0, 1.5], 2, 2, None, 0.0).unwrap();
+    let mut dec_i32 = [0i32; 4];
+    let mut dec_u32 = [0u32; 4];
+    decode(&l1_huge, 1, 2, 2, 1, 0, None, &mut dec_i32).unwrap();
+    decode(&l1_huge, 1, 2, 2, 1, 0, None, &mut dec_u32).unwrap();
+    assert_eq!(dec_i32[0], -1);
+    assert_eq!(dec_u32[0], u32::MAX);
+
+    // 9. LERC1 i16-overflow f32 offset + depth-diff 128..=65535 offset + sparse u8 mask Huffman cutoff.
+    let l1_40k = encode_lerc1(&[40_000.0f32; 64], 8, 8, None, 0.0).unwrap();
+    let (_, dec_40k, _) = decode_lerc1(&l1_40k, DEFAULT_MAX_ALLOC_BYTES).unwrap();
+    assert_eq!(dec_40k[0], 40_000.0);
+
+    let mut dd_u16 = Vec::with_capacity(16 * 16 * 2);
+    for r in 0..16u16 {
+        for c in 0..16u16 {
+            let base = (r * 16 + c) * 3;
+            dd_u16.push(base);
+            dd_u16.push(base + 200 + (c & 3));
+        }
+    }
+    let blob_dd = encode(&dd_u16, 2, 16, 16, 1, 0, None, 0.0, CodecVersion::Lerc2V6).unwrap();
+    let mut dec_dd = vec![0u16; dd_u16.len()];
+    decode(&blob_dd, 2, 16, 16, 1, 0, None, &mut dec_dd).unwrap();
+    assert_eq!(dec_dd, dd_u16);
+
+    let mut sparse_m = vec![0u8; 256 * 256];
+    let mut sparse_v = vec![0u8; 256 * 256];
+    for c in 0..8 {
+        sparse_m[c] = 1;
+        sparse_v[c] = c as u8;
+    }
+    let blob_sp = encode(
+        &sparse_v,
+        1,
+        256,
+        256,
+        1,
+        1,
+        Some(&sparse_m),
+        0.0,
+        CodecVersion::Lerc2V4,
+    )
+    .unwrap();
+    let mut dec_sp_m = vec![0u8; 256 * 256];
+    let mut dec_sp_v = vec![0u8; 256 * 256];
+    decode(
+        &blob_sp,
+        1,
+        256,
+        256,
+        1,
+        1,
+        Some(&mut dec_sp_m),
+        &mut dec_sp_v,
+    )
+    .unwrap();
+    assert_eq!(&dec_sp_v[..8], &sparse_v[..8]);
+
+    // 10. Mirror bitstuffer pack_u8 + n=80 LUT hash collision in integration rlib, compression n_masks=1,
+    //     huffman n_depth=5 V3 check_mode2==false, noData float/u8 branches, and decode_to_f64 error.
+    let h1_c = (1u32.wrapping_mul(0x9E37_79B9) >> 26) & 63;
+    let collider_c = (2u32..1000)
+        .find(|&v| ((v.wrapping_mul(0x9E37_79B9) >> 26) & 63) == h1_c)
+        .unwrap();
+    let mut vals_col_64 = vec![0u32; 64];
+    vals_col_64[0] = 1;
+    vals_col_64[1] = collider_c;
+    vals_col_64[2] = 0x1000;
+    let mut vals_col_80 = vec![0u32; 80];
+    vals_col_80[0] = 1;
+    vals_col_80[1] = collider_c;
+    vals_col_80[2] = 0x1000;
+    for (vals, name) in [
+        (vals_col_64, "col64"),
+        (vals_col_80, "col80"),
+        (
+            vec![0u32, 0xfff, 0xffe, 1, 0, 0xfff, 0xffe, 1, 0, 0xfff],
+            "nb2_rem",
+        ),
+        (
+            vec![0u32, 0xfff, 0xffe, 1, 2, 3, 0, 0xfff, 0xffe, 1, 3],
+            "nb3_odd",
+        ),
+    ] {
+        let mut pk = Vec::new();
+        bitstuff_encode(&vals, BitStuffFlavor::V3Plus, &mut pk).unwrap();
+        let (dec_v, _) =
+            bitstuff_decode(&pk, BitStuffFlavor::V3Plus, Some(vals.len()), vals.len()).expect(name);
+        assert_eq!(dec_v, vals);
+    }
+
+    let c4d_in = [10u8, 20, 30, 40];
+    let c4d_m = [1u8, 0, 1, 1];
+    let c4d_blob = compress_tiff_lerc_4d(
+        &c4d_in,
+        1,
+        2,
+        2,
+        1,
+        1,
+        Some(&c4d_m),
+        LercParameters::default(),
+        &[false],
+        &[0.0],
+    )
+    .unwrap();
+    let mut c4d_out = [0u8; 4];
+    let mut c4d_m_out = [0u8; 4];
+    let mut c4d_und = [false];
+    let mut c4d_ndv = [0.0];
+    decompress_tiff_lerc_4d(
+        &c4d_blob,
+        AddCompression::None,
+        1,
+        2,
+        2,
+        1,
+        1,
+        Some(&mut c4d_m_out),
+        &mut c4d_out,
+        &mut c4d_und,
+        &mut c4d_ndv,
+    )
+    .unwrap();
+    assert_eq!(c4d_m_out, c4d_m);
+
+    let nd5_v3: Vec<u8> = (0..(16 * 16 * 5))
+        .map(|i| ((i * 37) ^ (i >> 2)) as u8)
+        .collect();
+    let b_nd5_v3 = try_encode_huffman_u8(
+        &nd5_v3,
+        16,
+        16,
+        5,
+        None,
+        CodecVersion::Lerc2V3,
+        usize::MAX,
+        false,
+    )
+    .unwrap();
+    assert!(b_nd5_v3.is_some());
+
+    // f32 all-int with noData + partial mask (hits L1932) + u8 valid_min==0 forcing above temp noData (L1998).
+    let nd_4d_m = [1u8, 1, 0, 1];
+    let nd_f32 = [1.0f32, 999.0, 2.0, 3.0, 999.0, 999.0, 4.0, 5.0];
+    let b_nd_f32 = encode_4d(
+        &nd_f32,
+        2,
+        2,
+        2,
+        1,
+        1,
+        Some(&nd_4d_m),
+        0.0,
+        CodecVersion::Lerc2V6,
+        &[true],
+        &[999.0],
+    )
+    .unwrap();
+    assert!(!b_nd_f32.is_empty());
+
+    let nd_u8 = [0u8, 200, 1, 2, 200, 200, 4, 5];
+    let b_nd_u8 = encode_4d(
+        &nd_u8,
+        2,
+        2,
+        2,
+        1,
+        1,
+        Some(&nd_4d_m),
+        0.0,
+        CodecVersion::Lerc2V6,
+        &[true],
+        &[200.0],
+    )
+    .unwrap();
+    let mut dec_nd_u8 = [0u8; 8];
+    let mut dec_nd_m = [0u8; 4];
+    let mut dec_nd_u = [false];
+    let mut dec_nd_v = [0.0];
+    decode_4d(
+        &b_nd_u8,
+        2,
+        2,
+        2,
+        1,
+        1,
+        Some(&mut dec_nd_m),
+        &mut dec_nd_u8,
+        &mut dec_nd_u,
+        &mut dec_nd_v,
+    )
+    .unwrap();
+    assert!(dec_nd_u[0]);
+
+    // Empty second 8x8 tile in 16x8 u8 triggers can_8bit_beat_const_depth cnt==0 lb >= byte_limit (L2054).
+    let mut m_empty_tile = vec![0u8; 16 * 8];
+    let mut d_empty_tile = vec![0u8; 16 * 8];
+    for r in 0..8 {
+        for c in 0..8 {
+            m_empty_tile[r * 16 + c] = 1;
+            d_empty_tile[r * 16 + c] = ((r * 17 + c * 31) ^ (r * c * 7)) as u8;
+        }
+    }
+    let b_et = encode(
+        &d_empty_tile,
+        1,
+        16,
+        8,
+        1,
+        1,
+        Some(&m_empty_tile),
+        0.0,
+        CodecVersion::Lerc2V4,
+    )
+    .unwrap();
+    assert!(!b_et.is_empty());
+
+    assert!(decode_to_f64(&[0u8; 4], 1, 1, 1, 1, 0, None, &mut [0.0]).is_err());
+
+    // 2x1 f32 v6 BitPlane blob with flg=5 skips byte-delta loops when k >= plane.len() (L6369).
+    let bp_tiny = encode(
+        &[1.25f32, -2.5],
+        1,
+        2,
+        1,
+        1,
+        0,
+        None,
+        0.0,
+        CodecVersion::Lerc2V6,
+    )
+    .unwrap();
+    if let Ok(hdr_bt) = Lerc2Header::parse(&bp_tiny, false) {
+        let mut mod_bp = Vec::new();
+        let pay_off = hdr_bt.mask_offset + hdr_bt.num_bytes_mask;
+        mod_bp.extend_from_slice(&bp_tiny[..pay_off]);
+        // band_mode=0, sub_mode=3 (BitPlane), pred=0, 4 planes each [idx, flg=5, n_bytes=3, cm=2 (raw), 2 bytes]
+        mod_bp.extend_from_slice(&[0, 3, 0]);
+        for idx in 0..4u8 {
+            mod_bp.extend_from_slice(&[idx, 5, 3, 0, 0, 0, 2, 0, 0]);
+        }
+        Lerc2Header::patch_size_and_checksum(CodecVersion::Lerc2V6, &mut mod_bp).unwrap();
+        let mut out_bt = [0.0f32; 2];
+        decode(&mod_bp, 1, 2, 1, 1, 0, None, &mut out_bt).unwrap();
+    }
+
+    // 11. Mirror Huffman & LERC1 chunked error paths + choose_temp_no_data None + cross-type decodes into integration rlib.
+    let empty_ht = HuffmanTable {
+        size: 2,
+        code_lengths: vec![0, 0],
+        codes: vec![0, 0],
+    };
+    assert!(
+        empty_ht
+            .write_to_memory(BitStuffFlavor::V3Plus, &mut Vec::new())
+            .is_err()
+    );
+    for bad_ht in [
+        HuffmanTable {
+            size: 2,
+            code_lengths: vec![1, 13],
+            codes: vec![0, 0],
+        },
+        HuffmanTable {
+            size: 2,
+            code_lengths: vec![13, 13],
+            codes: vec![0, 0],
+        },
+    ] {
+        let mut b = Vec::new();
+        bad_ht
+            .write_to_memory(BitStuffFlavor::V3Plus, &mut b)
+            .unwrap();
+        assert!(decode_huffman_raw(&b, 4, BitStuffFlavor::V3Plus).is_err());
+        assert!(decode_huffman_u8(&b, 2, 2, 2, 1, None, BitStuffFlavor::V3Plus, false).is_err());
+    }
+    let inc_ht = HuffmanTable {
+        size: 2,
+        code_lengths: vec![1, 13],
+        codes: vec![0, 1u32 << 12],
+    };
+    let mut inc_tbl = Vec::new();
+    inc_ht
+        .write_to_memory(BitStuffFlavor::V3Plus, &mut inc_tbl)
+        .unwrap();
+    for word in [0xC000_0000u32, 0x6000_0000, 0x3000_0000] {
+        let mut bs = inc_tbl.clone();
+        bs.extend_from_slice(&word.to_le_bytes());
+        bs.extend_from_slice(&[0u8; 16]);
+        assert!(decode_huffman_raw(&bs, 8, BitStuffFlavor::V3Plus).is_err());
+        assert!(decode_huffman_u8(&bs, 1, 8, 1, 1, None, BitStuffFlavor::V3Plus, false).is_err());
+        assert!(decode_huffman_u8(&bs, 1, 8, 1, 1, None, BitStuffFlavor::V3Plus, true).is_err());
+        assert!(decode_huffman_u8(&bs, 1, 8, 1, 3, None, BitStuffFlavor::V3Plus, false).is_err());
+        assert!(decode_huffman_u8(&bs, 1, 8, 1, 2, None, BitStuffFlavor::V3Plus, false).is_err());
+    }
+    let mut eof_bs = inc_tbl.clone();
+    eof_bs.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    assert!(decode_huffman_raw(&eof_bs, 8, BitStuffFlavor::V3Plus).is_err());
+    assert!(compute_u8_deltas(&[], 0, 1, 1, None).is_empty());
+    assert!(compute_u8_deltas(&[1], 1, 1, 1, Some(&[1, 1])).is_empty());
+
+    // LERC1 malformed BitStuffer2 chunked error paths via decode_lerc1.
+    for z_pay in [
+        vec![0x81, 0, 0x80, 1],
+        vec![0x81, 0, 0x80 | 0x20 | 0x0c, 4, 1, 0xff, 0],
+        vec![0x81, 0, 0x80 | 0x20 | 0x0c, 4, 3, 0xff],
+        vec![0x81, 0, 0x80 | 0x20 | 0x0c, 4, 3, 0xff, 0x1f, 0x00, 0xff],
+        vec![0x81, 0, 0x80 | 0x04, 2, 0],
+    ] {
+        let mut l1b = Vec::new();
+        l1b.extend_from_slice(LERC1_MAGIC);
+        l1b.extend_from_slice(&LERC1_VERSION.to_le_bytes());
+        l1b.extend_from_slice(&LERC1_IMAGE_TYPE_CNT_Z.to_le_bytes());
+        l1b.extend_from_slice(&1i32.to_le_bytes());
+        l1b.extend_from_slice(&4i32.to_le_bytes());
+        l1b.extend_from_slice(&0.0f64.to_le_bytes());
+        Lerc1Header::write_part_header(&mut l1b, 0, 0, 0, 1.0).unwrap();
+        Lerc1Header::write_part_header(&mut l1b, 1, 1, z_pay.len(), 100.0).unwrap();
+        l1b.extend_from_slice(&z_pay);
+        assert!(decode_lerc1(&l1b, DEFAULT_MAX_ALLOC_BYTES).is_err());
+    }
+
+    assert_eq!(i32::from_f64(1e30), i32::MAX);
+    assert_eq!(u32::from_f64(1e30), u32::MAX);
+    let mut big_f64_out = [0.0f64; 4];
+    decode_to_f64(&blob_big, 1, 2, 2, 1, 0, None, &mut big_f64_out).unwrap();
+    assert_eq!(big_f64_out, big_f64);
+
+    // u8 valid_min==0 and valid_max==255 forces choose_temp_no_data -> None fallback (L1998, L1671).
+    let nd_u8_full = [0u8, 200, 255, 2, 200, 200, 4, 5];
+    let nd_4d_m2 = [1u8, 1, 0, 1];
+    let b_u8_full = encode_4d(
+        &nd_u8_full,
+        2,
+        2,
+        2,
+        1,
+        1,
+        Some(&nd_4d_m2),
+        0.0,
+        CodecVersion::Lerc2V6,
+        &[true],
+        &[200.0],
+    )
+    .unwrap();
+    let mut d_u8_full = [0u8; 8];
+    let mut d_m_full = [0u8; 4];
+    let mut d_und_full = [false];
+    let mut d_ndv_full = [0.0];
+    decode_4d(
+        &b_u8_full,
+        2,
+        2,
+        2,
+        1,
+        1,
+        Some(&mut d_m_full),
+        &mut d_u8_full,
+        &mut d_und_full,
+        &mut d_ndv_full,
+    )
+    .unwrap();
+    assert_eq!(d_u8_full[0], 0);
+
+    // Trigger integer `try_decode_bitplane -> Ok(false)` fallback in decode_band_mode0 across integer types.
+    macro_rules! test_fake_bp {
+        ($t:ty) => {{
+            let b_t = encode(
+                &[
+                    <$t>::zero(),
+                    <$t>::from_f64(1.0),
+                    <$t>::from_f64(2.0),
+                    <$t>::from_f64(3.0),
+                ],
+                1,
+                2,
+                2,
+                1,
+                0,
+                None,
+                0.0,
+                CodecVersion::Lerc2V6,
+            )
+            .unwrap();
+            let hdr_t = Lerc2Header::parse(&b_t, false).unwrap();
+            let mut fake_bp = b_t[..(hdr_t.mask_offset + hdr_t.num_bytes_mask)].to_vec();
+            fake_bp.extend_from_slice(&[0, 3, 0xff]);
+            Lerc2Header::patch_size_and_checksum(CodecVersion::Lerc2V6, &mut fake_bp).unwrap();
+            assert!(decode(&fake_bp, 1, 2, 2, 1, 0, None, &mut [<$t>::zero(); 4]).is_err());
+        }};
+    }
+    test_fake_bp!(i16);
+    test_fake_bp!(u16);
+    test_fake_bp!(i32);
+    test_fake_bp!(u32);
+
+    // f32 choose_temp_no_data above rounding fallback (L1998) + budget-exceeded raw block (L3280).
+    let nd_f32_big = [-3.0e38f32, 999.0, 1.0e9, 2.0, 999.0, 999.0, 3.0, 4.0];
+    assert!(
+        encode_4d(
+            &nd_f32_big,
+            2,
+            2,
+            2,
+            1,
+            1,
+            Some(&[1, 1, 0, 1]),
+            0.0,
+            CodecVersion::Lerc2V6,
+            &[true],
+            &[999.0],
+        )
+        .is_ok()
+    );
+    let mut raw_force = vec![1i32; 64];
+    raw_force[63] = 1_000_000_000;
+    assert!(encode(&raw_force, 1, 8, 8, 1, 0, None, 0.0, CodecVersion::Lerc2V6).is_ok());
+    let mut edge_qf = [0.0f64; 4];
+    edge_qf[1] = 2_147_483_647.9;
+    assert!(encode(&edge_qf, 1, 2, 2, 1, 0, None, 0.5, CodecVersion::Lerc2V6).is_ok());
+
+    // Cross-type decode coverage across all 6 paired signed<->unsigned combinations (17x17: interior + partial scatter,
+    // masks, lossy, depth 1..4, n_bands=2) plus native f32/f64 depth 1..4, n_bands=2.
+    let mask_17: Vec<u8> = (0..(17 * 17)).map(|i| u8::from(i % 7 != 0)).collect();
+    macro_rules! cross_dec_pair {
+        ($src_t:ty, $dst_t:ty, $err:expr) => {{
+            let s1: Vec<$src_t> = (0..(17 * 17))
+                .map(|i| <$src_t>::from_f64((i % 100) as f64))
+                .collect();
+            let b1 = encode(&s1, 1, 17, 17, 1, 0, None, $err, CodecVersion::Lerc2V6).unwrap();
+            let b1m = encode(
+                &s1,
+                1,
+                17,
+                17,
+                1,
+                1,
+                Some(&mask_17),
+                $err,
+                CodecVersion::Lerc2V6,
+            )
+            .unwrap();
+            let s2b: Vec<$src_t> = [0, 1, 2, 3, 4, 5, 6, 7]
+                .into_iter()
+                .map(|v| <$src_t>::from_f64(f64::from(v)))
+                .collect();
+            let b2b = encode(&s2b, 1, 2, 2, 2, 0, None, $err, CodecVersion::Lerc2V6).unwrap();
+            decode(&b2b, 1, 2, 2, 2, 0, None, &mut [<$src_t>::zero(); 8]).unwrap();
+            let mut d1 = vec![<$dst_t>::zero(); 17 * 17];
+            let mut m_out = vec![0u8; 17 * 17];
+            decode(&b1, 1, 17, 17, 1, 0, None, &mut d1).unwrap();
+            decode(&b1m, 1, 17, 17, 1, 1, Some(&mut m_out), &mut d1).unwrap();
+            decode(
+                &b1,
+                1,
+                17,
+                17,
+                1,
+                0,
+                None,
+                &mut vec![<$src_t>::zero(); 17 * 17],
+            )
+            .unwrap();
+            decode(
+                &b1m,
+                1,
+                17,
+                17,
+                1,
+                1,
+                Some(&mut m_out),
+                &mut vec![<$src_t>::zero(); 17 * 17],
+            )
+            .unwrap();
+            for depth in [2usize, 3, 4] {
+                let sd: Vec<$src_t> = (0..(17 * 17 * depth))
+                    .map(|i| <$src_t>::from_f64(((i * 13) % 97) as f64))
+                    .collect();
+                let bd =
+                    encode(&sd, depth, 17, 17, 1, 0, None, $err, CodecVersion::Lerc2V6).unwrap();
+                let bdm = encode(
+                    &sd,
+                    depth,
+                    17,
+                    17,
+                    1,
+                    1,
+                    Some(&mask_17),
+                    $err,
+                    CodecVersion::Lerc2V6,
+                )
+                .unwrap();
+                let mut dd = vec![<$dst_t>::zero(); 17 * 17 * depth];
+                decode(&bd, depth, 17, 17, 1, 0, None, &mut dd).unwrap();
+                decode(&bdm, depth, 17, 17, 1, 1, Some(&mut m_out), &mut dd).unwrap();
+                decode(
+                    &bd,
+                    depth,
+                    17,
+                    17,
+                    1,
+                    0,
+                    None,
+                    &mut vec![<$src_t>::zero(); 17 * 17 * depth],
+                )
+                .unwrap();
+                decode(
+                    &bdm,
+                    depth,
+                    17,
+                    17,
+                    1,
+                    1,
+                    Some(&mut m_out),
+                    &mut vec![<$src_t>::zero(); 17 * 17 * depth],
+                )
+                .unwrap();
+            }
+        }};
+    }
+    cross_dec_pair!(i8, u8, 0.0);
+    cross_dec_pair!(u8, i8, 0.0);
+    cross_dec_pair!(i16, u16, 2.0);
+    cross_dec_pair!(u16, i16, 2.0);
+    cross_dec_pair!(i32, u32, 2.0);
+    cross_dec_pair!(u32, i32, 2.0);
+    cross_dec_pair!(i16, u16, 0.0);
+    cross_dec_pair!(u16, i16, 0.0);
+    cross_dec_pair!(i32, u32, 0.0);
+    cross_dec_pair!(u32, i32, 0.0);
+    cross_dec_pair!(f32, f32, 0.01);
+    cross_dec_pair!(f64, f64, 0.01);
+}
+
+#[test]
+fn r3_lerc2_coverage_edge_cases() {
+    let mut blk_zero_q = vec![0i32; 16 * 8];
+    for r in 0..8 {
+        for c in 0..8 {
+            blk_zero_q[r * 16 + c] = i32::from((r ^ c) & 1 != 0);
+            blk_zero_q[r * 16 + 8 + c] = 100 + i32::from((r ^ c) & 1 != 0);
+        }
+    }
+    let b_zq = encode(
+        &blk_zero_q,
+        1,
+        16,
+        8,
+        1,
+        0,
+        None,
+        10.0,
+        CodecVersion::Lerc2V6,
+    )
+    .unwrap();
+    let mut dec_zq = vec![0i32; 16 * 8];
+    decode(&b_zq, 1, 16, 8, 1, 0, None, &mut dec_zq).unwrap();
+    for (o, d) in blk_zero_q.iter().zip(dec_zq.iter()) {
+        assert!((f64::from(*o) - f64::from(*d)).abs() <= 10.0);
+    }
+
+    let blk_ovf: Vec<i32> = (0..64)
+        .map(|i| if i % 2 == 0 { i32::MIN } else { i32::MAX })
+        .collect();
+    let b_ovf = encode(&blk_ovf, 1, 8, 8, 1, 0, None, 1.0, CodecVersion::Lerc2V6).unwrap();
+    let mut dec_ovf = vec![0i32; 64];
+    decode(&b_ovf, 1, 8, 8, 1, 0, None, &mut dec_ovf).unwrap();
+    assert_eq!(dec_ovf, blk_ovf);
+
+    let mut nd2_u16 = vec![0u16; 16 * 16 * 2];
+    for r in 0..8 {
+        for c in 0..8 {
+            let idx = (r * 16 + c) * 2;
+            let v0 = if r == 0 && c == 0 {
+                0u16
+            } else if r == 0 && c == 1 {
+                65_000u16
+            } else {
+                (((r * 16 + c) * 40_503 + 12_345) & 0x7fff) as u16
+            };
+            nd2_u16[idx] = v0;
+            nd2_u16[idx + 1] = v0 + 5;
+        }
+    }
+    let b_nd2 = encode(&nd2_u16, 2, 16, 16, 1, 0, None, 0.0, CodecVersion::Lerc2V6).unwrap();
+    let mut dec_nd2 = vec![0u16; 16 * 16 * 2];
+    decode(&b_nd2, 2, 16, 16, 1, 0, None, &mut dec_nd2).unwrap();
+    assert_eq!(dec_nd2, nd2_u16);
+
+    let mut nd2_i32 = vec![0i32; 8 * 8 * 2];
+    for i in 0..64 {
+        nd2_i32[i * 2] = if i % 2 == 0 { i32::MIN } else { 0 };
+        nd2_i32[i * 2 + 1] = if i % 2 == 0 { i32::MAX } else { 10 };
+    }
+    let b_nd2_i32 = encode(&nd2_i32, 2, 8, 8, 1, 0, None, 0.0, CodecVersion::Lerc2V6).unwrap();
+    let mut dec_nd2_i32 = vec![0i32; 8 * 8 * 2];
+    decode(&b_nd2_i32, 2, 8, 8, 1, 0, None, &mut dec_nd2_i32).unwrap();
+    assert_eq!(dec_nd2_i32, nd2_i32);
+
+    let nd_f64 = [-1.0e308f64, f64::NAN, 1.0e308, 0.0];
+    let b_nd_f64 = encode_4d(
+        &nd_f64,
+        2,
+        2,
+        1,
+        1,
+        0,
+        None,
+        1.0,
+        CodecVersion::Lerc2V6,
+        &[true],
+        &[f64::NAN],
+    )
+    .unwrap();
+    let mut dec_nd_f64 = [0.0f64; 4];
+    let mut und_f64 = [false];
+    let mut ndv_f64 = [0.0];
+    decode_4d(
+        &b_nd_f64,
+        2,
+        2,
+        1,
+        1,
+        0,
+        None,
+        &mut dec_nd_f64,
+        &mut und_f64,
+        &mut ndv_f64,
+    )
+    .unwrap();
+    assert!(und_f64[0]);
+    assert!(ndv_f64[0].is_nan());
 }

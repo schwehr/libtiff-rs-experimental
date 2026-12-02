@@ -7226,3 +7226,784 @@ fn exhaustive_remaining_codec_and_error_paths() {
 
     let _ = j_bad_dc;
 }
+
+#[test]
+fn round3_restart_pad_custom_quant_and_batch_edge_regressions() {
+    // SAFE-S1T05-R3-002: mid-row restart intervals where mcus_x is not a multiple of 8
+    // (`mcus_x_pad` must align to `(mcus_x + 7).next_multiple_of(8)` so restart splits
+    // never overrun `strips[c]`) plus custom quantization tables > 1024.
+    let restart_cases = [
+        (112u32, 32u32, ColorSpace::YCbCr, Subsampling::S420, 8u16),
+        (112, 48, ColorSpace::YCbCr, Subsampling::S420, 16),
+        (56, 32, ColorSpace::YCbCr, Subsampling::S440, 8),
+        (56, 16, ColorSpace::YCbCr, Subsampling::S444, 8),
+        (56, 16, ColorSpace::Rgb, Subsampling::S444, 8),
+        (112, 16, ColorSpace::YCbCr, Subsampling::S422, 8),
+        (56, 16, ColorSpace::Grayscale, Subsampling::S444, 8),
+    ];
+    for &(w, h, cs, sub, ri) in &restart_cases {
+        let src = if cs == ColorSpace::Grayscale {
+            gen_gray_u8(w as usize, h as usize)
+        } else {
+            gen_rgb_u8(w as usize, h as usize)
+        };
+        for &opt in &[false, true] {
+            for &mode in &[EncodingMode::Baseline, EncodingMode::Progressive] {
+                let cfg = EncodeConfig::new(w, h, cs)
+                    .with_subsampling(sub)
+                    .with_mode(mode)
+                    .with_restart_interval(ri)
+                    .with_optimize_huffman(opt)
+                    .with_quality(80);
+                let jpg = encode_u8(&src, &cfg).unwrap();
+                let dec = decode(&jpg).unwrap();
+                assert_eq!((dec.width, dec.height), (w, h));
+                let p = psnr_u8(&src, dec.samples.as_u8().unwrap());
+                assert!(
+                    p > 24.0,
+                    "restart regression failed {w}x{h} {cs:?} {sub:?} ri={ri} opt={opt}: psnr={p:.2}"
+                );
+            }
+        }
+    }
+
+    // Also test encode_raw_planar_u8 and encode_raw_mcu_u8 with mid-row ri=8 splits
+    for &(w, h, sub) in &[
+        (112u32, 32u32, Subsampling::S420),
+        (56, 16, Subsampling::S444),
+    ] {
+        let wu = w as usize;
+        let hu = h as usize;
+        let rgb = gen_rgb_u8(wu, hu);
+        let mut y_full = vec![0u8; wu * hu];
+        let mut cb_full = vec![0u8; wu * hu];
+        let mut cr_full = vec![0u8; wu * hu];
+        rgb_to_ycbcr_planes_8(&rgb, &mut y_full, &mut cb_full, &mut cr_full).unwrap();
+        let (cw, ch, hs, vs) = if sub == Subsampling::S420 {
+            (wu / 2, hu / 2, 2u8, 2u8)
+        } else {
+            (wu, hu, 1u8, 1u8)
+        };
+        let mut cb = vec![0u8; cw * ch];
+        let mut cr = vec![0u8; cw * ch];
+        for r in 0..ch {
+            for c in 0..cw {
+                let sx = c * usize::from(hs);
+                let sy = r * usize::from(vs);
+                cb[r * cw + c] = cb_full[sy * wu + sx];
+                cr[r * cw + c] = cr_full[sy * wu + sx];
+            }
+        }
+        let mcu = pack_planes_to_raw_mcu(&y_full, &cb, &cr, wu, hu, hs, vs).unwrap();
+        for &opt in &[false, true] {
+            let cfg = EncodeConfig::new(w, h, ColorSpace::YCbCr)
+                .with_subsampling(sub)
+                .with_restart_interval(8)
+                .with_optimize_huffman(opt);
+            let jpg_p =
+                encode_raw_planar_u8(&[&y_full, &cb, &cr], &cfg, None, TablesMode::BOTH).unwrap();
+            let dec_p = decode_raw_planar(&jpg_p, None, &DecodeOptions::default()).unwrap();
+            assert_eq!(
+                dec_p.planes[0],
+                decode_raw_planar(
+                    &encode_raw_mcu_u8(&mcu, &cfg, None, TablesMode::BOTH).unwrap(),
+                    None,
+                    &DecodeOptions::default()
+                )
+                .unwrap()
+                .planes[0]
+            );
+            assert!(psnr_u8(&y_full, dec_p.planes[0].as_u8().unwrap()) > 25.0);
+        }
+    }
+
+    // Custom quant > 1024 (fits_u32 / 16-bit DQT promotion to SOF1 with force_baseline=false)
+    let mut big_qt0 = [2048u16; 64];
+    let mut big_qt1 = [4096u16; 64];
+    for i in 0..64 {
+        big_qt0[i] = 1025 + (i as u16) * 23;
+        big_qt1[i] = 2050 + (i as u16) * 41;
+    }
+    for &(w, h, cs, sub, ri) in &[
+        (112u32, 32u32, ColorSpace::YCbCr, Subsampling::S420, 8u16),
+        (56, 16, ColorSpace::YCbCr, Subsampling::S444, 8),
+        (56, 16, ColorSpace::Grayscale, Subsampling::S444, 8),
+    ] {
+        let src = if cs == ColorSpace::Grayscale {
+            gen_gray_u8(w as usize, h as usize)
+        } else {
+            gen_rgb_u8(w as usize, h as usize)
+        };
+        let mut cfg = EncodeConfig::new(w, h, cs)
+            .with_subsampling(sub)
+            .with_restart_interval(ri)
+            .with_force_baseline(false);
+        cfg.custom_quant_tables = Some([Some(big_qt0), Some(big_qt1), None, None]);
+        let jpg = encode_u8(&src, &cfg).unwrap();
+        let dec = decode(&jpg).unwrap();
+        assert_eq!(dec.sof_kind, SofKind::ExtendedSequential);
+        assert_eq!((dec.width, dec.height), (w, h));
+    }
+
+    // SAFE-S1T05-R3-003: `load_plane_batch_u8` when `n_cols == 0` (`px_base >= cw`), e.g.
+    // 49x8 with `Custom([(3, 1), (1, 1), (1, 1), (1, 1)])` where cw = 17, mcus_x = 3,
+    // and batch-of-8 block indices 3..8 start at px_base >= 24 >= cw.
+    let sub_3_1 = Subsampling::Custom([(3, 1), (1, 1), (1, 1), (1, 1)]);
+    for &(w, h) in &[(49u32, 8u32), (49, 16), (64, 8), (33, 8)] {
+        let wu = w as usize;
+        let hu = h as usize;
+        let cmyk = gen_cmyk_u8(wu, hu);
+        let cw_s = wu.div_ceil(3);
+        let p0: Vec<u8> = (0..wu * hu).map(|k| fold_u8(k * 7 + 11)).collect();
+        let p1: Vec<u8> = (0..cw_s * hu).map(|k| fold_u8(k * 13 + 31)).collect();
+        let p2: Vec<u8> = (0..cw_s * hu).map(|k| fold_u8(k * 17 + 71)).collect();
+        let p3: Vec<u8> = (0..cw_s * hu).map(|k| fold_u8(k * 19 + 111)).collect();
+        let mcu_3c = pack_planes_to_raw_mcu(&p0, &p1, &p2, wu, hu, 3, 1).unwrap();
+
+        for &opt in &[false, true] {
+            for &mode in &[EncodingMode::Baseline, EncodingMode::Progressive] {
+                let cfg4 = EncodeConfig::new(w, h, ColorSpace::Cmyk)
+                    .with_subsampling(sub_3_1)
+                    .with_mode(mode)
+                    .with_optimize_huffman(opt)
+                    .with_quality(90);
+                let jpg4 =
+                    encode_raw_planar_u8(&[&p0, &p1, &p2, &p3], &cfg4, None, TablesMode::BOTH)
+                        .unwrap();
+                let dec4 = decode_raw_planar(&jpg4, None, &DecodeOptions::default()).unwrap();
+                assert!(psnr_u8(&p0, dec4.planes[0].as_u8().unwrap()) > 28.0);
+                assert!(psnr_u8(&p1, dec4.planes[1].as_u8().unwrap()) > 28.0);
+
+                let jpg_img4 = encode_u8(&cmyk, &cfg4).unwrap();
+                let dec_img4 = decode(&jpg_img4).unwrap();
+                assert_eq!((dec_img4.width, dec_img4.height), (w, h));
+
+                let cfg3 = EncodeConfig::new(w, h, ColorSpace::YCbCr)
+                    .with_subsampling(sub_3_1)
+                    .with_mode(mode)
+                    .with_optimize_huffman(opt)
+                    .with_quality(90);
+                let jpg_mcu = encode_raw_mcu_u8(&mcu_3c, &cfg3, None, TablesMode::BOTH).unwrap();
+                let dec_mcu = decode_raw_planar(&jpg_mcu, None, &DecodeOptions::default()).unwrap();
+                assert!(psnr_u8(&p0, dec_mcu.planes[0].as_u8().unwrap()) > 28.0);
+                assert!(psnr_u8(&p1, dec_mcu.planes[1].as_u8().unwrap()) > 28.0);
+            }
+        }
+    }
+
+    // Non-8-multiple strip edge padding across S422, S440, S444, and subsampled odd SOF3 lossless.
+    for &(w, h, sub) in &[
+        (17u32, 9u32, Subsampling::S422),
+        (17, 17, Subsampling::S440),
+        (17, 3, Subsampling::S444),
+    ] {
+        let rgb = gen_rgb_u8(w as usize, h as usize);
+        let cfg = EncodeConfig::new(w, h, ColorSpace::YCbCr)
+            .with_subsampling(sub)
+            .with_quality(85);
+        let jpg = encode_u8(&rgb, &cfg).unwrap();
+        let dec = decode(&jpg).unwrap();
+        assert_eq!((dec.width, dec.height), (w, h));
+        assert!(psnr_u8(&rgb, dec.samples.as_u8().unwrap()) > 28.0);
+    }
+    let cfg_lossless = EncodeConfig::new(5, 5, ColorSpace::Unknown(3))
+        .with_subsampling(Subsampling::Custom([(2, 2), (1, 1), (1, 1), (1, 1)]))
+        .with_mode(EncodingMode::Lossless {
+            predictor: 1,
+            point_transform: 0,
+        });
+    let y_ll = vec![100u8; 25];
+    let cb_ll = vec![120u8; 9];
+    let cr_ll = vec![130u8; 9];
+    let jpg_lossless = encode_raw_planar_u8(
+        &[&y_ll, &cb_ll, &cr_ll],
+        &cfg_lossless,
+        None,
+        TablesMode::BOTH,
+    )
+    .unwrap();
+    let dec_lossless = decode_raw_planar(&jpg_lossless, None, &DecodeOptions::default()).unwrap();
+    assert_eq!((dec_lossless.width, dec_lossless.height), (5, 5));
+    assert_eq!(dec_lossless.planes[0].as_u8().unwrap(), &y_ll);
+
+    // Aligned strip dimensions (`w == y_sw`, `cw == c_sw`, `valid_rows == strip_h`) for S422/S440/S444.
+    for &(w, h, sub) in &[
+        (128u32, 16u32, Subsampling::S422),
+        (64, 16, Subsampling::S440),
+        (64, 8, Subsampling::S444),
+    ] {
+        let rgb = gen_rgb_u8(w as usize, h as usize);
+        let cfg = EncodeConfig::new(w, h, ColorSpace::YCbCr)
+            .with_subsampling(sub)
+            .with_quality(85);
+        let jpg = encode_u8(&rgb, &cfg).unwrap();
+        let dec = decode(&jpg).unwrap();
+        assert_eq!((dec.width, dec.height), (w, h));
+    }
+
+    // Truncating directly at an expected RST0 marker with EOI (`0xFF 0xD9`) in permissive mode.
+    for (cfg, px8, px16) in [
+        (
+            EncodeConfig::new(32, 16, ColorSpace::YCbCr)
+                .with_subsampling(Subsampling::S420)
+                .with_restart_interval(1),
+            Some(gen_rgb_u8(32, 16)),
+            None,
+        ),
+        (
+            EncodeConfig::new(32, 16, ColorSpace::YCbCr)
+                .with_subsampling(Subsampling::S422)
+                .with_restart_interval(1),
+            Some(gen_rgb_u8(32, 16)),
+            None,
+        ),
+        (
+            EncodeConfig::new(32, 16, ColorSpace::Rgb)
+                .with_subsampling(Subsampling::S444)
+                .with_restart_interval(1),
+            Some(gen_rgb_u8(32, 16)),
+            None,
+        ),
+        (
+            EncodeConfig::new(32, 16, ColorSpace::Grayscale)
+                .with_precision(12)
+                .with_mode(EncodingMode::ExtendedSequential)
+                .with_restart_interval(1),
+            None,
+            Some(vec![2048u16; 32 * 16]),
+        ),
+        (
+            EncodeConfig::new(32, 16, ColorSpace::YCbCr)
+                .with_precision(12)
+                .with_mode(EncodingMode::ExtendedSequential)
+                .with_subsampling(Subsampling::S420)
+                .with_restart_interval(1),
+            None,
+            Some(vec![2048u16; 32 * 16 * 3]),
+        ),
+    ] {
+        let mut jpg = match (px8, px16) {
+            (Some(b), _) => encode_u8(&b, &cfg).unwrap(),
+            (_, Some(w)) => encode_u16(&w, &cfg).unwrap(),
+            _ => unreachable!(),
+        };
+        let sos_pos = jpg.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+        let rst_pos = sos_pos
+            + 2
+            + jpg[sos_pos + 2..]
+                .windows(2)
+                .position(|w| w == [0xFF, 0xD0])
+                .unwrap();
+        jpg[rst_pos + 1] = 0xD9;
+        jpg.truncate(rst_pos + 2);
+        let dec = decode_with_options(&jpg, &DecodeOptions::default()).unwrap();
+        assert!(dec.warnings > 0);
+    }
+
+    // Aligned RGB 4:4:4 (`y_sw == w`, `valid_rows == strip_h`) + encoder validation error paths.
+    let rgb64 = gen_rgb_u8(64, 8);
+    let jpg_rgb64 = encode_u8(
+        &rgb64,
+        &EncodeConfig::new(64, 8, ColorSpace::Rgb).with_subsampling(Subsampling::S444),
+    )
+    .unwrap();
+    assert_eq!(decode(&jpg_rgb64).unwrap().width, 64);
+
+    let mut bad_qt_cfg = EncodeConfig::new(8, 8, ColorSpace::Grayscale);
+    bad_qt_cfg.custom_quant_tables = Some([Some([0u16; 64]), None, None, None]);
+    assert!(encode_tables_only(&bad_qt_cfg, TablesMode::BOTH).is_err());
+
+    assert!(
+        encode_with_tables_u8(
+            &[],
+            &EncodeConfig::new(0, 8, ColorSpace::Grayscale),
+            None,
+            TablesMode::BOTH
+        )
+        .is_err()
+    );
+    assert!(
+        encode_with_tables_u16(
+            &[],
+            &EncodeConfig::new(0, 8, ColorSpace::Grayscale).with_precision(12),
+            None,
+            TablesMode::BOTH
+        )
+        .is_err()
+    );
+    assert!(
+        encode_raw_mcu_u8(
+            &[200u8; 6],
+            &EncodeConfig::new(2, 2, ColorSpace::YCbCr)
+                .with_precision(6)
+                .with_subsampling(Subsampling::S420),
+            None,
+            TablesMode::BOTH
+        )
+        .is_err()
+    );
+
+    // Progressive encode with fixed tables + TablesMode::NONE (`optimize_huffman = false`).
+    let prog_fixed = encode_with_tables_u8(
+        &gen_rgb_u8(16, 16),
+        &EncodeConfig::new(16, 16, ColorSpace::YCbCr)
+            .with_mode(EncodingMode::Progressive)
+            .with_optimize_huffman(false),
+        None,
+        TablesMode::NONE,
+    )
+    .unwrap();
+    assert!(!prog_fixed.is_empty());
+
+    // SOF3 8x8 grayscale with ri=1 truncated at last-row RST7 vs mid-row RST0 in permissive mode.
+    let mut sof3_rst = encode_u8(
+        &gen_gray_u8(8, 8),
+        &EncodeConfig::new(8, 8, ColorSpace::Grayscale)
+            .with_mode(EncodingMode::Lossless {
+                predictor: 1,
+                point_transform: 0,
+            })
+            .with_restart_interval(8),
+    )
+    .unwrap();
+    let sof3_sos = sof3_rst.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+    let sof3_r0 = sof3_sos
+        + 2
+        + sof3_rst[sof3_sos + 2..]
+            .windows(2)
+            .position(|w| w == [0xFF, 0xD0])
+            .unwrap();
+    sof3_rst[sof3_r0 + 1] = 0xD9;
+    sof3_rst.truncate(sof3_r0 + 2);
+    assert!(
+        decode_with_options(&sof3_rst, &DecodeOptions::default())
+            .unwrap()
+            .warnings
+            > 0
+    );
+
+    // Fine-grained max_memory_bytes budget sweep across decoder limit guards.
+    let s420 = encode_u8(
+        &gen_rgb_u8(64, 32),
+        &EncodeConfig::new(64, 32, ColorSpace::YCbCr).with_subsampling(Subsampling::S420),
+    )
+    .unwrap();
+    let s444 = encode_u8(
+        &gen_rgb_u8(64, 32),
+        &EncodeConfig::new(64, 32, ColorSpace::YCbCr).with_subsampling(Subsampling::S444),
+    )
+    .unwrap();
+    let gray = encode_u8(
+        &gen_gray_u8(64, 32),
+        &EncodeConfig::new(64, 32, ColorSpace::Grayscale),
+    )
+    .unwrap();
+    let sof1_12 = encode_u16(
+        &vec![2048u16; 64 * 32 * 3],
+        &EncodeConfig::new(64, 32, ColorSpace::YCbCr)
+            .with_precision(12)
+            .with_mode(EncodingMode::ExtendedSequential)
+            .with_subsampling(Subsampling::S420),
+    )
+    .unwrap();
+    let prog = encode_u8(
+        &gen_rgb_u8(64, 32),
+        &EncodeConfig::new(64, 32, ColorSpace::YCbCr).with_mode(EncodingMode::Progressive),
+    )
+    .unwrap();
+    let sof3 = encode_u8(
+        &gen_rgb_u8(64, 32),
+        &EncodeConfig::new(64, 32, ColorSpace::Rgb).with_mode(EncodingMode::Lossless {
+            predictor: 1,
+            point_transform: 0,
+        }),
+    )
+    .unwrap();
+    for &limit in &[100usize, 1024, 3072, 6144, 10240, 16384, 32768] {
+        let opts = DecodeOptions {
+            max_memory_bytes: limit,
+            ..DecodeOptions::default()
+        };
+        let _ = decode_with_options(&s420, &opts);
+        let _ = decode_with_options(&s444, &opts);
+        let _ = decode_with_options(&gray, &opts);
+        let _ = decode_with_options(&sof1_12, &opts);
+        let _ = decode_with_options(&prog, &opts);
+        let _ = decode_with_options(&sof3, &opts);
+        let _ = decode_raw_planar(&s420, None, &opts);
+        let _ = jpeg_rs::decode_raw_mcu(&s420, None, &opts);
+    }
+
+    // Exercise box upsampling (`fancy_upsampling: false`) on 8-bit S420/S422/S440.
+    let box_opts = DecodeOptions {
+        fancy_upsampling: false,
+        ..DecodeOptions::default()
+    };
+    assert_eq!(decode_with_options(&s420, &box_opts).unwrap().width, 64);
+
+    // 5x5 Unknown(3) subsampled (2x2,1x1,1x1) SOF3 with injected DRI=7 (mid-last-row) truncated at EOF.
+    let sub_22 = Subsampling::Custom([(2, 2), (1, 1), (1, 1), (1, 1)]);
+    let cfg_ll22 = EncodeConfig::new(5, 5, ColorSpace::Unknown(3))
+        .with_subsampling(sub_22)
+        .with_mode(EncodingMode::Lossless {
+            predictor: 1,
+            point_transform: 0,
+        });
+    let y_22: Vec<u8> = (0..25).map(|i| (i * 11) as u8).collect();
+    let c_22: Vec<u8> = (0..9).map(|i| (i * 23) as u8).collect();
+    let mut full_ll22 =
+        encode_raw_planar_u8(&[&y_22, &c_22, &c_22], &cfg_ll22, None, TablesMode::BOTH).unwrap();
+    let sos_ll = full_ll22
+        .windows(2)
+        .position(|w| w == [0xFF, 0xDA])
+        .unwrap();
+    full_ll22.splice(sos_ll..sos_ll, [0xFF, 0xDD, 0x00, 0x04, 0x00, 0x07]);
+    full_ll22.truncate(full_ll22.len() - 2);
+    let dec_trunc = decode_raw_planar(&full_ll22, None, &DecodeOptions::default()).unwrap();
+    assert!(dec_trunc.warnings > 0);
+
+    // Mid-scan byte-by-byte truncation sweep in strict and permissive modes (covers BitReader/block EOF paths).
+    let strict_opts = DecodeOptions {
+        strict: true,
+        ..DecodeOptions::default()
+    };
+    let s420_small = encode_u8(
+        &gen_rgb_u8(32, 32),
+        &EncodeConfig::new(32, 32, ColorSpace::YCbCr).with_subsampling(Subsampling::S420),
+    )
+    .unwrap();
+    let gray_small = encode_u8(
+        &gen_gray_u8(32, 32),
+        &EncodeConfig::new(32, 32, ColorSpace::Grayscale),
+    )
+    .unwrap();
+    for stream in [&s420_small, &gray_small] {
+        let sos_off = stream.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+        let data_start = sos_off
+            + 2
+            + usize::from(u16::from_be_bytes([
+                stream[sos_off + 2],
+                stream[sos_off + 3],
+            ]));
+        for extra in 1..20usize {
+            let end = (data_start + extra).min(stream.len());
+            let _ = decode_with_options(&stream[..end], &strict_opts);
+            let _ = decode_with_options(&stream[..end], &DecodeOptions::default());
+            let mut with_eoi = stream[..end].to_vec();
+            with_eoi.extend_from_slice(&[0xFF, MARKER_EOI]);
+            let _ = decode_with_options(&with_eoi, &strict_opts);
+        }
+    }
+
+    // decode_header missing SOF, box upsampling on 12-bit SOF1 & 8-bit S440, and 16x1 SOF3 row-0 EOF.
+    assert!(
+        decode_header(
+            &[0xFF, MARKER_SOI, 0xFF, MARKER_EOI],
+            &DecodeOptions::default()
+        )
+        .is_err()
+    );
+    assert_eq!(decode_with_options(&sof1_12, &box_opts).unwrap().width, 64);
+    let s440 = encode_u8(
+        &gen_rgb_u8(64, 32),
+        &EncodeConfig::new(64, 32, ColorSpace::YCbCr).with_subsampling(Subsampling::S440),
+    )
+    .unwrap();
+    assert_eq!(decode_with_options(&s440, &box_opts).unwrap().width, 64);
+
+    for (cs, px) in [
+        (ColorSpace::Grayscale, vec![1234u16; 16]),
+        (ColorSpace::Rgb, vec![1234u16; 16 * 3]),
+        (ColorSpace::Cmyk, vec![1234u16; 16 * 4]),
+    ] {
+        let stream = encode_u16(
+            &px,
+            &EncodeConfig::new(16, 1, cs)
+                .with_precision(12)
+                .with_mode(EncodingMode::Lossless {
+                    predictor: 1,
+                    point_transform: 0,
+                }),
+        )
+        .unwrap();
+        let sos_off = stream.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+        let data_start = sos_off
+            + 2
+            + usize::from(u16::from_be_bytes([
+                stream[sos_off + 2],
+                stream[sos_off + 3],
+            ]));
+        let dec = decode_with_options(
+            &stream[..(data_start + 1).min(stream.len())],
+            &DecodeOptions::default(),
+        )
+        .unwrap();
+        assert!(dec.warnings > 0);
+    }
+}
+
+#[test]
+fn exhaustive_round3_cov_and_limits_sweep() {
+    let strict_opts = DecodeOptions {
+        strict: true,
+        strict_restart: true,
+        ..DecodeOptions::default()
+    };
+
+    // 1. Full byte-by-byte truncation sweep (raw, +EOI, +RST0) across small 8-bit/12-bit/prog/lossless streams.
+    let s420 = encode_u8(
+        &gen_rgb_u8(16, 16),
+        &EncodeConfig::new(16, 16, ColorSpace::YCbCr).with_subsampling(Subsampling::S420),
+    )
+    .unwrap();
+    let gray = encode_u8(
+        &gen_gray_u8(16, 16),
+        &EncodeConfig::new(16, 16, ColorSpace::Grayscale),
+    )
+    .unwrap();
+    let prog = encode_u8(
+        &gen_rgb_u8(16, 16),
+        &EncodeConfig::new(16, 16, ColorSpace::YCbCr)
+            .with_mode(EncodingMode::Progressive)
+            .with_optimize_huffman(true),
+    )
+    .unwrap();
+    let rgb12: Vec<u16> = gen_rgb_u8(16, 16)
+        .into_iter()
+        .map(|v| u16::from(v) << 4 | (u16::from(v) & 0xF))
+        .collect();
+    let sof1_12 = encode_u16(
+        &rgb12,
+        &EncodeConfig::new(16, 16, ColorSpace::YCbCr)
+            .with_precision(12)
+            .with_mode(EncodingMode::ExtendedSequential)
+            .with_subsampling(Subsampling::S420),
+    )
+    .unwrap();
+    let sof3_12 = encode_u16(
+        &rgb12,
+        &EncodeConfig::new(16, 16, ColorSpace::Rgb)
+            .with_precision(12)
+            .with_mode(EncodingMode::Lossless {
+                predictor: 1,
+                point_transform: 0,
+            }),
+    )
+    .unwrap();
+
+    for stream in [&s420, &gray, &prog, &sof1_12, &sof3_12] {
+        let sos_off = stream.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+        let data_start = sos_off
+            + 2
+            + usize::from(u16::from_be_bytes([
+                stream[sos_off + 2],
+                stream[sos_off + 3],
+            ]));
+        for end in data_start..=stream.len() {
+            let _ = decode_with_options(&stream[..end], &strict_opts);
+            let _ = decode_with_options(&stream[..end], &DecodeOptions::default());
+            let mut with_eoi = stream[..end].to_vec();
+            with_eoi.extend_from_slice(&[0xFF, 0xD9]);
+            let _ = decode_with_options(&with_eoi, &strict_opts);
+            let mut with_rst = stream[..end].to_vec();
+            with_rst.extend_from_slice(&[0xFF, 0xD0]);
+            let _ = decode_with_options(&with_rst, &strict_opts);
+        }
+    }
+
+    // 2. Non-RST marker (EOI / COM) at restart boundary across 8-bit, 12-bit, and raw planar.
+    let s420_ri = encode_u8(
+        &gen_rgb_u8(32, 16),
+        &EncodeConfig::new(32, 16, ColorSpace::YCbCr)
+            .with_subsampling(Subsampling::S420)
+            .with_restart_interval(1),
+    )
+    .unwrap();
+    let sof1_ri = encode_u16(
+        &gen_rgb_u8(32, 16)
+            .into_iter()
+            .map(|v| u16::from(v) << 4)
+            .collect::<Vec<_>>(),
+        &EncodeConfig::new(32, 16, ColorSpace::YCbCr)
+            .with_precision(12)
+            .with_mode(EncodingMode::ExtendedSequential)
+            .with_subsampling(Subsampling::S420)
+            .with_restart_interval(1),
+    )
+    .unwrap();
+    for base in [&s420_ri, &sof1_ri] {
+        if let Some(pos) = base.windows(2).position(|w| w == [0xFF, 0xD0]) {
+            let mut flipped_eoi = base.clone();
+            flipped_eoi[pos + 1] = 0xD9;
+            assert!(decode_with_options(&flipped_eoi, &DecodeOptions::default()).is_ok());
+            assert!(decode_with_options(&flipped_eoi, &strict_opts).is_err());
+            let mut flipped_com = base.clone();
+            flipped_com[pos + 1] = 0xFE;
+            let _ = decode_with_options(&flipped_com, &DecodeOptions::default());
+            if base.len() == s420_ri.len() {
+                let _ = decode_raw_planar(&flipped_eoi, None, &DecodeOptions::default());
+            }
+        }
+    }
+
+    // 3. Tight max_memory_bytes / max_width / max_height / max_pixels sweeps across SOF0/SOF1/SOF2/SOF3/raw.
+    let cmyk_stream = encode_u8(
+        &gen_cmyk_u8(16, 16),
+        &EncodeConfig::new(16, 16, ColorSpace::Cmyk),
+    )
+    .unwrap();
+    for stream in [&s420, &gray, &prog, &sof1_12, &sof3_12, &cmyk_stream] {
+        for mem in [1usize, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192] {
+            let opts = DecodeOptions {
+                max_memory_bytes: mem,
+                ..DecodeOptions::default()
+            };
+            let _ = decode_with_options(stream, &opts);
+            let _ = decode_raw_planar(stream, None, &opts);
+            let _ = decode_raw_mcu(stream, None, &opts);
+        }
+        assert!(
+            decode_with_options(
+                stream,
+                &DecodeOptions {
+                    max_width: 8,
+                    ..DecodeOptions::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            decode_with_options(
+                stream,
+                &DecodeOptions {
+                    max_height: 8,
+                    ..DecodeOptions::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            decode_with_options(
+                stream,
+                &DecodeOptions {
+                    max_pixels: 16,
+                    ..DecodeOptions::default()
+                }
+            )
+            .is_err()
+        );
+    }
+    let _ = decode_raw_mcu(&sof1_12, None, &DecodeOptions::default());
+    let _ = decode_raw_planar(&sof1_12, None, &DecodeOptions::default());
+    assert!(decode(&s420).is_ok());
+
+    // 4. Deep 16-bit Huffman DHT injection across SOF0, SOF2, and SOF3.
+    let mut deep_dht = Vec::new();
+    // DC0 (0x00) and DC1 (0x01): valid 8-bit categories 0..=11, with `00` -> cat 0 and 16-bit codes -> cat 10/11.
+    for tc_th in [0x00u8, 0x01u8] {
+        let bits: [u8; 16] = [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 2];
+        let vals: Vec<u8> = (0u8..12u8).collect();
+        let len = (2 + 1 + 16 + vals.len()) as u16;
+        deep_dht.extend_from_slice(&[0xFF, 0xC4]);
+        deep_dht.extend_from_slice(&len.to_be_bytes());
+        deep_dht.push(tc_th);
+        deep_dht.extend_from_slice(&bits);
+        deep_dht.extend_from_slice(&vals);
+    }
+    // AC0 (0x10) and AC1 (0x11): 162 valid symbols, 148 of them at bit length 16 (first 16-bit code is cat=10).
+    for tc_th in [0x10u8, 0x11u8] {
+        let bits: [u8; 16] = [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 148];
+        let mut vals = vec![0x00u8, 0xF0u8];
+        let mut rest = Vec::new();
+        for r in 0u8..16u8 {
+            for c in 1u8..=10u8 {
+                let sym = (r << 4) | c;
+                if sym == 0x0A {
+                    continue;
+                }
+                rest.push(sym);
+            }
+        }
+        vals.extend_from_slice(&rest[..12]);
+        vals.push(0x0A);
+        vals.extend_from_slice(&rest[12..]);
+        let len = (2 + 1 + 16 + vals.len()) as u16;
+        deep_dht.extend_from_slice(&[0xFF, 0xC4]);
+        deep_dht.extend_from_slice(&len.to_be_bytes());
+        deep_dht.push(tc_th);
+        deep_dht.extend_from_slice(&bits);
+        deep_dht.extend_from_slice(&vals);
+    }
+    for base_stream in [&gray, &prog, &sof3_12] {
+        let sos_pos = base_stream
+            .windows(2)
+            .position(|w| w == [0xFF, 0xDA])
+            .unwrap();
+        let hdr_len = usize::from(u16::from_be_bytes([
+            base_stream[sos_pos + 2],
+            base_stream[sos_pos + 3],
+        ]));
+        for payload in [
+            // `0x1F` starts with `00` (DC=0) then `011111` + `0xFF00` -> 16-bit code, followed by invalid `111...`.
+            &[
+                0x1F, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFE, 0x80, 0x7F, 0xFF, 0x00,
+            ][..],
+            // >=27 bits in fast loop (`DC 0` + `16-bit 0x0A` leaving <10 extra bits at EOF).
+            &[0x1F, 0xFF, 0x00, 0xFE][..],
+            // `0x7F 0xFE` hits 16-bit code in `decode_huff_slow` right at EOF/marker.
+            &[0x7F, 0xFE, 0x80][..],
+            // `0xFF 0x00` hits `1111...` invalid 16-bit code right away in `decode_huff_slow` / `decode_huff_long_regs`.
+            &[0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0x7F, 0xFF, 0x00][..],
+        ] {
+            let mut deep_stream = Vec::new();
+            deep_stream.extend_from_slice(&base_stream[..sos_pos]);
+            deep_stream.extend_from_slice(&deep_dht);
+            deep_stream.extend_from_slice(&base_stream[sos_pos..sos_pos + 2 + hdr_len]);
+            let scan_off = deep_stream.len();
+            deep_stream.extend_from_slice(payload);
+            for end in scan_off..=deep_stream.len() {
+                let _ = decode_with_options(&deep_stream[..end], &strict_opts);
+                let _ = decode_with_options(&deep_stream[..end], &DecodeOptions::default());
+                let mut with_eoi = deep_stream[..end].to_vec();
+                with_eoi.extend_from_slice(&[0xFF, 0xD9]);
+                let _ = decode_with_options(&with_eoi, &strict_opts);
+                let _ = decode_with_options(&with_eoi, &DecodeOptions::default());
+            }
+            deep_stream.extend_from_slice(&[0xFF, 0xD9]);
+            let _ = decode_with_options(&deep_stream, &DecodeOptions::default());
+        }
+    }
+
+    // 5. Large skewed grayscale optimize_huffman encode (Baseline & Progressive) + narrow 8-bit SOF1/Custom.
+    let mut skewed = vec![128u8; 256 * 16];
+    let n = skewed.len();
+    for i in 0..512usize {
+        skewed[i * 7 % n] = ((i * 73) & 0xFF) as u8;
+    }
+    let _ = encode_u8(
+        &skewed,
+        &EncodeConfig::new(256, 16, ColorSpace::Grayscale)
+            .with_quality(95)
+            .with_optimize_huffman(true),
+    )
+    .unwrap();
+    let _ = encode_u8(
+        &skewed,
+        &EncodeConfig::new(256, 16, ColorSpace::Grayscale)
+            .with_quality(95)
+            .with_mode(EncodingMode::Progressive)
+            .with_optimize_huffman(true),
+    )
+    .unwrap();
+
+    for w in 1..=9u32 {
+        let s = encode_u8(
+            &gen_rgb_u8(w as usize, 9),
+            &EncodeConfig::new(w, 9, ColorSpace::YCbCr)
+                .with_mode(EncodingMode::ExtendedSequential)
+                .with_subsampling(Subsampling::Custom([(1, 1), (4, 1), (1, 2), (1, 1)])),
+        )
+        .unwrap();
+        assert_eq!(decode(&s).unwrap().width, w);
+    }
+}

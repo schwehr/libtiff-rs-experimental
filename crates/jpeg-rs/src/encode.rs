@@ -12,11 +12,11 @@
 
 use std::borrow::Cow;
 
-use tiff_simd::SimdLevel;
 use tiff_simd::jpeg_simd::{
     downsample_h2v1_box_row_with_level, downsample_h2v2_box_rows_with_level,
     jpeg_rgb_to_ycbcr_planar_with_level,
 };
+use tiff_simd::{SimdLevel, dispatch_fast_ctx_with_level};
 
 use crate::color::{
     ColorSpace, Subsampling, cmyk_to_ycck_planes_8_unchecked, cmyk_to_ycck_planes_12_unchecked,
@@ -31,7 +31,7 @@ use crate::dct::{
 use crate::error::{JpegError, Result};
 use crate::huffman::{
     BitWriteCache, BitWriter, HuffEncodeTable, nz_mask_64, nz_mask_thresh_64,
-    optimize_huffman_table, refine_masks_64,
+    optimize_huffman_table, push_bytes_bounded, refine_masks_64, reserve_out_bounded,
 };
 use crate::lossless::{
     count_lossless_freqs_u8_interleaved, encode_lossless_scan, write_lossless_u8_interleaved,
@@ -105,6 +105,8 @@ pub struct EncodeConfig {
     pub write_adobe_app14: bool,
     /// Optional custom quantization tables (`0..=3`), overriding `quality` defaults.
     pub custom_quant_tables: Option<[Option<[u16; 64]>; 4]>,
+    /// Optional hard cap (in bytes) on output buffer length/growth.
+    pub max_output_bytes: Option<usize>,
 }
 
 impl EncodeConfig {
@@ -129,6 +131,7 @@ impl EncodeConfig {
             write_jfif: true,
             write_adobe_app14: true,
             custom_quant_tables: None,
+            max_output_bytes: None,
         }
     }
 
@@ -178,6 +181,13 @@ impl EncodeConfig {
     #[must_use]
     pub const fn with_force_baseline(mut self, force_baseline: bool) -> Self {
         self.force_baseline = force_baseline;
+        self
+    }
+
+    /// Set optional hard cap (in bytes) on compressed output buffer length/growth.
+    #[must_use]
+    pub const fn with_max_output_bytes(mut self, max_output_bytes: Option<usize>) -> Self {
+        self.max_output_bytes = max_output_bytes;
         self
     }
 
@@ -376,6 +386,167 @@ pub fn encode_tables_only(config: &EncodeConfig, mode: TablesMode) -> Result<Vec
     write_tables_stream(&tables, mode)
 }
 
+struct PreparedEncodeTables {
+    quality: u8,
+    precision: u8,
+    force_baseline: bool,
+    color_space: ColorSpace,
+    restart_interval: u16,
+    custom_quant_tables: Option<[Option<[u16; 64]>; 4]>,
+    ext_tables: Option<Tables>,
+    tables: Tables,
+    fast_quants: [Option<FastQuantTable>; 4],
+    fast_zz_quants: [Option<FastQuantZz>; 4],
+    aan_quants: [Option<AanQuantTable>; 4],
+    dc_enc: [Option<HuffEncodeTable>; 4],
+    ac_enc: [Option<HuffEncodeTable>; 4],
+}
+
+#[inline]
+fn tables_opt_eq(a: Option<&Tables>, b: Option<&Tables>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(ta), Some(tb)) => {
+            ta.restart_interval == tb.restart_interval
+                && (0..4).all(|i| {
+                    ta.quant[i].as_ref().map(|q| &q.values)
+                        == tb.quant[i].as_ref().map(|q| &q.values)
+                        && ta.dc_huff[i]
+                            .as_ref()
+                            .map(|h| (h.bits, h.values.as_slice()))
+                            == tb.dc_huff[i]
+                                .as_ref()
+                                .map(|h| (h.bits, h.values.as_slice()))
+                        && ta.ac_huff[i]
+                            .as_ref()
+                            .map(|h| (h.bits, h.values.as_slice()))
+                            == tb.ac_huff[i]
+                                .as_ref()
+                                .map(|h| (h.bits, h.values.as_slice()))
+                })
+        }
+        _ => false,
+    }
+}
+
+impl PreparedEncodeTables {
+    fn matches(&self, config: &EncodeConfig, external_tables: Option<&Tables>) -> bool {
+        self.quality == config.quality
+            && self.precision == config.precision
+            && self.force_baseline == config.force_baseline
+            && self.color_space == config.color_space
+            && self.restart_interval == config.restart_interval
+            && self.custom_quant_tables == config.custom_quant_tables
+            && tables_opt_eq(external_tables, self.ext_tables.as_ref())
+    }
+
+    #[allow(clippy::large_stack_arrays)]
+    fn build(config: &EncodeConfig, external_tables: Option<&Tables>) -> Result<Box<Self>> {
+        let tables = config.build_base_tables(external_tables)?;
+        let fast_quants = build_fast_quants(&tables);
+        let fast_zz_quants = build_fast_zz_quants(&tables);
+        let aan_quants = build_aan_quants(&tables);
+        let mut dc_enc: [Option<HuffEncodeTable>; 4] = [None, None, None, None];
+        let mut ac_enc: [Option<HuffEncodeTable>; 4] = [None, None, None, None];
+        for i in 0..4 {
+            if let Some(ref spec) = tables.dc_huff[i] {
+                dc_enc[i] = Some(HuffEncodeTable::from_spec(spec)?);
+            }
+            if let Some(ref spec) = tables.ac_huff[i] {
+                ac_enc[i] = Some(HuffEncodeTable::from_spec(spec)?);
+            }
+        }
+        Ok(Box::new(Self {
+            quality: config.quality,
+            precision: config.precision,
+            force_baseline: config.force_baseline,
+            color_space: config.color_space,
+            restart_interval: config.restart_interval,
+            custom_quant_tables: config.custom_quant_tables,
+            ext_tables: external_tables.cloned(),
+            tables,
+            fast_quants,
+            fast_zz_quants,
+            aan_quants,
+            dc_enc,
+            ac_enc,
+        }))
+    }
+}
+
+/// Reusable scratch buffers and cached DCT/Huffman tables across multi-strip JPEG encodes.
+#[derive(Default)]
+pub struct EncodeWorkspace {
+    strips: [Vec<u8>; 4],
+    tmp_a: Vec<u8>,
+    tmp_b: Vec<u8>,
+    tmp_c: Vec<u8>,
+    tmp_d: Vec<u8>,
+    tmp_rgb: Vec<u8>,
+    prepared: Option<Box<PreparedEncodeTables>>,
+}
+
+impl EncodeWorkspace {
+    /// Creates an empty reusable encode workspace.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            strips: [const { Vec::new() }; 4],
+            tmp_a: Vec::new(),
+            tmp_b: Vec::new(),
+            tmp_c: Vec::new(),
+            tmp_d: Vec::new(),
+            tmp_rgb: Vec::new(),
+            prepared: None,
+        }
+    }
+
+    /// Drops cached tables (called when encode quality or `JPEGTables` changes).
+    pub fn reset_tables(&mut self) {
+        self.prepared = None;
+    }
+
+    /// Clears scratch buffers and drops cached tables while releasing memory.
+    pub fn clear(&mut self) {
+        self.reset_tables();
+        for s in &mut self.strips {
+            s.clear();
+            s.shrink_to_fit();
+        }
+        for b in [
+            &mut self.tmp_a,
+            &mut self.tmp_b,
+            &mut self.tmp_c,
+            &mut self.tmp_d,
+            &mut self.tmp_rgb,
+        ] {
+            b.clear();
+            b.shrink_to_fit();
+        }
+    }
+
+    fn ensure_prepared(
+        &mut self,
+        config: &EncodeConfig,
+        external_tables: Option<&Tables>,
+    ) -> Result<&PreparedEncodeTables> {
+        if self
+            .prepared
+            .as_ref()
+            .is_none_or(|p| !p.matches(config, external_tables))
+        {
+            self.prepared = Some(PreparedEncodeTables::build(config, external_tables)?);
+        }
+        Ok(self.prepared.as_ref().expect("prepared tables populated"))
+    }
+}
+
+#[inline]
+fn resize_zero(buf: &mut Vec<u8>, len: usize) {
+    buf.clear();
+    buf.resize(len, 0);
+}
+
 /// Encode 8-bit interleaved pixel data (`Grayscale`, `RGB`, `YCbCr`, `CMYK`, `YCCK`, or `Unknown`).
 pub fn encode_u8(pixels: &[u8], config: &EncodeConfig) -> Result<Vec<u8>> {
     encode_with_tables_u8(pixels, config, None, TablesMode::BOTH)
@@ -389,6 +560,29 @@ pub fn encode_with_tables_u8(
     external_tables: Option<&Tables>,
     emit_tables: TablesMode,
 ) -> Result<Vec<u8>> {
+    let mut ws = EncodeWorkspace::new();
+    let mut out = Vec::new();
+    encode_with_tables_workspace_u8_into(
+        pixels,
+        config,
+        external_tables,
+        emit_tables,
+        &mut ws,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+/// Encode 8-bit interleaved pixel data using reusable [`EncodeWorkspace`] state,
+/// appending the resulting JPEG bitstream directly into `out`.
+pub fn encode_with_tables_workspace_u8_into(
+    pixels: &[u8],
+    config: &EncodeConfig,
+    external_tables: Option<&Tables>,
+    emit_tables: TablesMode,
+    ws: &mut EncodeWorkspace,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     if config.precision > 8 {
         return Err(JpegError::InvalidParameter(
             "encode_u8 requires precision <= 8",
@@ -416,9 +610,10 @@ pub fn encode_with_tables_u8(
         point_transform,
     } = config.mode
     else {
-        let tables = config.build_base_tables(external_tables)?;
-        finalize_frame_kind(&mut frame, &tables, config.force_baseline);
-        return encode_interleaved_dct_u8_streaming(
+        let _ = ws.ensure_prepared(config, external_tables)?;
+        let tables_ref = &ws.prepared.as_ref().unwrap().tables;
+        finalize_frame_kind(&mut frame, tables_ref, config.force_baseline);
+        return encode_interleaved_dct_u8_streaming_ws(
             pixels,
             w,
             h,
@@ -426,11 +621,13 @@ pub fn encode_with_tables_u8(
             max_v,
             config,
             &frame,
-            tables,
             emit_tables,
+            ws,
+            out,
         );
     };
 
+    let max_out_len = config.max_output_bytes.unwrap_or(usize::MAX);
     if config.precision == 8
         && point_transform == 0
         && config.restart_interval == 0
@@ -438,7 +635,7 @@ pub fn encode_with_tables_u8(
         && max_v == 1
         && (nc == 1 || nc == 3)
     {
-        return encode_lossless_u8_interleaved_stream(
+        encode_lossless_u8_interleaved_stream(
             pixels,
             w,
             h,
@@ -449,45 +646,50 @@ pub fn encode_with_tables_u8(
             emit_tables,
             predictor,
             false,
-        );
-    }
-    let u16_planes: Vec<Vec<u16>> = if nc == 1 {
-        vec![pixels.iter().map(|&b| u16::from(b)).collect()]
+            out,
+            max_out_len,
+        )
     } else {
-        let mut planes = vec![vec![0u16; w * h]; nc];
-        for (px_idx, chunk) in pixels.chunks_exact(nc).enumerate() {
-            for c in 0..nc {
-                planes[c][px_idx] = u16::from(chunk[c]);
+        let u16_planes: Vec<Vec<u16>> = if nc == 1 {
+            vec![pixels.iter().map(|&b| u16::from(b)).collect()]
+        } else {
+            let mut planes = vec![vec![0u16; w * h]; nc];
+            for (px_idx, chunk) in pixels.chunks_exact(nc).enumerate() {
+                for c in 0..nc {
+                    planes[c][px_idx] = u16::from(chunk[c]);
+                }
             }
+            planes
+        };
+        let mut downsampled = Vec::with_capacity(nc);
+        let mut dims = Vec::with_capacity(nc);
+        for (idx, comp) in frame.components.iter().enumerate() {
+            let (p, cw, ch) = downsample_plane_u16(
+                &u16_planes[idx],
+                w,
+                h,
+                comp.h_samp,
+                comp.v_samp,
+                max_h,
+                max_v,
+            )?;
+            downsampled.push(p);
+            dims.push((cw, ch));
         }
-        planes
-    };
-    let mut downsampled = Vec::with_capacity(nc);
-    let mut dims = Vec::with_capacity(nc);
-    for (idx, comp) in frame.components.iter().enumerate() {
-        let (p, cw, ch) = downsample_plane_u16(
-            &u16_planes[idx],
-            w,
-            h,
-            comp.h_samp,
-            comp.v_samp,
-            max_h,
-            max_v,
-        )?;
-        downsampled.push(p);
-        dims.push((cw, ch));
+        encode_lossless_internal(
+            &downsampled,
+            &dims,
+            config,
+            &frame,
+            external_tables,
+            emit_tables,
+            predictor,
+            point_transform,
+            false,
+            out,
+            max_out_len,
+        )
     }
-    encode_lossless_internal(
-        &downsampled,
-        &dims,
-        config,
-        &frame,
-        external_tables,
-        emit_tables,
-        predictor,
-        point_transform,
-        false,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -502,7 +704,9 @@ fn encode_lossless_u8_interleaved_stream(
     emit_tables: TablesMode,
     predictor: u8,
     is_raw: bool,
-) -> Result<Vec<u8>> {
+    out: &mut Vec<u8>,
+    max_out_len: usize,
+) -> Result<()> {
     let mut tables = config.build_base_tables(external_tables)?;
     let scan_comps: Vec<ScanComponentSpec> = (0..frame.components.len())
         .map(|i| ScanComponentSpec {
@@ -548,18 +752,29 @@ fn encode_lossless_u8_interleaved_stream(
         dc0.clone()
     };
 
-    let mut out = Vec::with_capacity(w * h * nc / 2 + 1024);
-    write_header_preamble(&mut out, config, frame, is_raw);
+    let init_est = (w * h * nc / 2 + 1024).min(max_out_len.saturating_sub(out.len()));
+    reserve_out_bounded(out, init_est, max_out_len)?;
+    let hdr_len = header_preamble_len(
+        config,
+        frame,
+        &tables,
+        TablesMode {
+            quant: false,
+            huff: emit_tables.huff,
+        },
+        is_raw,
+        scan.components.len(),
+    );
+    reserve_out_bounded(out, hdr_len, max_out_len)?;
+    write_header_preamble(out, config, frame, is_raw);
     if emit_tables.huff {
-        write_dht_markers(&mut out, &tables);
+        write_dht_markers(out, &tables);
     }
-    write_sof_marker(&mut out, frame);
-    write_sos_marker(&mut out, frame, &scan);
+    write_sof_marker(out, frame);
+    write_sos_marker(out, frame, &scan);
 
-    write_lossless_u8_interleaved(pixels, w, h, nc, predictor, &dc0, &dc1, &mut out)?;
-    out.push(0xFF);
-    out.push(MARKER_EOI);
-    Ok(out)
+    write_lossless_u8_interleaved(pixels, w, h, nc, predictor, &dc0, &dc1, out, max_out_len)?;
+    push_bytes_bounded(out, &[0xFF, MARKER_EOI], max_out_len)
 }
 
 /// Encode 12-bit DCT or `2..=16`-bit Lossless (or <=8-bit) interleaved pixel data.
@@ -888,13 +1103,19 @@ fn load_plane_batch_u8<'a>(
         let py_base = by * 8;
         let px_base = bx * 8;
         let n_cols = (blocks * 8).min(cw.saturating_sub(px_base));
-        debug_assert!(n_cols > 0);
         for py in 0..8 {
             let sy = (py_base + py).min(ch - 1);
             let dst = &mut edge[py * 64..py * 64 + 64];
-            dst[..n_cols].copy_from_slice(&plane[sy * cw + px_base..sy * cw + px_base + n_cols]);
-            let last = dst[n_cols - 1];
-            dst[n_cols..].fill(last);
+            if n_cols == 0 {
+                debug_assert!(cw > 0);
+                let fill = plane[sy * cw + cw - 1];
+                dst.fill(fill);
+            } else {
+                dst[..n_cols]
+                    .copy_from_slice(&plane[sy * cw + px_base..sy * cw + px_base + n_cols]);
+                let last = dst[n_cols - 1];
+                dst[n_cols..].fill(last);
+            }
         }
         (edge.as_slice(), 64)
     }
@@ -1446,7 +1667,7 @@ fn fill_interleaved_mcu_strips_u8(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_interleaved_dct_u8_streaming(
+fn encode_interleaved_dct_u8_streaming_ws(
     pixels: &[u8],
     w: usize,
     h: usize,
@@ -1454,72 +1675,80 @@ fn encode_interleaved_dct_u8_streaming(
     max_v: u8,
     config: &EncodeConfig,
     frame: &FrameHeader,
-    tables: Tables,
     emit_tables: TablesMode,
-) -> Result<Vec<u8>> {
+    ws: &mut EncodeWorkspace,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let nc = frame.components.len();
     let max_h_u = usize::from(max_h);
     let max_v_u = usize::from(max_v);
     let mcus_x = w.div_ceil(max_h_u * 8);
     let mcus_y = h.div_ceil(max_v_u * 8);
     let total_mcus = mcus_x * mcus_y;
-    let fast_quants = build_fast_quants(&tables);
-    let fast_zz_quants = build_fast_zz_quants(&tables);
-    let aan_quants = build_aan_quants(&tables);
     let level = SimdLevel::detect();
 
+    let prep = ws.prepared.as_ref().expect("prepared tables populated");
+    let tables = &prep.tables;
+    let fast_quants = &prep.fast_quants;
+    let fast_zz_quants = &prep.fast_zz_quants;
+    let aan_quants = &prep.aan_quants;
+    let strips_bufs = &mut ws.strips;
+    let tmp_a = &mut ws.tmp_a;
+    let tmp_b = &mut ws.tmp_b;
+    let tmp_c = &mut ws.tmp_c;
+    let tmp_d = &mut ws.tmp_d;
+    let tmp_rgb = &mut ws.tmp_rgb;
+
     // True zero-copy single-pass streaming sequential encode when optimize_huffman == false (or !emit_tables.huff)!
+    let max_out_len = config.max_output_bytes.unwrap_or(usize::MAX);
     if !matches!(config.mode, EncodingMode::Progressive)
         && (!config.optimize_huffman || !emit_tables.huff)
     {
-        let scan_comps: Vec<ScanComponentSpec> = (0..nc)
-            .map(|i| {
-                let tbl = match (config.color_space, i) {
-                    (ColorSpace::YCbCr | ColorSpace::Ycck, 1 | 2) => 1,
-                    _ => 0,
-                };
-                ScanComponentSpec {
-                    comp_idx: i,
-                    dc_tbl_no: tbl,
-                    ac_tbl_no: tbl,
-                }
-            })
-            .collect();
-        let scan = ScanHeader {
-            components: scan_comps,
-            ss: 0,
-            se: 63,
-            ah: 0,
-            al: 0,
-        };
-
-        let (dc_enc, ac_enc) = build_scan_huff_tables(&tables, &scan)?;
-        let scan_tbls: Vec<(&HuffEncodeTable, &HuffEncodeTable)> = scan
-            .components
-            .iter()
-            .map(|sc| {
-                (
-                    dc_enc[usize::from(sc.dc_tbl_no)].as_ref().unwrap(),
-                    ac_enc[usize::from(sc.ac_tbl_no)].as_ref().unwrap(),
-                )
-            })
-            .collect();
+        let scan_comps: [ScanComponentSpec; 4] = core::array::from_fn(|i| {
+            let tbl = match (config.color_space, i) {
+                (ColorSpace::YCbCr | ColorSpace::Ycck, 1 | 2) => 1,
+                _ => 0,
+            };
+            ScanComponentSpec {
+                comp_idx: i.min(nc.saturating_sub(1)),
+                dc_tbl_no: tbl,
+                ac_tbl_no: tbl,
+            }
+        });
+        let dc0_fallback = prep.dc_enc[0].as_ref().expect("base DC Huffman table");
+        let ac0_fallback = prep.ac_enc[0].as_ref().expect("base AC Huffman table");
+        let mut scan_tbls = [(dc0_fallback, ac0_fallback); 4];
+        for (i, sc) in scan_comps[..nc].iter().enumerate() {
+            scan_tbls[i] = (
+                prep.dc_enc[usize::from(sc.dc_tbl_no)]
+                    .as_ref()
+                    .expect("base DC Huffman table"),
+                prep.ac_enc[usize::from(sc.ac_tbl_no)]
+                    .as_ref()
+                    .expect("base AC Huffman table"),
+            );
+        }
 
         let est = if nc >= 3 && max_h_u == 1 && max_v_u == 1 && config.quality >= 90 {
             w * h * 2
+        } else if nc == 1 && config.quality >= 90 {
+            w * h
         } else {
             w * h * 3 / 4
         };
-        let mut out = Vec::with_capacity(est.max(4096));
-        write_header_preamble(&mut out, config, frame, false);
+        let avail = max_out_len.saturating_sub(out.len());
+        reserve_out_bounded(out, est.max(4096).min(avail), max_out_len)?;
+        let hdr_len = header_preamble_len(config, frame, tables, emit_tables, false, nc);
+        reserve_out_bounded(out, hdr_len, max_out_len)?;
+        write_header_preamble(out, config, frame, false);
         if emit_tables.quant {
-            write_dqt_markers(&mut out, &tables);
+            write_dqt_markers(out, tables);
         }
         if emit_tables.huff {
-            write_dht_markers(&mut out, &tables);
+            write_dht_markers(out, tables);
         }
-        write_sof_marker(&mut out, frame);
-        write_sos_marker(&mut out, frame, &scan);
+        write_sof_marker(out, frame);
+        write_sos_components(out, frame, &scan_comps[..nc], 0, 63, 0, 0);
 
         let ri = usize::from(config.restart_interval);
         let mut prev_dc = [0i32; 4];
@@ -1527,8 +1756,11 @@ fn encode_interleaved_dct_u8_streaming(
         let mut rst_num = 0u8;
         let mut coeffs_zz = [0i16; 64];
 
-        // Ultra-fast Grayscale single-component zero-copy batched AAN (or ISLOW custom fallback) encode!
-        if config.color_space == ColorSpace::Grayscale && nc == 1 {
+        // Ultra-fast single-component zero-copy batched AAN (or ISLOW custom fallback) encode (T.81 §A.2.2).
+        if nc == 1 {
+            let blocks_x = w.div_ceil(8);
+            let blocks_y = h.div_ceil(8);
+            let total_blocks = blocks_x * blocks_y;
             let q_idx = usize::from(frame.components[0].quant_tbl_no);
             let fq_simd = fast_quants[q_idx]
                 .as_ref()
@@ -1541,18 +1773,18 @@ fn encode_interleaved_dct_u8_streaming(
             let mut edge = [0u8; 8 * 64];
             let mut batch_row = [[0i16; 8]; 64];
             let mut nz_masks = [0u64; 8];
-            let mut writer = BitWriter::new(&mut out);
+            let mut writer = BitWriter::new_bounded(out, max_out_len);
             let mut bc = writer.write_cache();
 
-            for my in 0..mcus_y {
+            for my in 0..blocks_y {
                 let mut mx = 0usize;
-                while mx < mcus_x {
+                while mx < blocks_x {
                     let rem_ri = if ri > 0 {
                         ri - (mcu_idx % ri)
                     } else {
                         usize::MAX
                     };
-                    let chunk = (mcus_x - mx).min(8).min(rem_ri);
+                    let chunk = (blocks_x - mx).min(8).min(rem_ri);
                     let (src, stride) = load_plane_batch_u8(pixels, w, h, my, mx, chunk, &mut edge);
                     batch8_row_quant(
                         src,
@@ -1575,45 +1807,42 @@ fn encode_interleaved_dct_u8_streaming(
                     )?;
                     mx += chunk;
                     mcu_idx += chunk;
-                    if ri > 0 && mcu_idx < total_mcus && mcu_idx.is_multiple_of(ri) {
+                    if ri > 0 && mcu_idx < total_blocks && mcu_idx.is_multiple_of(ri) {
                         prev_dc[0] = 0;
                         writer.commit_cache(bc);
-                        writer.emit_restart(rst_num);
+                        writer.emit_restart(rst_num)?;
                         bc = writer.write_cache();
                         rst_num = (rst_num + 1) & 7;
                     }
                 }
             }
             writer.commit_cache(bc);
-            writer.flush_ones();
-            out.push(0xFF);
-            out.push(MARKER_EOI);
-            return Ok(out);
+            writer.flush_ones()?;
+            return push_bytes_bounded(out, &[0xFF, MARKER_EOI], max_out_len);
         }
 
         // Streaming MCU-row encode for YCbCr / YCCK / RGB / CMYK.
-        let mcus_x_pad = if ri == 0 || ri.is_multiple_of(8) {
+        let mcus_x_pad = if ri == 0 || (ri.is_multiple_of(8) && mcus_x.is_multiple_of(8)) {
             mcus_x.next_multiple_of(8)
         } else {
-            mcus_x + 7
+            (mcus_x + 7).next_multiple_of(8)
         };
         let mut strip_w = [0usize; 4];
         let mut strip_h = [0usize; 4];
         let mut vh = [1usize; 4];
         let mut vv = [1usize; 4];
-        let mut strips = Vec::with_capacity(nc);
         for (i, comp) in frame.components.iter().enumerate() {
             vh[i] = usize::from(comp.h_samp);
             vv[i] = usize::from(comp.v_samp);
             strip_w[i] = mcus_x_pad * vh[i] * 8;
             strip_h[i] = vv[i] * 8;
-            strips.push(vec![0u8; strip_w[i] * strip_h[i]]);
+            resize_zero(&mut strips_bufs[i], strip_w[i] * strip_h[i]);
         }
-        let mut tmp_a = vec![0u8; w];
-        let mut tmp_b = vec![0u8; w];
-        let mut tmp_c = vec![0u8; w];
-        let mut tmp_d = vec![0u8; w];
-        let mut tmp_rgb = Vec::new();
+        let strips = &mut strips_bufs[..nc];
+        resize_zero(tmp_a, w);
+        resize_zero(tmp_b, w);
+        resize_zero(tmp_c, w);
+        resize_zero(tmp_d, w);
         let mut comp_fqt: [&FastQuantTable; 4] =
             [fast_quants[usize::from(frame.components[0].quant_tbl_no)]
                 .as_ref()
@@ -1635,8 +1864,7 @@ fn encode_interleaved_dct_u8_streaming(
         }
 
         let order_ok = nc == 3
-            && scan
-                .components
+            && scan_comps[..3]
                 .iter()
                 .enumerate()
                 .all(|(i, sc)| sc.comp_idx == i);
@@ -1658,7 +1886,7 @@ fn encode_interleaved_dct_u8_streaming(
         let mut m_cb = [0u64; 8];
         let mut m_cr = [0u64; 8];
 
-        let mut bit_writer = BitWriter::new(&mut out);
+        let mut bit_writer = BitWriter::new_bounded(out, max_out_len);
         let mut bc = bit_writer.write_cache();
         for my in 0..mcus_y {
             fill_interleaved_mcu_strips_u8(
@@ -1669,15 +1897,15 @@ fn encode_interleaved_dct_u8_streaming(
                 max_h_u,
                 max_v_u,
                 frame,
-                &mut strips,
+                strips,
                 &strip_w,
                 &strip_h,
                 config.color_space,
-                &mut tmp_a,
-                &mut tmp_b,
-                &mut tmp_c,
-                &mut tmp_d,
-                &mut tmp_rgb,
+                tmp_a,
+                tmp_b,
+                tmp_c,
+                tmp_d,
+                tmp_rgb,
                 level,
             );
 
@@ -1939,7 +2167,7 @@ fn encode_interleaved_dct_u8_streaming(
                     if ri > 0 && mcu_idx < total_mcus && mcu_idx.is_multiple_of(ri) {
                         prev_dc = [0i32; 4];
                         bit_writer.commit_cache(bc);
-                        bit_writer.emit_restart(rst_num);
+                        bit_writer.emit_restart(rst_num)?;
                         bc = bit_writer.write_cache();
                         rst_num = (rst_num + 1) & 7;
                     }
@@ -1948,7 +2176,7 @@ fn encode_interleaved_dct_u8_streaming(
             }
 
             for mx in 0..mcus_x {
-                for (sc_pos, sc) in scan.components.iter().enumerate() {
+                for (sc_pos, sc) in scan_comps[..nc].iter().enumerate() {
                     let c = sc.comp_idx;
                     let sw = strip_w[c];
                     let fqt = comp_fqt[c];
@@ -1979,17 +2207,15 @@ fn encode_interleaved_dct_u8_streaming(
                 if ri > 0 && mcu_idx < total_mcus && mcu_idx.is_multiple_of(ri) {
                     prev_dc = [0i32; 4];
                     bit_writer.commit_cache(bc);
-                    bit_writer.emit_restart(rst_num);
+                    bit_writer.emit_restart(rst_num)?;
                     bc = bit_writer.write_cache();
                     rst_num = (rst_num + 1) & 7;
                 }
             }
         }
         bit_writer.commit_cache(bc);
-        bit_writer.flush_ones();
-        out.push(0xFF);
-        out.push(MARKER_EOI);
-        return Ok(out);
+        bit_writer.flush_ones()?;
+        return push_bytes_bounded(out, &[0xFF, MARKER_EOI], max_out_len);
     }
 
     // Two-pass (optimize_huffman == true) or Progressive: extract `comp_blocks` using L1 strips!
@@ -1997,23 +2223,22 @@ fn encode_interleaved_dct_u8_streaming(
     let mut comp_block_dims = Vec::with_capacity(nc);
     let mut strip_w = [0usize; 4];
     let mut strip_h = [0usize; 4];
-    let mut strips = Vec::with_capacity(nc);
 
-    for comp in &frame.components {
+    for (idx, comp) in frame.components.iter().enumerate() {
         let bw = mcus_x * usize::from(comp.h_samp);
         let bh = mcus_y * usize::from(comp.v_samp);
         let sw = bw.next_multiple_of(8) * 8;
         comp_blocks.push(vec![[0i16; 64]; bw * bh]);
         comp_block_dims.push((bw, bh));
-        strip_w[comp_block_dims.len() - 1] = sw;
-        strip_h[comp_block_dims.len() - 1] = usize::from(comp.v_samp) * 8;
-        strips.push(vec![0u8; sw * usize::from(comp.v_samp) * 8]);
+        strip_w[idx] = sw;
+        strip_h[idx] = usize::from(comp.v_samp) * 8;
+        resize_zero(&mut strips_bufs[idx], sw * usize::from(comp.v_samp) * 8);
     }
-    let mut tmp_a = vec![0u8; w];
-    let mut tmp_b = vec![0u8; w];
-    let mut tmp_c = vec![0u8; w];
-    let mut tmp_d = vec![0u8; w];
-    let mut tmp_rgb = Vec::new();
+    let strips = &mut strips_bufs[..nc];
+    resize_zero(tmp_a, w);
+    resize_zero(tmp_b, w);
+    resize_zero(tmp_c, w);
+    resize_zero(tmp_d, w);
     let mut comp_fqt_zz: [&FastQuantZz; 4] =
         [fast_zz_quants[usize::from(frame.components[0].quant_tbl_no)]
             .as_ref()
@@ -2037,15 +2262,15 @@ fn encode_interleaved_dct_u8_streaming(
             max_h_u,
             max_v_u,
             frame,
-            &mut strips,
+            strips,
             &strip_w,
             &strip_h,
             config.color_space,
-            &mut tmp_a,
-            &mut tmp_b,
-            &mut tmp_c,
-            &mut tmp_d,
-            &mut tmp_rgb,
+            tmp_a,
+            tmp_b,
+            tmp_c,
+            tmp_d,
+            tmp_rgb,
             level,
         );
         for (c, comp) in frame.components.iter().enumerate() {
@@ -2084,16 +2309,18 @@ fn encode_interleaved_dct_u8_streaming(
         }
     }
 
-    finalize_dct_stream(
+    finalize_dct_stream_into(
         &comp_blocks,
         &comp_block_dims,
         config,
         frame,
-        tables,
+        tables.clone(),
         emit_tables,
         mcus_x,
         mcus_y,
         false,
+        out,
+        max_out_len,
     )
 }
 
@@ -2120,7 +2347,8 @@ fn encode_planes_internal_u8(
             .iter()
             .map(|v| Cow::Borrowed(v.as_slice()))
             .collect();
-        return encode_lossless_internal(
+        let mut out = Vec::new();
+        encode_lossless_internal(
             &u16_cows,
             dims,
             config,
@@ -2130,7 +2358,10 @@ fn encode_planes_internal_u8(
             predictor,
             point_transform,
             is_raw,
-        );
+            &mut out,
+            config.max_output_bytes.unwrap_or(usize::MAX),
+        )?;
+        return Ok(out);
     }
 
     let tables = config.build_base_tables(external_tables)?;
@@ -2181,12 +2412,23 @@ fn encode_planes_internal_u8(
             })
             .collect();
 
+        let max_out_len = config.max_output_bytes.unwrap_or(usize::MAX);
         let est = if nc >= 3 && max_h == 1 && max_v == 1 && config.quality >= 90 {
             (config.width as usize) * (config.height as usize) * 3 / 2
         } else {
             (config.width as usize) * (config.height as usize) * 3 / 4
         };
-        let mut out = Vec::with_capacity(est.max(4096));
+        let mut out = Vec::new();
+        reserve_out_bounded(&mut out, est.max(4096).min(max_out_len), max_out_len)?;
+        let hdr_len = header_preamble_len(
+            config,
+            frame,
+            &tables,
+            emit_tables,
+            is_raw,
+            scan.components.len(),
+        );
+        reserve_out_bounded(&mut out, hdr_len, max_out_len)?;
         write_header_preamble(&mut out, config, frame, is_raw);
         if emit_tables.quant {
             write_dqt_markers(&mut out, &tables);
@@ -2204,12 +2446,11 @@ fn encode_planes_internal_u8(
         let mut rst_num = 0u8;
         let mut coeffs_zz = [0i16; 64];
         let mut block_u8 = [0u8; 64];
-        let mut writer = BitWriter::new(&mut out);
+        let mut writer = BitWriter::new_bounded(&mut out, max_out_len);
         let mut bc = writer.write_cache();
 
         let vh0 = usize::from(frame.components[0].h_samp);
         let vv0 = usize::from(frame.components[0].v_samp);
-        let is_batched_1c = nc == 1 && vh0 == 1 && vv0 == 1;
         let is_batched_420 = nc == 3
             && (vh0, vv0) == (2, 2)
             && frame.components[1..3]
@@ -2227,7 +2468,70 @@ fn encode_planes_internal_u8(
                 .all(|c| c.h_samp == 1 && c.v_samp == 1);
         let is_batched_444 = nc == 3 && max_h == 1 && max_v == 1;
 
-        if is_batched_1c || is_batched_420 || is_batched_422 || is_batched_440 || is_batched_444 {
+        if nc == 1 {
+            let mut edge = [0u8; 8 * 64];
+            let mut batch_row = [[0i16; 8]; 64];
+            let mut m_yt0 = [0u64; 8];
+            let q0 = usize::from(frame.components[0].quant_tbl_no);
+            let fs0 = fast_quants[q0].as_ref().expect("base quantization table");
+            let fqt0 = fast_zz_quants[q0]
+                .as_ref()
+                .expect("base quantization table");
+            let an0 = aan_quants[q0].as_ref();
+            let (dc0, ac0) = scan_tbls[0];
+            let (cw, ch) = dims[0];
+            let blocks_x = cw.div_ceil(8);
+            let blocks_y = ch.div_ceil(8);
+            let total_blocks = blocks_x * blocks_y;
+            let plane0 = planes[0].as_ref();
+            for my in 0..blocks_y {
+                let mut mx = 0usize;
+                while mx < blocks_x {
+                    let rem_ri = if ri > 0 {
+                        ri - (mcu_idx % ri)
+                    } else {
+                        usize::MAX
+                    };
+                    let chunk = (blocks_x - mx).min(8).min(rem_ri);
+                    let (src, stride) =
+                        load_plane_batch_u8(plane0, cw, ch, my, mx, chunk, &mut edge);
+                    batch8_row_quant(
+                        src,
+                        stride,
+                        an0,
+                        fs0,
+                        fqt0,
+                        &mut batch_row,
+                        &mut m_yt0,
+                        level,
+                    );
+                    writer.write_dct_blocks_1c_row(
+                        &mut bc,
+                        &batch_row,
+                        &m_yt0,
+                        chunk,
+                        &mut prev_dc[0],
+                        dc0,
+                        ac0,
+                    )?;
+                    mx += chunk;
+                    mcu_idx += chunk;
+                    if ri > 0 && mcu_idx < total_blocks && mcu_idx.is_multiple_of(ri) {
+                        prev_dc[0] = 0;
+                        writer.commit_cache(bc);
+                        writer.emit_restart(rst_num)?;
+                        bc = writer.write_cache();
+                        rst_num = (rst_num + 1) & 7;
+                    }
+                }
+            }
+            writer.commit_cache(bc);
+            writer.flush_ones()?;
+            push_bytes_bounded(&mut out, &[0xFF, MARKER_EOI], max_out_len)?;
+            return Ok(out);
+        }
+
+        if is_batched_420 || is_batched_422 || is_batched_440 || is_batched_444 {
             let mut edge = [0u8; 8 * 64];
             let mut y_top0 = [[0i16; 8]; 64];
             let mut y_top1 = [[0i16; 8]; 64];
@@ -2258,21 +2562,35 @@ fn encode_planes_internal_u8(
                         usize::MAX
                     };
                     let chunk = (mcus_x - mx).min(8).min(rem_ri);
-                    if is_batched_1c {
-                        let (dc0, ac0) = scan_tbls[0];
-                        let (cw, ch) = dims[0];
-                        let (src, stride) = load_plane_batch_u8(
-                            planes[0].as_ref(),
-                            cw,
-                            ch,
-                            my,
-                            mx,
-                            chunk,
-                            &mut edge,
-                        );
+                    let q1 = usize::from(frame.components[1].quant_tbl_no);
+                    let q2 = usize::from(frame.components[2].quant_tbl_no);
+                    let fs1 = fast_quants[q1].as_ref().expect("base quantization table");
+                    let fs2 = fast_quants[q2].as_ref().expect("base quantization table");
+                    let fq1 = fast_zz_quants[q1]
+                        .as_ref()
+                        .expect("base quantization table");
+                    let fq2 = fast_zz_quants[q2]
+                        .as_ref()
+                        .expect("base quantization table");
+                    let an1 = aan_quants[q1].as_ref();
+                    let an2 = aan_quants[q2].as_ref();
+                    let (dc0, ac0) = scan_tbls[0];
+                    let (dc1, ac1) = scan_tbls[1];
+                    let (dc2, ac2) = scan_tbls[2];
+                    let (cw0, ch0) = dims[0];
+                    let (cw1, ch1) = dims[1];
+                    let (cw2, ch2) = dims[2];
+                    let p0 = planes[0].as_ref();
+                    let p1 = planes[1].as_ref();
+                    let p2 = planes[2].as_ref();
+
+                    if is_batched_420 {
+                        let c0 = (chunk * 2).min(8);
+                        let (s_yt0, st_yt0) =
+                            load_plane_batch_u8(p0, cw0, ch0, my * 2, mx * 2, c0, &mut edge);
                         batch8_row_quant(
-                            src,
-                            stride,
+                            s_yt0,
+                            st_yt0,
                             an0,
                             fs0,
                             fqt0,
@@ -2280,357 +2598,214 @@ fn encode_planes_internal_u8(
                             &mut m_yt0,
                             level,
                         );
-                        writer.write_dct_blocks_1c_row(
-                            &mut bc,
-                            &y_top0,
-                            &m_yt0,
-                            chunk,
-                            &mut prev_dc[0],
-                            dc0,
-                            ac0,
-                        )?;
-                    } else {
-                        let q1 = usize::from(frame.components[1].quant_tbl_no);
-                        let q2 = usize::from(frame.components[2].quant_tbl_no);
-                        let fs1 = fast_quants[q1].as_ref().expect("base quantization table");
-                        let fs2 = fast_quants[q2].as_ref().expect("base quantization table");
-                        let fq1 = fast_zz_quants[q1]
-                            .as_ref()
-                            .expect("base quantization table");
-                        let fq2 = fast_zz_quants[q2]
-                            .as_ref()
-                            .expect("base quantization table");
-                        let an1 = aan_quants[q1].as_ref();
-                        let an2 = aan_quants[q2].as_ref();
-                        let (dc0, ac0) = scan_tbls[0];
-                        let (dc1, ac1) = scan_tbls[1];
-                        let (dc2, ac2) = scan_tbls[2];
-                        let (cw0, ch0) = dims[0];
-                        let (cw1, ch1) = dims[1];
-                        let (cw2, ch2) = dims[2];
-                        let p0 = planes[0].as_ref();
-                        let p1 = planes[1].as_ref();
-                        let p2 = planes[2].as_ref();
-
-                        if is_batched_420 {
-                            let c0 = (chunk * 2).min(8);
-                            let (s_yt0, st_yt0) =
-                                load_plane_batch_u8(p0, cw0, ch0, my * 2, mx * 2, c0, &mut edge);
+                        let (s_yb0, st_yb0) =
+                            load_plane_batch_u8(p0, cw0, ch0, my * 2 + 1, mx * 2, c0, &mut edge);
+                        batch8_row_quant(
+                            s_yb0,
+                            st_yb0,
+                            an0,
+                            fs0,
+                            fqt0,
+                            &mut y_bot0,
+                            &mut m_yb0,
+                            level,
+                        );
+                        if chunk > 4 {
+                            let c1 = chunk * 2 - 8;
+                            let (s_yt1, st_yt1) = load_plane_batch_u8(
+                                p0,
+                                cw0,
+                                ch0,
+                                my * 2,
+                                mx * 2 + 8,
+                                c1,
+                                &mut edge,
+                            );
                             batch8_row_quant(
-                                s_yt0,
-                                st_yt0,
+                                s_yt1,
+                                st_yt1,
                                 an0,
                                 fs0,
                                 fqt0,
-                                &mut y_top0,
-                                &mut m_yt0,
+                                &mut y_top1,
+                                &mut m_yt1,
                                 level,
                             );
-                            let (s_yb0, st_yb0) = load_plane_batch_u8(
+                            let (s_yb1, st_yb1) = load_plane_batch_u8(
                                 p0,
                                 cw0,
                                 ch0,
                                 my * 2 + 1,
-                                mx * 2,
-                                c0,
+                                mx * 2 + 8,
+                                c1,
                                 &mut edge,
                             );
                             batch8_row_quant(
-                                s_yb0,
-                                st_yb0,
+                                s_yb1,
+                                st_yb1,
                                 an0,
                                 fs0,
                                 fqt0,
-                                &mut y_bot0,
-                                &mut m_yb0,
+                                &mut y_bot1,
+                                &mut m_yb1,
                                 level,
                             );
-                            if chunk > 4 {
-                                let c1 = chunk * 2 - 8;
-                                let (s_yt1, st_yt1) = load_plane_batch_u8(
-                                    p0,
-                                    cw0,
-                                    ch0,
-                                    my * 2,
-                                    mx * 2 + 8,
-                                    c1,
-                                    &mut edge,
-                                );
-                                batch8_row_quant(
-                                    s_yt1,
-                                    st_yt1,
-                                    an0,
-                                    fs0,
-                                    fqt0,
-                                    &mut y_top1,
-                                    &mut m_yt1,
-                                    level,
-                                );
-                                let (s_yb1, st_yb1) = load_plane_batch_u8(
-                                    p0,
-                                    cw0,
-                                    ch0,
-                                    my * 2 + 1,
-                                    mx * 2 + 8,
-                                    c1,
-                                    &mut edge,
-                                );
-                                batch8_row_quant(
-                                    s_yb1,
-                                    st_yb1,
-                                    an0,
-                                    fs0,
-                                    fqt0,
-                                    &mut y_bot1,
-                                    &mut m_yb1,
-                                    level,
-                                );
-                            }
-                            let (s_cb, st_cb) =
-                                load_plane_batch_u8(p1, cw1, ch1, my, mx, chunk, &mut edge);
-                            batch8_row_quant(
-                                s_cb,
-                                st_cb,
-                                an1,
-                                fs1,
-                                fq1,
-                                &mut cb_row,
-                                &mut m_cb,
-                                level,
-                            );
-                            let (s_cr, st_cr) =
-                                load_plane_batch_u8(p2, cw2, ch2, my, mx, chunk, &mut edge);
-                            batch8_row_quant(
-                                s_cr,
-                                st_cr,
-                                an2,
-                                fs2,
-                                fq2,
-                                &mut cr_row,
-                                &mut m_cr,
-                                level,
-                            );
-                            writer.write_dct_blocks_420_mcu8_row(
-                                &mut bc,
-                                (&y_top0, &y_top1),
-                                (&y_bot0, &y_bot1),
-                                &cb_row,
-                                &cr_row,
-                                (&m_yt0, &m_yt1),
-                                (&m_yb0, &m_yb1),
-                                &m_cb,
-                                &m_cr,
-                                chunk,
-                                &mut prev_dc,
-                                [dc0, dc1, dc2],
-                                [ac0, ac1, ac2],
-                            )?;
-                        } else if is_batched_422 {
-                            let c0 = (chunk * 2).min(8);
-                            let (s_y0, st_y0) =
-                                load_plane_batch_u8(p0, cw0, ch0, my, mx * 2, c0, &mut edge);
-                            batch8_row_quant(
-                                s_y0,
-                                st_y0,
-                                an0,
-                                fs0,
-                                fqt0,
-                                &mut y_top0,
-                                &mut m_yt0,
-                                level,
-                            );
-                            if chunk > 4 {
-                                let c1 = chunk * 2 - 8;
-                                let (s_y1, st_y1) = load_plane_batch_u8(
-                                    p0,
-                                    cw0,
-                                    ch0,
-                                    my,
-                                    mx * 2 + 8,
-                                    c1,
-                                    &mut edge,
-                                );
-                                batch8_row_quant(
-                                    s_y1,
-                                    st_y1,
-                                    an0,
-                                    fs0,
-                                    fqt0,
-                                    &mut y_top1,
-                                    &mut m_yt1,
-                                    level,
-                                );
-                            }
-                            let (s_cb, st_cb) =
-                                load_plane_batch_u8(p1, cw1, ch1, my, mx, chunk, &mut edge);
-                            batch8_row_quant(
-                                s_cb,
-                                st_cb,
-                                an1,
-                                fs1,
-                                fq1,
-                                &mut cb_row,
-                                &mut m_cb,
-                                level,
-                            );
-                            let (s_cr, st_cr) =
-                                load_plane_batch_u8(p2, cw2, ch2, my, mx, chunk, &mut edge);
-                            batch8_row_quant(
-                                s_cr,
-                                st_cr,
-                                an2,
-                                fs2,
-                                fq2,
-                                &mut cr_row,
-                                &mut m_cr,
-                                level,
-                            );
-                            writer.write_dct_blocks_422_mcu_row(
-                                &mut bc,
-                                &y_top0,
-                                &y_top1,
-                                &cb_row,
-                                &cr_row,
-                                &m_yt0,
-                                &m_yt1,
-                                &m_cb,
-                                &m_cr,
-                                chunk,
-                                &mut prev_dc,
-                                [dc0, dc1, dc2],
-                                [ac0, ac1, ac2],
-                            )?;
-                        } else if is_batched_440 {
-                            let (s_yt, st_yt) =
-                                load_plane_batch_u8(p0, cw0, ch0, my * 2, mx, chunk, &mut edge);
-                            batch8_row_quant(
-                                s_yt,
-                                st_yt,
-                                an0,
-                                fs0,
-                                fqt0,
-                                &mut y_top0,
-                                &mut m_yt0,
-                                level,
-                            );
-                            let (s_yb, st_yb) =
-                                load_plane_batch_u8(p0, cw0, ch0, my * 2 + 1, mx, chunk, &mut edge);
-                            batch8_row_quant(
-                                s_yb,
-                                st_yb,
-                                an0,
-                                fs0,
-                                fqt0,
-                                &mut y_bot0,
-                                &mut m_yb0,
-                                level,
-                            );
-                            let (s_cb, st_cb) =
-                                load_plane_batch_u8(p1, cw1, ch1, my, mx, chunk, &mut edge);
-                            batch8_row_quant(
-                                s_cb,
-                                st_cb,
-                                an1,
-                                fs1,
-                                fq1,
-                                &mut cb_row,
-                                &mut m_cb,
-                                level,
-                            );
-                            let (s_cr, st_cr) =
-                                load_plane_batch_u8(p2, cw2, ch2, my, mx, chunk, &mut edge);
-                            batch8_row_quant(
-                                s_cr,
-                                st_cr,
-                                an2,
-                                fs2,
-                                fq2,
-                                &mut cr_row,
-                                &mut m_cr,
-                                level,
-                            );
-                            writer.write_dct_blocks_440_mcu_row(
-                                &mut bc,
-                                &y_top0,
-                                &y_bot0,
-                                &cb_row,
-                                &cr_row,
-                                &m_yt0,
-                                &m_yb0,
-                                &m_cb,
-                                &m_cr,
-                                chunk,
-                                &mut prev_dc,
-                                [dc0, dc1, dc2],
-                                [ac0, ac1, ac2],
-                            )?;
-                        } else {
-                            let (s_y, st_y) =
-                                load_plane_batch_u8(p0, cw0, ch0, my, mx, chunk, &mut edge);
-                            batch8_row_quant(
-                                s_y,
-                                st_y,
-                                an0,
-                                fs0,
-                                fqt0,
-                                &mut y_top0,
-                                &mut m_yt0,
-                                level,
-                            );
-                            let (s_cb, st_cb) =
-                                load_plane_batch_u8(p1, cw1, ch1, my, mx, chunk, &mut edge);
-                            batch8_row_quant(
-                                s_cb,
-                                st_cb,
-                                an1,
-                                fs1,
-                                fq1,
-                                &mut cb_row,
-                                &mut m_cb,
-                                level,
-                            );
-                            let (s_cr, st_cr) =
-                                load_plane_batch_u8(p2, cw2, ch2, my, mx, chunk, &mut edge);
-                            batch8_row_quant(
-                                s_cr,
-                                st_cr,
-                                an2,
-                                fs2,
-                                fq2,
-                                &mut cr_row,
-                                &mut m_cr,
-                                level,
-                            );
-                            writer.write_dct_blocks_444_mcu8_row(
-                                &mut bc,
-                                &y_top0,
-                                &cb_row,
-                                &cr_row,
-                                &m_yt0,
-                                &m_cb,
-                                &m_cr,
-                                chunk,
-                                &mut prev_dc,
-                                [dc0, dc1, dc2],
-                                [ac0, ac1, ac2],
-                            )?;
                         }
+                        let (s_cb, st_cb) =
+                            load_plane_batch_u8(p1, cw1, ch1, my, mx, chunk, &mut edge);
+                        batch8_row_quant(s_cb, st_cb, an1, fs1, fq1, &mut cb_row, &mut m_cb, level);
+                        let (s_cr, st_cr) =
+                            load_plane_batch_u8(p2, cw2, ch2, my, mx, chunk, &mut edge);
+                        batch8_row_quant(s_cr, st_cr, an2, fs2, fq2, &mut cr_row, &mut m_cr, level);
+                        writer.write_dct_blocks_420_mcu8_row(
+                            &mut bc,
+                            (&y_top0, &y_top1),
+                            (&y_bot0, &y_bot1),
+                            &cb_row,
+                            &cr_row,
+                            (&m_yt0, &m_yt1),
+                            (&m_yb0, &m_yb1),
+                            &m_cb,
+                            &m_cr,
+                            chunk,
+                            &mut prev_dc,
+                            [dc0, dc1, dc2],
+                            [ac0, ac1, ac2],
+                        )?;
+                    } else if is_batched_422 {
+                        let c0 = (chunk * 2).min(8);
+                        let (s_y0, st_y0) =
+                            load_plane_batch_u8(p0, cw0, ch0, my, mx * 2, c0, &mut edge);
+                        batch8_row_quant(
+                            s_y0,
+                            st_y0,
+                            an0,
+                            fs0,
+                            fqt0,
+                            &mut y_top0,
+                            &mut m_yt0,
+                            level,
+                        );
+                        if chunk > 4 {
+                            let c1 = chunk * 2 - 8;
+                            let (s_y1, st_y1) =
+                                load_plane_batch_u8(p0, cw0, ch0, my, mx * 2 + 8, c1, &mut edge);
+                            batch8_row_quant(
+                                s_y1,
+                                st_y1,
+                                an0,
+                                fs0,
+                                fqt0,
+                                &mut y_top1,
+                                &mut m_yt1,
+                                level,
+                            );
+                        }
+                        let (s_cb, st_cb) =
+                            load_plane_batch_u8(p1, cw1, ch1, my, mx, chunk, &mut edge);
+                        batch8_row_quant(s_cb, st_cb, an1, fs1, fq1, &mut cb_row, &mut m_cb, level);
+                        let (s_cr, st_cr) =
+                            load_plane_batch_u8(p2, cw2, ch2, my, mx, chunk, &mut edge);
+                        batch8_row_quant(s_cr, st_cr, an2, fs2, fq2, &mut cr_row, &mut m_cr, level);
+                        writer.write_dct_blocks_422_mcu_row(
+                            &mut bc,
+                            &y_top0,
+                            &y_top1,
+                            &cb_row,
+                            &cr_row,
+                            &m_yt0,
+                            &m_yt1,
+                            &m_cb,
+                            &m_cr,
+                            chunk,
+                            &mut prev_dc,
+                            [dc0, dc1, dc2],
+                            [ac0, ac1, ac2],
+                        )?;
+                    } else if is_batched_440 {
+                        let (s_yt, st_yt) =
+                            load_plane_batch_u8(p0, cw0, ch0, my * 2, mx, chunk, &mut edge);
+                        batch8_row_quant(
+                            s_yt,
+                            st_yt,
+                            an0,
+                            fs0,
+                            fqt0,
+                            &mut y_top0,
+                            &mut m_yt0,
+                            level,
+                        );
+                        let (s_yb, st_yb) =
+                            load_plane_batch_u8(p0, cw0, ch0, my * 2 + 1, mx, chunk, &mut edge);
+                        batch8_row_quant(
+                            s_yb,
+                            st_yb,
+                            an0,
+                            fs0,
+                            fqt0,
+                            &mut y_bot0,
+                            &mut m_yb0,
+                            level,
+                        );
+                        let (s_cb, st_cb) =
+                            load_plane_batch_u8(p1, cw1, ch1, my, mx, chunk, &mut edge);
+                        batch8_row_quant(s_cb, st_cb, an1, fs1, fq1, &mut cb_row, &mut m_cb, level);
+                        let (s_cr, st_cr) =
+                            load_plane_batch_u8(p2, cw2, ch2, my, mx, chunk, &mut edge);
+                        batch8_row_quant(s_cr, st_cr, an2, fs2, fq2, &mut cr_row, &mut m_cr, level);
+                        writer.write_dct_blocks_440_mcu_row(
+                            &mut bc,
+                            &y_top0,
+                            &y_bot0,
+                            &cb_row,
+                            &cr_row,
+                            &m_yt0,
+                            &m_yb0,
+                            &m_cb,
+                            &m_cr,
+                            chunk,
+                            &mut prev_dc,
+                            [dc0, dc1, dc2],
+                            [ac0, ac1, ac2],
+                        )?;
+                    } else {
+                        let (s_y, st_y) =
+                            load_plane_batch_u8(p0, cw0, ch0, my, mx, chunk, &mut edge);
+                        batch8_row_quant(s_y, st_y, an0, fs0, fqt0, &mut y_top0, &mut m_yt0, level);
+                        let (s_cb, st_cb) =
+                            load_plane_batch_u8(p1, cw1, ch1, my, mx, chunk, &mut edge);
+                        batch8_row_quant(s_cb, st_cb, an1, fs1, fq1, &mut cb_row, &mut m_cb, level);
+                        let (s_cr, st_cr) =
+                            load_plane_batch_u8(p2, cw2, ch2, my, mx, chunk, &mut edge);
+                        batch8_row_quant(s_cr, st_cr, an2, fs2, fq2, &mut cr_row, &mut m_cr, level);
+                        writer.write_dct_blocks_444_mcu8_row(
+                            &mut bc,
+                            &y_top0,
+                            &cb_row,
+                            &cr_row,
+                            &m_yt0,
+                            &m_cb,
+                            &m_cr,
+                            chunk,
+                            &mut prev_dc,
+                            [dc0, dc1, dc2],
+                            [ac0, ac1, ac2],
+                        )?;
                     }
                     mx += chunk;
                     mcu_idx += chunk;
                     if ri > 0 && mcu_idx < total_mcus && mcu_idx.is_multiple_of(ri) {
                         prev_dc = [0i32; 4];
                         writer.commit_cache(bc);
-                        writer.emit_restart(rst_num);
+                        writer.emit_restart(rst_num)?;
                         bc = writer.write_cache();
                         rst_num = (rst_num + 1) & 7;
                     }
                 }
             }
             writer.commit_cache(bc);
-            writer.flush_ones();
-            out.push(0xFF);
-            out.push(MARKER_EOI);
+            writer.flush_ones()?;
+            push_bytes_bounded(&mut out, &[0xFF, MARKER_EOI], max_out_len)?;
             return Ok(out);
         }
 
@@ -2692,16 +2867,15 @@ fn encode_planes_internal_u8(
                 if ri > 0 && mcu_idx < total_mcus && mcu_idx.is_multiple_of(ri) {
                     prev_dc = [0i32; 4];
                     writer.commit_cache(bc);
-                    writer.emit_restart(rst_num);
+                    writer.emit_restart(rst_num)?;
                     bc = writer.write_cache();
                     rst_num = (rst_num + 1) & 7;
                 }
             }
         }
         writer.commit_cache(bc);
-        writer.flush_ones();
-        out.push(0xFF);
-        out.push(MARKER_EOI);
+        writer.flush_ones()?;
+        push_bytes_bounded(&mut out, &[0xFF, MARKER_EOI], max_out_len)?;
         return Ok(out);
     }
 
@@ -2772,7 +2946,8 @@ fn encode_planes_internal_u16(
         point_transform,
     } = config.mode
     {
-        return encode_lossless_internal(
+        let mut out = Vec::new();
+        encode_lossless_internal(
             planes,
             dims,
             config,
@@ -2782,7 +2957,10 @@ fn encode_planes_internal_u16(
             predictor,
             point_transform,
             is_raw,
-        );
+            &mut out,
+            config.max_output_bytes.unwrap_or(usize::MAX),
+        )?;
+        return Ok(out);
     }
 
     let tables = config.build_base_tables(external_tables)?;
@@ -2834,6 +3012,51 @@ fn encode_planes_internal_u16(
         mcus_y,
         is_raw,
     )
+}
+
+fn header_preamble_len(
+    config: &EncodeConfig,
+    frame: &FrameHeader,
+    tables: &Tables,
+    emit_tables: TablesMode,
+    is_raw: bool,
+    sos_comps: usize,
+) -> usize {
+    let mut len = 2usize + 10 + frame.components.len() * 3; // SOI + SOF
+    if !is_raw
+        && config.write_jfif
+        && matches!(
+            config.color_space,
+            ColorSpace::Grayscale | ColorSpace::YCbCr
+        )
+    {
+        len += 18;
+    }
+    if config.write_adobe_app14
+        && matches!(
+            config.color_space,
+            ColorSpace::Rgb | ColorSpace::Cmyk | ColorSpace::Ycck
+        )
+    {
+        len += 16;
+    }
+    if config.restart_interval > 0 {
+        len += 6;
+    }
+    if emit_tables.quant {
+        for q in tables.quant.iter().flatten() {
+            len += if q.needs_16bit() { 133 } else { 69 };
+        }
+    }
+    if emit_tables.huff {
+        for spec in tables.dc_huff.iter().chain(&tables.ac_huff).flatten() {
+            len += 21 + spec.values.len();
+        }
+    }
+    if sos_comps > 0 {
+        len += 8 + 2 * sos_comps;
+    }
+    len
 }
 
 fn write_header_preamble(
@@ -2925,19 +3148,39 @@ fn write_sof_marker(out: &mut Vec<u8>, frame: &FrameHeader) {
     }
 }
 
-fn write_sos_marker(out: &mut Vec<u8>, frame: &FrameHeader, scan: &ScanHeader) {
-    let seg_len = 2 + 1 + scan.components.len() * 2 + 3;
+fn write_sos_components(
+    out: &mut Vec<u8>,
+    frame: &FrameHeader,
+    components: &[ScanComponentSpec],
+    ss: u8,
+    se: u8,
+    ah: u8,
+    al: u8,
+) {
+    let seg_len = 2 + 1 + components.len() * 2 + 3;
     out.push(0xFF);
     out.push(MARKER_SOS);
     out.extend_from_slice(&(seg_len as u16).to_be_bytes());
-    out.push(scan.components.len() as u8);
-    for sc in &scan.components {
+    out.push(components.len() as u8);
+    for sc in components {
         out.push(frame.components[sc.comp_idx].id);
         out.push((sc.dc_tbl_no << 4) | sc.ac_tbl_no);
     }
-    out.push(scan.ss);
-    out.push(scan.se);
-    out.push((scan.ah << 4) | scan.al);
+    out.push(ss);
+    out.push(se);
+    out.push((ah << 4) | al);
+}
+
+fn write_sos_marker(out: &mut Vec<u8>, frame: &FrameHeader, scan: &ScanHeader) {
+    write_sos_components(
+        out,
+        frame,
+        &scan.components,
+        scan.ss,
+        scan.se,
+        scan.ah,
+        scan.al,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2951,7 +3194,9 @@ fn encode_lossless_internal(
     predictor: u8,
     point_transform: u8,
     is_raw: bool,
-) -> Result<Vec<u8>> {
+    out: &mut Vec<u8>,
+    max_out_len: usize,
+) -> Result<()> {
     let mut tables = config.build_base_tables(external_tables)?;
     let scan_comps: Vec<ScanComponentSpec> = (0..frame.components.len())
         .map(|i| ScanComponentSpec {
@@ -2980,6 +3225,7 @@ fn encode_lossless_internal(
             None,
             Some(&mut freqs),
             &mut dummy_out,
+            usize::MAX,
         )?;
         tables.dc_huff[0] = Some(optimize_huffman_table(&freqs[0]));
         if frame.components.len() > 1 {
@@ -3007,13 +3253,26 @@ fn encode_lossless_internal(
         dc0.clone()
     };
 
-    let mut out = Vec::with_capacity(planes[0].len() + 256);
-    write_header_preamble(&mut out, config, frame, is_raw);
+    let init_est = (planes[0].len() + 256).min(max_out_len.saturating_sub(out.len()));
+    reserve_out_bounded(out, init_est, max_out_len)?;
+    let hdr_len = header_preamble_len(
+        config,
+        frame,
+        &tables,
+        TablesMode {
+            quant: false,
+            huff: emit_tables.huff,
+        },
+        is_raw,
+        scan.components.len(),
+    );
+    reserve_out_bounded(out, hdr_len, max_out_len)?;
+    write_header_preamble(out, config, frame, is_raw);
     if emit_tables.huff {
-        write_dht_markers(&mut out, &tables);
+        write_dht_markers(out, &tables);
     }
-    write_sof_marker(&mut out, frame);
-    write_sos_marker(&mut out, frame, &scan);
+    write_sof_marker(out, frame);
+    write_sos_marker(out, frame, &scan);
 
     let enc_tbls = [&dc0, &dc1, &dc0, &dc0];
     encode_lossless_scan(
@@ -3024,19 +3283,18 @@ fn encode_lossless_internal(
         config.restart_interval,
         Some(&enc_tbls),
         None,
-        &mut out,
+        out,
+        max_out_len,
     )?;
 
-    out.push(0xFF);
-    out.push(MARKER_EOI);
-    Ok(out)
+    push_bytes_bounded(out, &[0xFF, MARKER_EOI], max_out_len)
 }
 
-type ScanHuffEncoders = ([Option<HuffEncodeTable>; 4], [Option<HuffEncodeTable>; 4]);
+type ScanHuffEncoders = (Vec<Option<HuffEncodeTable>>, Vec<Option<HuffEncodeTable>>);
 
 fn build_scan_huff_tables(tables: &Tables, scan: &ScanHeader) -> Result<ScanHuffEncoders> {
-    let mut dc_enc: [Option<HuffEncodeTable>; 4] = [None, None, None, None];
-    let mut ac_enc: [Option<HuffEncodeTable>; 4] = [None, None, None, None];
+    let mut dc_enc: Vec<Option<HuffEncodeTable>> = vec![None; 4];
+    let mut ac_enc: Vec<Option<HuffEncodeTable>> = vec![None; 4];
     for sc in &scan.components {
         let d_idx = usize::from(sc.dc_tbl_no);
         if dc_enc[d_idx].is_none() {
@@ -3062,34 +3320,78 @@ fn finalize_dct_stream(
     comp_block_dims: &[(usize, usize)],
     config: &EncodeConfig,
     frame: &FrameHeader,
-    mut tables: Tables,
+    tables: Tables,
     emit_tables: TablesMode,
     mcus_x: usize,
     mcus_y: usize,
     is_raw: bool,
 ) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(mcus_x * mcus_y * 64 + 512);
-    write_header_preamble(&mut out, config, frame, is_raw);
-    if emit_tables.quant {
-        write_dqt_markers(&mut out, &tables);
-    }
+    let mut out = Vec::new();
+    finalize_dct_stream_into(
+        comp_blocks,
+        comp_block_dims,
+        config,
+        frame,
+        tables,
+        emit_tables,
+        mcus_x,
+        mcus_y,
+        is_raw,
+        &mut out,
+        config.max_output_bytes.unwrap_or(usize::MAX),
+    )?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_dct_stream_into(
+    comp_blocks: &[Vec<[i16; 64]>],
+    comp_block_dims: &[(usize, usize)],
+    config: &EncodeConfig,
+    frame: &FrameHeader,
+    mut tables: Tables,
+    emit_tables: TablesMode,
+    mcus_x: usize,
+    mcus_y: usize,
+    is_raw: bool,
+    out: &mut Vec<u8>,
+    max_out_len: usize,
+) -> Result<()> {
+    let init_est = (mcus_x * mcus_y * 64 + 512).min(max_out_len.saturating_sub(out.len()));
+    reserve_out_bounded(out, init_est, max_out_len)?;
 
     if matches!(config.mode, EncodingMode::Progressive) {
-        write_sof_marker(&mut out, frame);
+        let hdr_len = header_preamble_len(
+            config,
+            frame,
+            &tables,
+            TablesMode {
+                quant: emit_tables.quant,
+                huff: false,
+            },
+            is_raw,
+            0,
+        );
+        reserve_out_bounded(out, hdr_len, max_out_len)?;
+        write_header_preamble(out, config, frame, is_raw);
+        if emit_tables.quant {
+            write_dqt_markers(out, &tables);
+        }
+        write_sof_marker(out, frame);
         encode_progressive_scans(
             comp_blocks,
             comp_block_dims,
+            config.color_space == ColorSpace::YCbCr && config.precision <= 8,
             frame,
             &tables,
             emit_tables,
             config.restart_interval,
             mcus_x,
             mcus_y,
-            &mut out,
+            out,
+            max_out_len,
         )?;
-        out.push(0xFF);
-        out.push(MARKER_EOI);
-        return Ok(out);
+        return push_bytes_bounded(out, &[0xFF, MARKER_EOI], max_out_len);
     }
 
     // Sequential SOF0 / SOF1.
@@ -3154,11 +3456,24 @@ fn finalize_dct_stream(
         })
         .collect();
 
-    if emit_tables.huff {
-        write_dht_markers(&mut out, &tables);
+    let hdr_len = header_preamble_len(
+        config,
+        frame,
+        &tables,
+        emit_tables,
+        is_raw,
+        scan.components.len(),
+    );
+    reserve_out_bounded(out, hdr_len, max_out_len)?;
+    write_header_preamble(out, config, frame, is_raw);
+    if emit_tables.quant {
+        write_dqt_markers(out, &tables);
     }
-    write_sof_marker(&mut out, frame);
-    write_sos_marker(&mut out, frame, &scan);
+    if emit_tables.huff {
+        write_dht_markers(out, &tables);
+    }
+    write_sof_marker(out, frame);
+    write_sos_marker(out, frame, &scan);
 
     write_sequential_scan(
         comp_blocks,
@@ -3169,12 +3484,31 @@ fn finalize_dct_stream(
         mcus_x,
         mcus_y,
         &scan_tbls,
-        &mut out,
+        out,
+        max_out_len,
     )?;
 
-    out.push(0xFF);
-    out.push(MARKER_EOI);
-    Ok(out)
+    push_bytes_bounded(out, &[0xFF, MARKER_EOI], max_out_len)
+}
+
+#[inline]
+fn scan_mcu_dims(
+    frame: &FrameHeader,
+    scan: &ScanHeader,
+    interleaved_mcus_x: usize,
+    interleaved_mcus_y: usize,
+) -> (usize, usize) {
+    if scan.components.len() == 1 {
+        let comp = &frame.components[scan.components[0].comp_idx];
+        let max_h = frame.components.iter().map(|c| c.h_samp).max().unwrap_or(1);
+        let max_v = frame.components.iter().map(|c| c.v_samp).max().unwrap_or(1);
+        let cw = (usize::from(frame.width) * usize::from(comp.h_samp)).div_ceil(usize::from(max_h));
+        let ch =
+            (usize::from(frame.height) * usize::from(comp.v_samp)).div_ceil(usize::from(max_v));
+        (cw.div_ceil(8), ch.div_ceil(8))
+    } else {
+        (interleaved_mcus_x, interleaved_mcus_y)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3190,11 +3524,7 @@ fn count_sequential_freqs(
     ac_freqs: &mut [[u64; 257]; 2],
 ) {
     let ns = scan.components.len();
-    let (mcus_x, mcus_y) = if ns == 1 {
-        comp_block_dims[scan.components[0].comp_idx]
-    } else {
-        (interleaved_mcus_x, interleaved_mcus_y)
-    };
+    let (mcus_x, mcus_y) = scan_mcu_dims(frame, scan, interleaved_mcus_x, interleaved_mcus_y);
     let total_mcus = mcus_x * mcus_y;
     let ri = usize::from(restart_interval);
     let mut prev_dc = [0i32; 4];
@@ -3246,17 +3576,14 @@ fn write_sequential_scan(
     interleaved_mcus_y: usize,
     scan_tbls: &[(&HuffEncodeTable, &HuffEncodeTable)],
     out: &mut Vec<u8>,
+    max_out_len: usize,
 ) -> Result<()> {
     let ns = scan.components.len();
-    let (mcus_x, mcus_y) = if ns == 1 {
-        comp_block_dims[scan.components[0].comp_idx]
-    } else {
-        (interleaved_mcus_x, interleaved_mcus_y)
-    };
+    let (mcus_x, mcus_y) = scan_mcu_dims(frame, scan, interleaved_mcus_x, interleaved_mcus_y);
     let total_mcus = mcus_x * mcus_y;
     let ri = usize::from(restart_interval);
 
-    let mut writer = BitWriter::new(out);
+    let mut writer = BitWriter::new_bounded(out, max_out_len);
     let mut bc = writer.write_cache();
     let mut prev_dc = [0i32; 4];
     let mut mcu_idx = 0usize;
@@ -3294,7 +3621,7 @@ fn write_sequential_scan(
             if ri > 0 && mcu_idx < total_mcus && mcu_idx.is_multiple_of(ri) {
                 prev_dc = [0i32; 4];
                 writer.commit_cache(bc);
-                writer.emit_restart(rst_num);
+                writer.emit_restart(rst_num)?;
                 bc = writer.write_cache();
                 rst_num = (rst_num + 1) & 7;
             }
@@ -3302,14 +3629,14 @@ fn write_sequential_scan(
     }
 
     writer.commit_cache(bc);
-    writer.flush_ones();
-    Ok(())
+    writer.flush_ones()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn encode_progressive_scans(
     comp_blocks: &[Vec<[i16; 64]>],
     comp_block_dims: &[(usize, usize)],
+    is_ycbcr_8bit: bool,
     frame: &FrameHeader,
     tables: &Tables,
     emit_tables: TablesMode,
@@ -3317,10 +3644,12 @@ fn encode_progressive_scans(
     interleaved_mcus_x: usize,
     interleaved_mcus_y: usize,
     out: &mut Vec<u8>,
+    max_out_len: usize,
 ) -> Result<()> {
     let nc = frame.components.len();
     let max_h = frame.components.iter().map(|c| c.h_samp).max().unwrap_or(1);
     let max_v = frame.components.iter().map(|c| c.v_samp).max().unwrap_or(1);
+    let level = SimdLevel::detect();
 
     let mut scans = Vec::new();
     let dc_comps: Vec<ScanComponentSpec> = (0..nc)
@@ -3330,77 +3659,114 @@ fn encode_progressive_scans(
             ac_tbl_no: 0,
         })
         .collect();
-    // Initial DC scan with point transform Al = 1.
-    scans.push(ScanHeader {
-        components: dc_comps.clone(),
-        ss: 0,
-        se: 0,
-        ah: 0,
-        al: 1,
-    });
-    // First-pass spectral selection AC scans (Al = 2) per component.
-    for c in 0..nc {
-        let tbl_no = u8::from(c != 0);
-        scans.push(ScanHeader {
+    if nc == 3 && is_ycbcr_8bit {
+        let single_ac = |comp_idx: usize, ss: u8, se: u8, ah: u8, al: u8| ScanHeader {
             components: vec![ScanComponentSpec {
-                comp_idx: c,
+                comp_idx,
                 dc_tbl_no: 0,
-                ac_tbl_no: tbl_no,
+                ac_tbl_no: u8::from(comp_idx != 0),
             }],
-            ss: 1,
-            se: 5,
+            ss,
+            se,
+            ah,
+            al,
+        };
+        // Standard 10-scan `YCbCr` progression (matches `libjpeg` `jpeg_simple_progression`).
+        scans.push(ScanHeader {
+            components: dc_comps.clone(),
+            ss: 0,
+            se: 0,
             ah: 0,
-            al: 2,
-        });
-        scans.push(ScanHeader {
-            components: vec![ScanComponentSpec {
-                comp_idx: c,
-                dc_tbl_no: 0,
-                ac_tbl_no: tbl_no,
-            }],
-            ss: 6,
-            se: 63,
-            ah: 0,
-            al: 2,
-        });
-    }
-    // AC refinement bit 1 (Ah=2 -> Al=1).
-    for c in 0..nc {
-        let tbl_no = u8::from(c != 0);
-        scans.push(ScanHeader {
-            components: vec![ScanComponentSpec {
-                comp_idx: c,
-                dc_tbl_no: 0,
-                ac_tbl_no: tbl_no,
-            }],
-            ss: 1,
-            se: 63,
-            ah: 2,
             al: 1,
         });
-    }
-    // DC refinement (Ah=1 -> Al=0).
-    scans.push(ScanHeader {
-        components: dc_comps,
-        ss: 0,
-        se: 0,
-        ah: 1,
-        al: 0,
-    });
-    // Final AC refinement bit 0 (Ah=1 -> Al=0).
-    for c in 0..nc {
-        let tbl_no = u8::from(c != 0);
+        scans.push(single_ac(0, 1, 5, 0, 2));
+        scans.push(single_ac(0, 6, 63, 0, 2));
+        scans.push(single_ac(0, 1, 63, 2, 1));
+        scans.push(single_ac(1, 1, 63, 0, 1));
+        scans.push(single_ac(2, 1, 63, 0, 1));
         scans.push(ScanHeader {
-            components: vec![ScanComponentSpec {
-                comp_idx: c,
-                dc_tbl_no: 0,
-                ac_tbl_no: tbl_no,
-            }],
-            ss: 1,
-            se: 63,
+            components: dc_comps,
+            ss: 0,
+            se: 0,
             ah: 1,
             al: 0,
         });
+        scans.push(single_ac(1, 1, 63, 1, 0));
+        scans.push(single_ac(2, 1, 63, 1, 0));
+        scans.push(single_ac(0, 1, 63, 1, 0));
+    } else {
+        // Initial DC scan with point transform Al = 1.
+        scans.push(ScanHeader {
+            components: dc_comps.clone(),
+            ss: 0,
+            se: 0,
+            ah: 0,
+            al: 1,
+        });
+        // First-pass spectral selection AC scans (Al = 2) per component.
+        for c in 0..nc {
+            let tbl_no = u8::from(c != 0);
+            scans.push(ScanHeader {
+                components: vec![ScanComponentSpec {
+                    comp_idx: c,
+                    dc_tbl_no: 0,
+                    ac_tbl_no: tbl_no,
+                }],
+                ss: 1,
+                se: 5,
+                ah: 0,
+                al: 2,
+            });
+            scans.push(ScanHeader {
+                components: vec![ScanComponentSpec {
+                    comp_idx: c,
+                    dc_tbl_no: 0,
+                    ac_tbl_no: tbl_no,
+                }],
+                ss: 6,
+                se: 63,
+                ah: 0,
+                al: 2,
+            });
+        }
+        // AC refinement bit 1 (Ah=2 -> Al=1).
+        for c in 0..nc {
+            let tbl_no = u8::from(c != 0);
+            scans.push(ScanHeader {
+                components: vec![ScanComponentSpec {
+                    comp_idx: c,
+                    dc_tbl_no: 0,
+                    ac_tbl_no: tbl_no,
+                }],
+                ss: 1,
+                se: 63,
+                ah: 2,
+                al: 1,
+            });
+        }
+        // DC refinement (Ah=1 -> Al=0).
+        scans.push(ScanHeader {
+            components: dc_comps,
+            ss: 0,
+            se: 0,
+            ah: 1,
+            al: 0,
+        });
+        // Final AC refinement bit 0 (Ah=1 -> Al=0).
+        for c in 0..nc {
+            let tbl_no = u8::from(c != 0);
+            scans.push(ScanHeader {
+                components: vec![ScanComponentSpec {
+                    comp_idx: c,
+                    dc_tbl_no: 0,
+                    ac_tbl_no: tbl_no,
+                }],
+                ss: 1,
+                se: 63,
+                ah: 1,
+                al: 0,
+            });
+        }
     }
 
     // Prebuild external Huffman tables if `!emit_tables.huff`.
@@ -3424,11 +3790,15 @@ fn encode_progressive_scans(
     };
 
     let mut ac_first_masks: Vec<u64> = Vec::new();
+    let mut cached_al2_comp: Option<usize> = None;
     let mut ac_refine_masks: Vec<(u64, u64)> = Vec::new();
+    let mut eob_refine_bits: Vec<(u64, u8)> = Vec::with_capacity(256);
 
     for scan in &scans {
+        let sos_len = 8 + 2 * scan.components.len();
         if scan.ss == 0 && scan.ah > 0 {
             // DC refinement uses no Huffman table.
+            reserve_out_bounded(out, sos_len, max_out_len)?;
             write_sos_marker(out, frame, scan);
             encode_prog_dc_refine(
                 comp_blocks,
@@ -3439,7 +3809,8 @@ fn encode_progressive_scans(
                 interleaved_mcus_x,
                 interleaved_mcus_y,
                 out,
-            );
+                max_out_len,
+            )?;
             continue;
         }
 
@@ -3447,8 +3818,7 @@ fn encode_progressive_scans(
             // DC first scan.
             let (t0, t1) = if emit_tables.huff {
                 let mut freqs = [[0u64; 257]; 2];
-                let mut dummy = Vec::new();
-                encode_prog_dc_first(
+                count_prog_dc_first_freqs(
                     comp_blocks,
                     comp_block_dims,
                     frame,
@@ -3456,15 +3826,15 @@ fn encode_progressive_scans(
                     restart_interval,
                     interleaved_mcus_x,
                     interleaved_mcus_y,
-                    None,
-                    Some(&mut freqs),
-                    &mut dummy,
-                )?;
+                    &mut freqs,
+                );
                 let dc0 = optimize_huffman_table(&freqs[0]);
+                reserve_out_bounded(out, 21 + dc0.values.len(), max_out_len)?;
                 write_dht_marker(out, 0, 0, &dc0);
                 let e0 = HuffEncodeTable::from_spec(&dc0).expect("valid optimized DC table");
                 let e1 = if nc > 1 {
                     let dc1 = optimize_huffman_table(&freqs[1]);
+                    reserve_out_bounded(out, 21 + dc1.values.len(), max_out_len)?;
                     write_dht_marker(out, 0, 1, &dc1);
                     HuffEncodeTable::from_spec(&dc1).expect("valid optimized DC table")
                 } else {
@@ -3481,6 +3851,7 @@ fn encode_progressive_scans(
                 (e0, e1)
             };
             let enc = [&t0, &t1];
+            reserve_out_bounded(out, sos_len, max_out_len)?;
             write_sos_marker(out, frame, scan);
             encode_prog_dc_first(
                 comp_blocks,
@@ -3490,9 +3861,9 @@ fn encode_progressive_scans(
                 restart_interval,
                 interleaved_mcus_x,
                 interleaved_mcus_y,
-                Some(&enc),
-                None,
+                &enc,
                 out,
+                max_out_len,
             )?;
         } else if scan.ah == 0 {
             // AC first scan (non-interleaved, 1 component).
@@ -3507,24 +3878,38 @@ fn encode_progressive_scans(
             let stride_bw = comp_block_dims[comp_idx].0;
             let ac_tbl_no = scan.components[0].ac_tbl_no;
 
+            let reuse_al2 = scan.al == 2 && scan.ss == 6 && cached_al2_comp == Some(comp_idx);
             let enc = if emit_tables.huff {
                 let mut freqs = [0u64; 257];
-                let mut dummy = Vec::new();
-                encode_prog_ac_first(
-                    &comp_blocks[comp_idx],
-                    stride_bw,
-                    active_bw,
-                    active_bh,
-                    scan,
-                    restart_interval,
-                    None,
-                    false,
-                    Some(&mut freqs),
-                    Some(&mut ac_first_masks),
-                    None,
-                    &mut dummy,
-                )?;
+                if reuse_al2 {
+                    count_prog_ac_first_freqs_cached(
+                        &comp_blocks[comp_idx],
+                        stride_bw,
+                        active_bw,
+                        active_bh,
+                        scan,
+                        restart_interval,
+                        &ac_first_masks,
+                        &mut freqs,
+                    );
+                } else {
+                    count_prog_ac_first_freqs(
+                        &comp_blocks[comp_idx],
+                        stride_bw,
+                        active_bw,
+                        active_bh,
+                        scan,
+                        restart_interval,
+                        level,
+                        &mut freqs,
+                        &mut ac_first_masks,
+                    );
+                    if scan.al == 2 && scan.ss == 1 {
+                        cached_al2_comp = Some(comp_idx);
+                    }
+                }
                 let ac_spec = optimize_huffman_table(&freqs);
+                reserve_out_bounded(out, 21 + ac_spec.values.len(), max_out_len)?;
                 write_dht_marker(out, 1, ac_tbl_no, &ac_spec);
                 HuffEncodeTable::from_spec(&ac_spec).expect("valid optimized AC table")
             } else {
@@ -3532,20 +3917,21 @@ fn encode_progressive_scans(
                     .clone()
                     .expect("base progressive AC table")
             };
+            reserve_out_bounded(out, sos_len, max_out_len)?;
             write_sos_marker(out, frame, scan);
-            encode_prog_ac_first(
+            encode_prog_ac_first_write(
                 &comp_blocks[comp_idx],
                 stride_bw,
                 active_bw,
                 active_bh,
                 scan,
                 restart_interval,
-                Some(&enc),
+                &enc,
                 !emit_tables.huff,
-                None,
-                None,
                 emit_tables.huff.then_some(ac_first_masks.as_slice()),
+                level,
                 out,
+                max_out_len,
             )?;
         } else {
             // AC refinement scan (non-interleaved, 1 component).
@@ -3562,22 +3948,19 @@ fn encode_progressive_scans(
 
             let enc = if emit_tables.huff {
                 let mut freqs = [0u64; 257];
-                let mut dummy = Vec::new();
-                encode_prog_ac_refine(
+                count_prog_ac_refine_freqs(
                     &comp_blocks[comp_idx],
                     stride_bw,
                     active_bw,
                     active_bh,
                     scan,
                     restart_interval,
-                    None,
-                    false,
-                    Some(&mut freqs),
-                    Some(&mut ac_refine_masks),
-                    None,
-                    &mut dummy,
-                )?;
+                    level,
+                    &mut freqs,
+                    &mut ac_refine_masks,
+                );
                 let ac_spec = optimize_huffman_table(&freqs);
+                reserve_out_bounded(out, 21 + ac_spec.values.len(), max_out_len)?;
                 write_dht_marker(out, 1, ac_tbl_no, &ac_spec);
                 HuffEncodeTable::from_spec(&ac_spec).expect("valid optimized AC table")
             } else {
@@ -3585,6 +3968,7 @@ fn encode_progressive_scans(
                     .clone()
                     .expect("base progressive AC table")
             };
+            reserve_out_bounded(out, sos_len, max_out_len)?;
             write_sos_marker(out, frame, scan);
             encode_prog_ac_refine(
                 &comp_blocks[comp_idx],
@@ -3598,7 +3982,10 @@ fn encode_progressive_scans(
                 None,
                 None,
                 emit_tables.huff.then_some(ac_refine_masks.as_slice()),
+                &mut eob_refine_bits,
+                level,
                 out,
+                max_out_len,
             )?;
         }
     }
@@ -3620,6 +4007,57 @@ fn max_supported_eobrun(enc: &HuffEncodeTable) -> usize {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn count_prog_dc_first_freqs(
+    comp_blocks: &[Vec<[i16; 64]>],
+    comp_block_dims: &[(usize, usize)],
+    frame: &FrameHeader,
+    scan: &ScanHeader,
+    restart_interval: u16,
+    interleaved_mcus_x: usize,
+    interleaved_mcus_y: usize,
+    freqs: &mut [[u64; 257]; 2],
+) {
+    let ns = scan.components.len();
+    let (mcus_x, mcus_y) = scan_mcu_dims(frame, scan, interleaved_mcus_x, interleaved_mcus_y);
+    let total_mcus = mcus_x * mcus_y;
+    let ri = usize::from(restart_interval);
+    let al = scan.al;
+    let mut prev_dc = [0i32; 4];
+    let mut mcu_idx = 0usize;
+
+    for my in 0..mcus_y {
+        for mx in 0..mcus_x {
+            for (sc_pos, sc) in scan.components.iter().enumerate() {
+                let comp = &frame.components[sc.comp_idx];
+                let bw = comp_block_dims[sc.comp_idx].0;
+                let (vh, vv) = if ns == 1 {
+                    (1usize, 1usize)
+                } else {
+                    (usize::from(comp.h_samp), usize::from(comp.v_samp))
+                };
+                let slot = usize::from(sc.dc_tbl_no).min(1);
+                let comp_blk = &comp_blocks[sc.comp_idx];
+                for dy in 0..vv {
+                    let by = my * vv + dy;
+                    for dx in 0..vh {
+                        let bx = mx * vh + dx;
+                        let dc_shifted = i32::from(comp_blk[by * bw + bx][0] >> al);
+                        let diff = dc_shifted - prev_dc[sc_pos];
+                        prev_dc[sc_pos] = dc_shifted;
+                        let (cat, _) = BitWriter::cat_extra_dct_fast(diff);
+                        freqs[slot][usize::from(cat)] += 1;
+                    }
+                }
+            }
+            mcu_idx += 1;
+            if ri > 0 && mcu_idx < total_mcus && mcu_idx.is_multiple_of(ri) {
+                prev_dc = [0i32; 4];
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn encode_prog_dc_first(
     comp_blocks: &[Vec<[i16; 64]>],
     comp_block_dims: &[(usize, usize)],
@@ -3628,22 +4066,18 @@ fn encode_prog_dc_first(
     restart_interval: u16,
     interleaved_mcus_x: usize,
     interleaved_mcus_y: usize,
-    enc: Option<&[&HuffEncodeTable; 2]>,
-    mut freq_out: Option<&mut [[u64; 257]; 2]>,
+    enc: &[&HuffEncodeTable; 2],
     out: &mut Vec<u8>,
+    max_out_len: usize,
 ) -> Result<()> {
     let ns = scan.components.len();
-    let (mcus_x, mcus_y) = if ns == 1 {
-        comp_block_dims[scan.components[0].comp_idx]
-    } else {
-        (interleaved_mcus_x, interleaved_mcus_y)
-    };
+    let (mcus_x, mcus_y) = scan_mcu_dims(frame, scan, interleaved_mcus_x, interleaved_mcus_y);
     let total_mcus = mcus_x * mcus_y;
     let ri = usize::from(restart_interval);
     let al = scan.al;
 
-    let mut writer = enc.map(|_| BitWriter::new(out));
-    let mut bc = writer.as_ref().map(BitWriter::write_cache);
+    let mut writer = BitWriter::new_bounded(out, max_out_len);
+    let mut bc = writer.write_cache();
     let mut prev_dc = [0i32; 4];
     let mut mcu_idx = 0usize;
     let mut rst_num = 0u8;
@@ -3659,42 +4093,32 @@ fn encode_prog_dc_first(
                     (usize::from(comp.h_samp), usize::from(comp.v_samp))
                 };
                 let slot = usize::from(sc.dc_tbl_no).min(1);
+                let comp_blk = &comp_blocks[sc.comp_idx];
                 for dy in 0..vv {
                     let by = my * vv + dy;
                     for dx in 0..vh {
                         let bx = mx * vh + dx;
                         // Arithmetic right shift aligns two's-complement DC precision for later refinement.
-                        let dc_shifted = i32::from(comp_blocks[sc.comp_idx][by * bw + bx][0] >> al);
+                        let dc_shifted = i32::from(comp_blk[by * bw + bx][0] >> al);
                         let diff = dc_shifted - prev_dc[sc_pos];
                         prev_dc[sc_pos] = dc_shifted;
                         let (cat, extra) = BitWriter::cat_extra_dct_fast(diff);
-                        if let Some(ref mut freqs) = freq_out {
-                            freqs[slot][usize::from(cat)] += 1;
-                        }
-                        if let (Some(w), Some(c), Some(tbls)) = (writer.as_mut(), bc.as_mut(), enc)
-                        {
-                            w.write_huff_and_bits_cached(c, tbls[slot], cat, extra, cat)?;
-                        }
+                        writer.write_huff_and_bits_cached(&mut bc, enc[slot], cat, extra, cat)?;
                     }
                 }
             }
             mcu_idx += 1;
             if ri > 0 && mcu_idx < total_mcus && mcu_idx.is_multiple_of(ri) {
                 prev_dc = [0i32; 4];
-                if let (Some(w), Some(c)) = (writer.as_mut(), bc.as_mut()) {
-                    w.commit_cache(*c);
-                    w.emit_restart(rst_num);
-                    *c = w.write_cache();
-                }
+                writer.commit_cache(bc);
+                writer.emit_restart(rst_num)?;
+                bc = writer.write_cache();
                 rst_num = (rst_num + 1) & 7;
             }
         }
     }
-    if let (Some(w), Some(c)) = (writer.as_mut(), bc.take()) {
-        w.commit_cache(c);
-        w.flush_ones();
-    }
-    Ok(())
+    writer.commit_cache(bc);
+    writer.flush_ones()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3707,18 +4131,15 @@ fn encode_prog_dc_refine(
     interleaved_mcus_x: usize,
     interleaved_mcus_y: usize,
     out: &mut Vec<u8>,
-) {
+    max_out_len: usize,
+) -> Result<()> {
     let ns = scan.components.len();
-    let (mcus_x, mcus_y) = if ns == 1 {
-        comp_block_dims[scan.components[0].comp_idx]
-    } else {
-        (interleaved_mcus_x, interleaved_mcus_y)
-    };
+    let (mcus_x, mcus_y) = scan_mcu_dims(frame, scan, interleaved_mcus_x, interleaved_mcus_y);
     let total_mcus = mcus_x * mcus_y;
     let ri = usize::from(restart_interval);
     let al = scan.al;
 
-    let mut writer = BitWriter::new(out);
+    let mut writer = BitWriter::new_bounded(out, max_out_len);
     let mut bc = writer.write_cache();
     let mut mcu_idx = 0usize;
     let mut rst_num = 0u8;
@@ -3738,48 +4159,38 @@ fn encode_prog_dc_refine(
                     for dx in 0..vh {
                         let bx = mx * vh + dx;
                         let bit = ((comp_blocks[sc.comp_idx][by * bw + bx][0] >> al) & 1) as u16;
-                        writer.write_bits_cached(&mut bc, bit, 1);
+                        writer.write_bits_cached(&mut bc, bit, 1)?;
                     }
                 }
             }
             mcu_idx += 1;
             if ri > 0 && mcu_idx < total_mcus && mcu_idx.is_multiple_of(ri) {
                 writer.commit_cache(bc);
-                writer.emit_restart(rst_num);
+                writer.emit_restart(rst_num)?;
                 bc = writer.write_cache();
                 rst_num = (rst_num + 1) & 7;
             }
         }
     }
     writer.commit_cache(bc);
-    writer.flush_ones();
+    writer.flush_ones()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn encode_prog_ac_first(
+#[inline(always)]
+#[allow(clippy::inline_always, clippy::too_many_arguments)]
+fn count_prog_ac_first_freqs_inner<const CACHED: bool>(
     blocks: &[[i16; 64]],
     stride_bw: usize,
     active_bw: usize,
     active_bh: usize,
-    scan: &ScanHeader,
-    restart_interval: u16,
-    enc: Option<&HuffEncodeTable>,
-    fixed_table: bool,
-    freq_out: Option<&mut [u64; 257]>,
-    mut cache_out: Option<&mut Vec<u64>>,
-    cached_in: Option<&[u64]>,
-    out: &mut Vec<u8>,
-) -> Result<()> {
-    let ss = usize::from(scan.ss);
-    let se = usize::from(scan.se);
-    let al = scan.al;
+    ss: usize,
+    se: usize,
+    al: u8,
+    ri: usize,
+    freqs: &mut [u64; 257],
+    cache_out: &mut [u64],
+) {
     let total_mcus = active_bw * active_bh;
-    let ri = usize::from(restart_interval);
-    let max_eob = if fixed_table && let Some(tbl) = enc {
-        max_supported_eobrun(tbl)
-    } else {
-        0x7FFF
-    };
     let hi_mask = if se == 63 {
         !0u64
     } else {
@@ -3787,83 +4198,357 @@ fn encode_prog_ac_first(
     };
     let band_mask = hi_mask ^ ((1u64 << ss) - 1);
     let se_bit = 1u64 << se;
-
-    if let Some(freqs) = freq_out {
-        if let Some(ref mut cache) = cache_out {
-            cache.clear();
-            cache.resize(total_mcus, 0);
+    let mut eobrun = 0usize;
+    let mut mcu_idx = 0usize;
+    let flush_eob_freq = |eobrun: &mut usize, f: &mut [u64; 257]| {
+        if *eobrun > 0 {
+            let n_bits = (usize::BITS - (*eobrun).leading_zeros() - 1) as usize;
+            f[n_bits << 4] += 1;
+            *eobrun = 0;
         }
-        let mut eobrun = 0usize;
-        let mut mcu_idx = 0usize;
-        let flush_eob_freq = |eobrun: &mut usize, f: &mut [u64; 257]| {
-            if *eobrun > 0 {
-                let n_bits = (usize::BITS - (*eobrun).leading_zeros() - 1) as usize;
-                f[n_bits << 4] += 1;
-                *eobrun = 0;
-            }
-        };
-        for by in 0..active_bh {
-            let blk_row = &blocks[by * stride_bw..by * stride_bw + active_bw];
-            let mut mask_row = cache_out
-                .as_deref_mut()
-                .map(|c| &mut c[by * active_bw..(by + 1) * active_bw]);
-            for (bx, block) in blk_row.iter().enumerate() {
-                let mut mask = nz_mask_thresh_64(block, al) & band_mask;
-                if let Some(ref mut mr) = mask_row {
-                    mr[bx] = mask;
-                }
-                if mask == 0 {
-                    eobrun += 1;
-                    if eobrun >= max_eob {
-                        flush_eob_freq(&mut eobrun, freqs);
-                    }
-                } else {
-                    flush_eob_freq(&mut eobrun, freqs);
-                    let mut prev_k = ss as u32;
-                    let trailing_zero = (mask & se_bit) == 0;
-                    while mask != 0 {
-                        let k = mask.trailing_zeros();
-                        let mut r = k - prev_k;
-                        prev_k = k + 1;
-                        mask &= mask - 1;
-                        while r >= 16 {
-                            freqs[0xF0] += 1;
-                            r -= 16;
-                        }
-                        let mag = i32::from(block[k as usize].abs()) >> al;
-                        let (cat, _) = BitWriter::cat_extra_dct_fast(mag);
-                        freqs[((r as usize) << 4) | usize::from(cat)] += 1;
-                    }
-                    if trailing_zero {
-                        eobrun += 1;
-                    }
-                }
-                mcu_idx += 1;
-                if ri > 0 && mcu_idx < total_mcus && mcu_idx.is_multiple_of(ri) {
-                    flush_eob_freq(&mut eobrun, freqs);
-                }
-            }
-        }
-        flush_eob_freq(&mut eobrun, freqs);
-    }
-
-    let Some(tbl) = enc else {
-        return Ok(());
     };
-    let mut writer = BitWriter::new(out);
-    writer.write_prog_ac_first_scan(
-        blocks,
-        stride_bw,
-        active_bw,
-        active_bh,
-        ss,
-        se,
-        al,
-        restart_interval,
-        max_eob,
-        tbl,
-        cached_in,
+    for by in 0..active_bh {
+        let blk_row = &blocks[by * stride_bw..by * stride_bw + active_bw];
+        let mask_row = &mut cache_out[by * active_bw..(by + 1) * active_bw];
+        for (bx, block) in blk_row.iter().enumerate() {
+            let mut mask = if CACHED {
+                mask_row[bx] & band_mask
+            } else {
+                let full_m = nz_mask_thresh_64(block, al);
+                mask_row[bx] = full_m;
+                full_m & band_mask
+            };
+            if mask == 0 {
+                eobrun += 1;
+                if eobrun >= 0x7FFF {
+                    flush_eob_freq(&mut eobrun, freqs);
+                }
+            } else {
+                flush_eob_freq(&mut eobrun, freqs);
+                let mut prev_k = ss as u32;
+                let trailing_zero = (mask & se_bit) == 0;
+                while mask != 0 {
+                    let k = mask.trailing_zeros();
+                    let mut r = k - prev_k;
+                    prev_k = k + 1;
+                    mask &= mask - 1;
+                    while r >= 16 {
+                        freqs[0xF0] += 1;
+                        r -= 16;
+                    }
+                    let mag = i32::from(block[k as usize].abs()) >> al;
+                    let (cat, _) = BitWriter::cat_extra_dct_fast(mag);
+                    freqs[((r as usize) << 4) | usize::from(cat)] += 1;
+                }
+                if trailing_zero {
+                    eobrun += 1;
+                }
+            }
+            mcu_idx += 1;
+            if ri > 0 && mcu_idx < total_mcus && mcu_idx.is_multiple_of(ri) {
+                flush_eob_freq(&mut eobrun, freqs);
+            }
+        }
+    }
+    flush_eob_freq(&mut eobrun, freqs);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn count_prog_ac_first_freqs(
+    blocks: &[[i16; 64]],
+    stride_bw: usize,
+    active_bw: usize,
+    active_bh: usize,
+    scan: &ScanHeader,
+    restart_interval: u16,
+    level: SimdLevel,
+    freqs: &mut [u64; 257],
+    cache_out: &mut Vec<u64>,
+) {
+    let ss = usize::from(scan.ss);
+    let se = usize::from(scan.se);
+    let al = scan.al;
+    let total_mcus = active_bw * active_bh;
+    let ri = usize::from(restart_interval);
+    cache_out.clear();
+    cache_out.resize(total_mcus, 0);
+    dispatch_fast_ctx_with_level(
+        level,
+        (freqs, cache_out.as_mut_slice()),
+        |(f, c)| {
+            count_prog_ac_first_freqs_inner::<false>(
+                blocks, stride_bw, active_bw, active_bh, ss, se, al, ri, f, c,
+            );
+        },
+        |(f, c)| {
+            count_prog_ac_first_freqs_inner::<false>(
+                blocks, stride_bw, active_bw, active_bh, ss, se, al, ri, f, c,
+            );
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn count_prog_ac_first_freqs_cached(
+    blocks: &[[i16; 64]],
+    stride_bw: usize,
+    active_bw: usize,
+    active_bh: usize,
+    scan: &ScanHeader,
+    restart_interval: u16,
+    cached_masks: &[u64],
+    freqs: &mut [u64; 257],
+) {
+    let ss = usize::from(scan.ss);
+    let se = usize::from(scan.se);
+    let al = scan.al;
+    let ri = usize::from(restart_interval);
+    let total_mcus = active_bw * active_bh;
+    let hi_mask = if se == 63 {
+        !0u64
+    } else {
+        (1u64 << (se + 1)) - 1
+    };
+    let band_mask = hi_mask ^ ((1u64 << ss) - 1);
+    let se_bit = 1u64 << se;
+    let mut eobrun = 0usize;
+    let mut mcu_idx = 0usize;
+    let flush_eob_freq = |eobrun: &mut usize, f: &mut [u64; 257]| {
+        if *eobrun > 0 {
+            let n_bits = (usize::BITS - (*eobrun).leading_zeros() - 1) as usize;
+            f[n_bits << 4] += 1;
+            *eobrun = 0;
+        }
+    };
+    for by in 0..active_bh {
+        let blk_row = &blocks[by * stride_bw..by * stride_bw + active_bw];
+        let mask_row = &cached_masks[by * active_bw..(by + 1) * active_bw];
+        for (bx, block) in blk_row.iter().enumerate() {
+            let mut mask = mask_row[bx] & band_mask;
+            if mask == 0 {
+                eobrun += 1;
+                if eobrun >= 0x7FFF {
+                    flush_eob_freq(&mut eobrun, freqs);
+                }
+            } else {
+                flush_eob_freq(&mut eobrun, freqs);
+                let mut prev_k = ss as u32;
+                let trailing_zero = (mask & se_bit) == 0;
+                while mask != 0 {
+                    let k = mask.trailing_zeros();
+                    let mut r = k - prev_k;
+                    prev_k = k + 1;
+                    mask &= mask - 1;
+                    while r >= 16 {
+                        freqs[0xF0] += 1;
+                        r -= 16;
+                    }
+                    let mag = i32::from(block[k as usize].abs()) >> al;
+                    let (cat, _) = BitWriter::cat_extra_dct_fast(mag);
+                    freqs[((r as usize) << 4) | usize::from(cat)] += 1;
+                }
+                if trailing_zero {
+                    eobrun += 1;
+                }
+            }
+            mcu_idx += 1;
+            if ri > 0 && mcu_idx < total_mcus && mcu_idx.is_multiple_of(ri) {
+                flush_eob_freq(&mut eobrun, freqs);
+            }
+        }
+    }
+    flush_eob_freq(&mut eobrun, freqs);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_prog_ac_first_write(
+    blocks: &[[i16; 64]],
+    stride_bw: usize,
+    active_bw: usize,
+    active_bh: usize,
+    scan: &ScanHeader,
+    restart_interval: u16,
+    enc: &HuffEncodeTable,
+    fixed_table: bool,
+    cached_in: Option<&[u64]>,
+    level: SimdLevel,
+    out: &mut Vec<u8>,
+    max_out_len: usize,
+) -> Result<()> {
+    let ss = usize::from(scan.ss);
+    let se = usize::from(scan.se);
+    let al = scan.al;
+    let max_eob = if fixed_table {
+        max_supported_eobrun(enc)
+    } else {
+        0x7FFF
+    };
+    dispatch_fast_ctx_with_level(
+        level,
+        out,
+        |out| {
+            let mut writer = BitWriter::new_bounded(out, max_out_len);
+            writer.write_prog_ac_first_scan(
+                blocks,
+                stride_bw,
+                active_bw,
+                active_bh,
+                ss,
+                se,
+                al,
+                restart_interval,
+                max_eob,
+                enc,
+                cached_in,
+            )
+        },
+        |out| {
+            let mut writer = BitWriter::new_bounded(out, max_out_len);
+            writer.write_prog_ac_first_scan(
+                blocks,
+                stride_bw,
+                active_bw,
+                active_bh,
+                ss,
+                se,
+                al,
+                restart_interval,
+                max_eob,
+                enc,
+                cached_in,
+            )
+        },
     )
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always, clippy::too_many_arguments)]
+fn count_prog_ac_refine_freqs_inner(
+    blocks: &[[i16; 64]],
+    stride_bw: usize,
+    active_bw: usize,
+    active_bh: usize,
+    ss: usize,
+    se: usize,
+    al: u8,
+    ri: usize,
+    max_eob: usize,
+    freqs: &mut [u64; 257],
+    cache_out: Option<&mut [(u64, u64)]>,
+) {
+    let total_mcus = active_bw * active_bh;
+    let hi_mask = if se == 63 {
+        !0u64
+    } else {
+        (1u64 << (se + 1)) - 1
+    };
+    let band_mask = hi_mask ^ ((1u64 << ss) - 1);
+    let mut eobrun = 0usize;
+    let mut mcu_idx = 0usize;
+    let flush_eob_freq = |eobrun: &mut usize, f: &mut [u64; 257]| {
+        if *eobrun > 0 {
+            let n_bits = (usize::BITS - (*eobrun).leading_zeros() - 1) as usize;
+            f[n_bits << 4] += 1;
+            *eobrun = 0;
+        }
+    };
+    let mut cache_opt = cache_out;
+    for by in 0..active_bh {
+        let blk_row = &blocks[by * stride_bw..by * stride_bw + active_bw];
+        let mut mask_row = cache_opt
+            .as_deref_mut()
+            .map(|c| &mut c[by * active_bw..(by + 1) * active_bw]);
+        for (bx, block) in blk_row.iter().enumerate() {
+            let (nm_all, rm_all) = refine_masks_64(block, al);
+            let mut new_m = nm_all & band_mask;
+            let ref_m = rm_all & band_mask;
+            if let Some(ref mut mr) = mask_row {
+                mr[bx] = (new_m, ref_m);
+            }
+            if new_m == 0 {
+                eobrun += 1;
+                if eobrun >= max_eob {
+                    flush_eob_freq(&mut eobrun, freqs);
+                }
+            } else {
+                flush_eob_freq(&mut eobrun, freqs);
+                let eob_pos = new_m.ilog2() as usize;
+                let mut rem_zeros = !(new_m | ref_m) & band_mask & ((1u64 << eob_pos) - 1);
+                while new_m != 0 {
+                    let k = new_m.trailing_zeros();
+                    new_m &= new_m - 1;
+                    let low_mask = (1u64 << k) - 1;
+                    let zeros = (rem_zeros & low_mask).count_ones();
+                    rem_zeros &= !low_mask;
+                    freqs[0xF0] += u64::from(zeros >> 4);
+                    freqs[(((zeros & 15) as usize) << 4) | 1] += 1;
+                }
+                if eob_pos < se {
+                    eobrun += 1;
+                }
+            }
+            mcu_idx += 1;
+            if ri > 0 && mcu_idx < total_mcus && mcu_idx.is_multiple_of(ri) {
+                flush_eob_freq(&mut eobrun, freqs);
+            }
+        }
+    }
+    flush_eob_freq(&mut eobrun, freqs);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn count_prog_ac_refine_freqs(
+    blocks: &[[i16; 64]],
+    stride_bw: usize,
+    active_bw: usize,
+    active_bh: usize,
+    scan: &ScanHeader,
+    restart_interval: u16,
+    level: SimdLevel,
+    freqs: &mut [u64; 257],
+    cache_out: &mut Vec<(u64, u64)>,
+) {
+    let ss = usize::from(scan.ss);
+    let se = usize::from(scan.se);
+    let al = scan.al;
+    let total_mcus = active_bw * active_bh;
+    let ri = usize::from(restart_interval);
+    cache_out.clear();
+    cache_out.resize(total_mcus, (0, 0));
+    dispatch_fast_ctx_with_level(
+        level,
+        (freqs, cache_out.as_mut_slice()),
+        |(f, c)| {
+            count_prog_ac_refine_freqs_inner(
+                blocks,
+                stride_bw,
+                active_bw,
+                active_bh,
+                ss,
+                se,
+                al,
+                ri,
+                0x7FFF,
+                f,
+                Some(c),
+            );
+        },
+        |(f, c)| {
+            count_prog_ac_refine_freqs_inner(
+                blocks,
+                stride_bw,
+                active_bw,
+                active_bh,
+                ss,
+                se,
+                al,
+                ri,
+                0x7FFF,
+                f,
+                Some(c),
+            );
+        },
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3879,7 +4564,10 @@ fn encode_prog_ac_refine(
     freq_out: Option<&mut [u64; 257]>,
     mut cache_out: Option<&mut Vec<(u64, u64)>>,
     cached_in: Option<&[(u64, u64)]>,
+    eob_refine_bits: &mut Vec<(u64, u8)>,
+    level: SimdLevel,
     out: &mut Vec<u8>,
+    max_out_len: usize,
 ) -> Result<()> {
     let ss = usize::from(scan.ss);
     let se = usize::from(scan.se);
@@ -3891,85 +4579,509 @@ fn encode_prog_ac_refine(
     } else {
         0x7FFF
     };
-    let hi_mask = if se == 63 {
-        !0u64
-    } else {
-        (1u64 << (se + 1)) - 1
-    };
-    let band_mask = hi_mask ^ ((1u64 << ss) - 1);
 
     if let Some(freqs) = freq_out {
         if let Some(ref mut cache) = cache_out {
             cache.clear();
             cache.resize(total_mcus, (0, 0));
         }
-        let mut eobrun = 0usize;
-        let mut mcu_idx = 0usize;
-        let flush_eob_freq = |eobrun: &mut usize, f: &mut [u64; 257]| {
-            if *eobrun > 0 {
-                let n_bits = (usize::BITS - (*eobrun).leading_zeros() - 1) as usize;
-                f[n_bits << 4] += 1;
-                *eobrun = 0;
-            }
-        };
-        for by in 0..active_bh {
-            let blk_row = &blocks[by * stride_bw..by * stride_bw + active_bw];
-            let mut mask_row = cache_out
-                .as_deref_mut()
-                .map(|c| &mut c[by * active_bw..(by + 1) * active_bw]);
-            for (bx, block) in blk_row.iter().enumerate() {
-                let (nm_all, rm_all) = refine_masks_64(block, al);
-                let mut new_m = nm_all & band_mask;
-                let ref_m = rm_all & band_mask;
-                if let Some(ref mut mr) = mask_row {
-                    mr[bx] = (new_m, ref_m);
-                }
-                if new_m == 0 {
-                    eobrun += 1;
-                    if eobrun >= max_eob {
-                        flush_eob_freq(&mut eobrun, freqs);
-                    }
-                } else {
-                    flush_eob_freq(&mut eobrun, freqs);
-                    let eob_pos = new_m.ilog2() as usize;
-                    let mut rem_zeros = !(new_m | ref_m) & band_mask & ((1u64 << eob_pos) - 1);
-                    while new_m != 0 {
-                        let k = new_m.trailing_zeros();
-                        new_m &= new_m - 1;
-                        let low_mask = (1u64 << k) - 1;
-                        let zeros = (rem_zeros & low_mask).count_ones();
-                        rem_zeros &= !low_mask;
-                        freqs[0xF0] += u64::from(zeros >> 4);
-                        freqs[(((zeros & 15) as usize) << 4) | 1] += 1;
-                    }
-                    if eob_pos < se {
-                        eobrun += 1;
-                    }
-                }
-                mcu_idx += 1;
-                if ri > 0 && mcu_idx < total_mcus && mcu_idx.is_multiple_of(ri) {
-                    flush_eob_freq(&mut eobrun, freqs);
-                }
-            }
-        }
-        flush_eob_freq(&mut eobrun, freqs);
+        let cache_slice = cache_out.map(Vec::as_mut_slice);
+        dispatch_fast_ctx_with_level(
+            level,
+            (freqs, cache_slice),
+            |(f, c)| {
+                count_prog_ac_refine_freqs_inner(
+                    blocks, stride_bw, active_bw, active_bh, ss, se, al, ri, max_eob, f, c,
+                );
+            },
+            |(f, c)| {
+                count_prog_ac_refine_freqs_inner(
+                    blocks, stride_bw, active_bw, active_bh, ss, se, al, ri, max_eob, f, c,
+                );
+            },
+        );
     }
 
     let Some(tbl) = enc else {
         return Ok(());
     };
-    let mut writer = BitWriter::new(out);
-    writer.write_prog_ac_refine_scan(
-        blocks,
-        stride_bw,
-        active_bw,
-        active_bh,
-        ss,
-        se,
-        al,
-        restart_interval,
-        max_eob,
-        tbl,
-        cached_in,
+    dispatch_fast_ctx_with_level(
+        level,
+        (out, eob_refine_bits),
+        |(out, eob_scratch)| {
+            let mut writer = BitWriter::new_bounded(out, max_out_len);
+            writer.write_prog_ac_refine_scan(
+                blocks,
+                stride_bw,
+                active_bw,
+                active_bh,
+                ss,
+                se,
+                al,
+                restart_interval,
+                max_eob,
+                tbl,
+                cached_in,
+                eob_scratch,
+            )
+        },
+        |(out, eob_scratch)| {
+            let mut writer = BitWriter::new_bounded(out, max_out_len);
+            writer.write_prog_ac_refine_scan(
+                blocks,
+                stride_bw,
+                active_bw,
+                active_bh,
+                ss,
+                se,
+                al,
+                restart_interval,
+                max_eob,
+                tbl,
+                cached_in,
+                eob_scratch,
+            )
+        },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prog_ac_refine_partial_spectral_band_covered() {
+        let mut blk0 = [0i16; 64];
+        blk0[1] = 2; // newly nonzero at bit al=1
+        blk0[2] = 6; // already nonzero in higher pass (bit 2 set)
+        let mut blk1 = [0i16; 64];
+        blk1[3] = -2;
+        let blocks = vec![blk0, blk1];
+        let scan = ScanHeader {
+            components: vec![ScanComponentSpec {
+                comp_idx: 0,
+                dc_tbl_no: 0,
+                ac_tbl_no: 0,
+            }],
+            ss: 1,
+            se: 5,
+            ah: 2,
+            al: 1,
+        };
+        let mut freqs = [0u64; 257];
+        let mut masks = Vec::new();
+        let mut dummy = Vec::new();
+        let mut eob_scratch = Vec::new();
+        encode_prog_ac_refine(
+            &blocks,
+            2,
+            2,
+            1,
+            &scan,
+            1,
+            None,
+            false,
+            Some(&mut freqs),
+            Some(&mut masks),
+            None,
+            &mut eob_scratch,
+            SimdLevel::detect(),
+            &mut dummy,
+            usize::MAX,
+        )
+        .unwrap();
+        let spec = optimize_huffman_table(&freqs);
+        let enc = HuffEncodeTable::from_spec(&spec).unwrap();
+        let mut out = Vec::new();
+        encode_prog_ac_refine(
+            &blocks,
+            2,
+            2,
+            1,
+            &scan,
+            1,
+            Some(&enc),
+            false,
+            None,
+            None,
+            Some(&masks),
+            &mut eob_scratch,
+            SimdLevel::detect(),
+            &mut out,
+            usize::MAX,
+        )
+        .unwrap();
+        assert!(!out.is_empty());
+
+        // Exercise freq_out without cache_out in both count_prog_ac_first_freqs and encode_prog_ac_refine.
+        let level = SimdLevel::detect();
+        let mut dummy_freqs = [0u64; 257];
+        encode_prog_ac_refine(
+            &blocks,
+            2,
+            2,
+            1,
+            &scan,
+            1,
+            None,
+            false,
+            Some(&mut dummy_freqs),
+            None,
+            None,
+            &mut eob_scratch,
+            level,
+            &mut dummy,
+            usize::MAX,
+        )
+        .unwrap();
+        let first_scan = ScanHeader {
+            components: scan.components.clone(),
+            ss: 1,
+            se: 5,
+            ah: 0,
+            al: 2,
+        };
+        let mut first_freqs = [0u64; 257];
+        let mut first_cache = Vec::new();
+        count_prog_ac_first_freqs(
+            &blocks,
+            2,
+            2,
+            1,
+            &first_scan,
+            1,
+            level,
+            &mut first_freqs,
+            &mut first_cache,
+        );
+        assert!(first_freqs[0] > 0);
+
+        let mut out_uncached = Vec::new();
+        encode_prog_ac_refine(
+            &blocks,
+            2,
+            2,
+            1,
+            &scan,
+            1,
+            Some(&enc),
+            false,
+            None,
+            None,
+            None,
+            &mut eob_scratch,
+            level,
+            &mut out_uncached,
+            usize::MAX,
+        )
+        .unwrap();
+        assert!(!out_uncached.is_empty());
+        let first_spec = optimize_huffman_table(&first_freqs);
+        let first_enc = HuffEncodeTable::from_spec(&first_spec).unwrap();
+        let mut out_first = Vec::new();
+        encode_prog_ac_first_write(
+            &blocks,
+            2,
+            2,
+            1,
+            &first_scan,
+            1,
+            &first_enc,
+            false,
+            None,
+            level,
+            &mut out_first,
+            usize::MAX,
+        )
+        .unwrap();
+        assert!(!out_first.is_empty());
+    }
+
+    #[test]
+    fn encode_workspace_reuses_tables_and_buffers_across_strips() {
+        let mut cfg = EncodeConfig::new(16, 16, ColorSpace::YCbCr);
+        cfg.optimize_huffman = false;
+        let rgb = vec![120u8; 16 * 16 * 3];
+        let ext = encode_tables_only(&cfg, TablesMode::BOTH)
+            .and_then(|b| crate::markers::parse_tables_stream(&b))
+            .unwrap();
+        let mut ws = EncodeWorkspace::new();
+        let mut out1 = Vec::new();
+        encode_with_tables_workspace_u8_into(
+            &rgb,
+            &cfg,
+            Some(&ext),
+            TablesMode::NONE,
+            &mut ws,
+            &mut out1,
+        )
+        .unwrap();
+        // Second call with matching config + external tables reuses cached tables.
+        let mut out2 = Vec::new();
+        encode_with_tables_workspace_u8_into(
+            &rgb,
+            &cfg,
+            Some(&ext),
+            TablesMode::NONE,
+            &mut ws,
+            &mut out2,
+        )
+        .unwrap();
+        assert_eq!(out1, out2);
+
+        // Changing quality or external tables vs None triggers rebuild cleanly; clear resets all buffers.
+        cfg.quality = 80;
+        let mut out3 = Vec::new();
+        encode_with_tables_workspace_u8_into(
+            &rgb,
+            &cfg,
+            None,
+            TablesMode::BOTH,
+            &mut ws,
+            &mut out3,
+        )
+        .unwrap();
+        assert!(!out3.is_empty());
+        ws.clear();
+        assert!(ws.prepared.is_none());
+    }
+
+    fn parse_emitted_header_tables(jpeg: &[u8]) -> Tables {
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+        let mut tables_only = vec![0xFF, 0xD8];
+        let mut pos = 2usize;
+        while pos < jpeg.len() {
+            while pos < jpeg.len() && jpeg[pos] == 0xFF {
+                pos += 1;
+            }
+            assert!(pos < jpeg.len(), "truncated marker in header");
+            let marker = jpeg[pos];
+            pos += 1;
+            if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+                continue;
+            }
+            if marker == 0xDA || marker == 0xD9 {
+                tables_only.extend_from_slice(&[0xFF, 0xD9]);
+                return crate::markers::parse_tables_stream(&tables_only).unwrap();
+            }
+            let seg_len = usize::from(u16::from_be_bytes([jpeg[pos], jpeg[pos + 1]]));
+            if matches!(marker, 0xDB | 0xC4 | 0xDD) {
+                tables_only.push(0xFF);
+                tables_only.push(marker);
+                tables_only.extend_from_slice(&jpeg[pos..pos + seg_len]);
+            }
+            pos += seg_len;
+        }
+        panic!("missing SOS/EOI marker in encoded JPEG");
+    }
+
+    #[test]
+    fn encode_workspace_rebuilds_prepared_tables_on_colorspace_and_restart_changes() {
+        let w = 16usize;
+        let h = 16usize;
+        let gray: Vec<u8> = (0..w * h).map(|i| ((i * 13) & 0xFF) as u8).collect();
+        let rgb: Vec<u8> = (0..w * h * 3).map(|i| ((i * 17) & 0xFF) as u8).collect();
+        let ycck: Vec<u8> = (0..w * h * 4).map(|i| ((i * 23) & 0xFF) as u8).collect();
+
+        // 1. Grayscale -> YCbCr / Ycck in Baseline and Progressive (with/without opt_huff).
+        for mode in [EncodingMode::Baseline, EncodingMode::Progressive] {
+            for optimize_huffman in [false, true] {
+                let mut ws = EncodeWorkspace::new();
+                let mut out = Vec::new();
+
+                let mut g_cfg = EncodeConfig::new(w as u32, h as u32, ColorSpace::Grayscale);
+                g_cfg.mode = mode;
+                g_cfg.optimize_huffman = optimize_huffman;
+                out.clear();
+                encode_with_tables_workspace_u8_into(
+                    &gray,
+                    &g_cfg,
+                    None,
+                    TablesMode::BOTH,
+                    &mut ws,
+                    &mut out,
+                )
+                .unwrap();
+                let dec_g = crate::decode::decode(&out).unwrap();
+                assert_eq!(
+                    (dec_g.width, dec_g.height, dec_g.color_space),
+                    (16, 16, ColorSpace::Grayscale)
+                );
+
+                let mut ycbcr_cfg = EncodeConfig::new(w as u32, h as u32, ColorSpace::YCbCr);
+                ycbcr_cfg.mode = mode;
+                ycbcr_cfg.optimize_huffman = optimize_huffman;
+                out.clear();
+                encode_with_tables_workspace_u8_into(
+                    &rgb,
+                    &ycbcr_cfg,
+                    None,
+                    TablesMode::BOTH,
+                    &mut ws,
+                    &mut out,
+                )
+                .unwrap();
+                let dec_rgb = crate::decode::decode(&out).unwrap();
+                assert_eq!(
+                    (
+                        dec_rgb.width,
+                        dec_rgb.height,
+                        dec_rgb.samples.as_u8().unwrap().len()
+                    ),
+                    (16, 16, w * h * 3)
+                );
+
+                // Reset back to Grayscale then switch to Ycck on the same workspace.
+                out.clear();
+                encode_with_tables_workspace_u8_into(
+                    &gray,
+                    &g_cfg,
+                    None,
+                    TablesMode::BOTH,
+                    &mut ws,
+                    &mut out,
+                )
+                .unwrap();
+                let mut ycck_cfg = EncodeConfig::new(w as u32, h as u32, ColorSpace::Ycck);
+                ycck_cfg.mode = mode;
+                ycck_cfg.optimize_huffman = optimize_huffman;
+                out.clear();
+                encode_with_tables_workspace_u8_into(
+                    &ycck,
+                    &ycck_cfg,
+                    None,
+                    TablesMode::BOTH,
+                    &mut ws,
+                    &mut out,
+                )
+                .unwrap();
+                let dec_ycck = crate::decode::decode(&out).unwrap();
+                assert_eq!(
+                    (
+                        dec_ycck.width,
+                        dec_ycck.height,
+                        dec_ycck.samples.as_u8().unwrap().len()
+                    ),
+                    (16, 16, w * h * 4)
+                );
+            }
+        }
+
+        // 2. YCbCr -> Grayscale must NOT leak chroma DQT/DHT slot 1 into Grayscale output.
+        let mut ws = EncodeWorkspace::new();
+        let mut out = Vec::new();
+        let mut ycbcr_cfg = EncodeConfig::new(w as u32, h as u32, ColorSpace::YCbCr);
+        ycbcr_cfg.optimize_huffman = false;
+        encode_with_tables_workspace_u8_into(
+            &rgb,
+            &ycbcr_cfg,
+            None,
+            TablesMode::BOTH,
+            &mut ws,
+            &mut out,
+        )
+        .unwrap();
+        let ycbcr_hdr = parse_emitted_header_tables(&out);
+        assert!(ycbcr_hdr.quant[1].is_some());
+        assert!(ycbcr_hdr.dc_huff[1].is_some());
+        assert!(ycbcr_hdr.ac_huff[1].is_some());
+
+        let mut gray_cfg = EncodeConfig::new(w as u32, h as u32, ColorSpace::Grayscale);
+        gray_cfg.optimize_huffman = false;
+        out.clear();
+        encode_with_tables_workspace_u8_into(
+            &gray,
+            &gray_cfg,
+            None,
+            TablesMode::BOTH,
+            &mut ws,
+            &mut out,
+        )
+        .unwrap();
+        let gray_hdr = parse_emitted_header_tables(&out);
+        assert!(gray_hdr.quant[1].is_none());
+        assert!(gray_hdr.dc_huff[1].is_none());
+        assert!(gray_hdr.ac_huff[1].is_none());
+        let dec_gray = crate::decode::decode(&out).unwrap();
+        assert_eq!(dec_gray.samples.as_u8().unwrap().len(), w * h);
+
+        // 3. Config restart_interval changes & external_tables.restart_interval changes invalidate cache.
+        ycbcr_cfg.restart_interval = 2;
+        out.clear();
+        encode_with_tables_workspace_u8_into(
+            &rgb,
+            &ycbcr_cfg,
+            None,
+            TablesMode::BOTH,
+            &mut ws,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(parse_emitted_header_tables(&out).restart_interval, Some(2));
+        assert_eq!(
+            ws.prepared.as_ref().unwrap().tables.restart_interval,
+            Some(2)
+        );
+        assert_eq!(
+            crate::decode::decode(&out)
+                .unwrap()
+                .samples
+                .as_u8()
+                .unwrap()
+                .len(),
+            w * h * 3
+        );
+
+        ycbcr_cfg.restart_interval = 0;
+        let ext1 = Tables {
+            restart_interval: Some(1),
+            ..Tables::default()
+        };
+        out.clear();
+        encode_with_tables_workspace_u8_into(
+            &rgb,
+            &ycbcr_cfg,
+            Some(&ext1),
+            TablesMode::BOTH,
+            &mut ws,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            ws.prepared.as_ref().unwrap().tables.restart_interval,
+            Some(1)
+        );
+
+        let ext2 = Tables {
+            restart_interval: Some(3),
+            ..Tables::default()
+        };
+        out.clear();
+        encode_with_tables_workspace_u8_into(
+            &rgb,
+            &ycbcr_cfg,
+            Some(&ext2),
+            TablesMode::BOTH,
+            &mut ws,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            ws.prepared.as_ref().unwrap().tables.restart_interval,
+            Some(3)
+        );
+
+        out.clear();
+        encode_with_tables_workspace_u8_into(
+            &rgb,
+            &ycbcr_cfg,
+            None,
+            TablesMode::BOTH,
+            &mut ws,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(parse_emitted_header_tables(&out).restart_interval, None);
+        assert_eq!(ws.prepared.as_ref().unwrap().tables.restart_interval, None);
+    }
 }

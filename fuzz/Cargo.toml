@@ -1,0 +1,71 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+[workspace]
+
+[package]
+name = "libtiff-rs-fuzz"
+description = "Clean-room Apache-2.0 standalone fuzz targets and deterministic seed/mutation runners for Stage 1 & Stage 2"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+libtiff-core = { path = "../crates/libtiff-core" }
+libgeotiff-core = { path = "../crates/libgeotiff-core" }
+sqlite3-readonly-rs = { path = "../crates/sqlite3-readonly-rs" }
+proj-lite-rs = { path = "../crates/proj-lite-rs" }
+deflate-rs = { path = "../crates/deflate-rs" }
+zstd-rs = { path = "../crates/zstd-rs" }
+lzma2-rs = { path = "../crates/lzma2-rs" }
+jbig1-rs = { path = "../crates/jbig1-rs" }
+jpeg-rs = { path = "../crates/jpeg-rs" }
+webp-rs = { path = "../crates/webp-rs" }
+lerc-rs = { path = "../crates/lerc-rs" }
+
+[[bin]]
+name = "tiff_open_read"
+path = "fuzz_targets/tiff_open_read.rs"
+
+[[bin]]
+name = "rgba_read"
+path = "fuzz_targets/rgba_read.rs"
+
+[[bin]]
+name = "ojpeg_reconstruct"
+path = "fuzz_targets/ojpeg_reconstruct.rs"
+
+[[bin]]
+name = "lzw_ccitt"
+path = "fuzz_targets/lzw_ccitt.rs"
+
+[[bin]]
+name = "jpeg_webp_lerc"
+path = "fuzz_targets/jpeg_webp_lerc.rs"
+
+[[bin]]
+name = "zstd_lzma_jbig"
+path = "fuzz_targets/zstd_lzma_jbig.rs"
+
+[[bin]]
+name = "geokey_parse"
+path = "fuzz_targets/geokey_parse.rs"
+
+[[bin]]
+name = "gtif_import"
+path = "fuzz_targets/gtif_import.rs"
+
+[[bin]]
+name = "sqlite_proj_db"
+path = "fuzz_targets/sqlite_proj_db.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "allow"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }

@@ -3,6 +3,7 @@
 
 [workspace]
 resolver = "3"
+exclude = ["fuzz"]
 members = [
     "crates/c-variadic-abi",
     "crates/tiff-simd",
@@ -14,6 +15,14 @@ members = [
     "crates/jpeg-rs",
     "crates/webp-rs",
     "crates/lerc-rs",
+    "crates/libtiff-core",
+    "crates/libtiff-cabi",
+    "crates/libtiff-cli",
+    "crates/sqlite3-readonly-rs",
+    "crates/proj-lite-rs",
+    "crates/libgeotiff-core",
+    "crates/libgeotiff-cabi",
+    "crates/libgeotiff-cli",
 ]
 
 [workspace.package]

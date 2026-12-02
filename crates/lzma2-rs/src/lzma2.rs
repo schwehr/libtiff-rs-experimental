@@ -930,7 +930,7 @@ impl Lzma2Decoder {
                     }
 
                     // Inner fast-path loop when contiguous compressed input and output space suffice.
-                    let use_batch = (output.len() - out_pos) >= 1024;
+                    let use_batch = output.len() >= 1024;
                     while uncomp_rem >= 273
                         && self.rc_buf_len == 0
                         && self.core.dict.total_pos() > 0
@@ -948,16 +948,9 @@ impl Lzma2Decoder {
                                 .dict
                                 .capacity()
                                 .saturating_sub(self.core.dict.pending_emit());
-                            let batch_out = if self.core.dict.is_slide() {
-                                ((output.len() - out_pos) * 512)
-                                    .clamp(256 * 1024, 1024 * 1024)
-                                    .min(dict_room)
-                            } else {
-                                ((output.len() - out_pos) * 1024)
-                                    .clamp(512 * 1024, 2048 * 1024)
-                                    .min(dict_room)
-                            };
-                            batch_out.max(output.len() - out_pos).min(dict_room)
+                            ((output.len() - out_pos) * 2048)
+                                .clamp(2 * 1024 * 1024, 4 * 1024 * 1024)
+                                .min(dict_room)
                         } else {
                             let emit_space = (output.len() - out_pos)
                                 .saturating_sub(self.core.dict.pending_emit());

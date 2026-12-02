@@ -191,6 +191,18 @@ pub fn encode_t85_strip(
     tpbon: bool,
     lrltwo: bool,
 ) -> Result<Vec<u8>> {
+    encode_t85_strip_with_limit(packed_msb, width, height, tpbon, lrltwo, None)
+}
+
+/// Encode a single-layer T.85 bi-level image with an optional maximum output byte budget.
+pub fn encode_t85_strip_with_limit(
+    packed_msb: &[u8],
+    width: u32,
+    height: u32,
+    tpbon: bool,
+    lrltwo: bool,
+    max_output_bytes: Option<usize>,
+) -> Result<Vec<u8>> {
     let view = PlaneView::from_raw_parts(width, height, packed_msb).ok_or(
         JbigError::InvalidInput("packed_msb length does not match width/height"),
     )?;
@@ -198,7 +210,7 @@ pub fn encode_t85_strip(
     let limits = DecodeLimits::default();
     cfg.bih.validate(&limits)?;
     cfg.bih.validate_resolved(&limits)?;
-    encode_single_base_plane(view, &cfg)
+    encode_single_base_plane(view, &cfg, max_output_bytes)
 }
 
 /// Encode one or more full-resolution bi-level [`BitPlane`]s into a compliant ITU-T T.82 BIE.
@@ -294,7 +306,7 @@ pub fn encode_bie(planes: &[BitPlane], config: &EncodeConfig) -> Result<Vec<u8>>
 
     // Fast single-layer, single-plane path avoids pyramid construction completely.
     if max_d == 0 && num_planes == 1 && dp_table.is_none() {
-        return encode_single_base_plane(top_views[0], config);
+        return encode_single_base_plane(top_views[0], config, None);
     }
 
     // Build reduced resolution layers `0..max_d` for each bit-plane while borrowing layer `max_d`.
@@ -519,21 +531,35 @@ pub fn encode_bie(planes: &[BitPlane], config: &EncodeConfig) -> Result<Vec<u8>>
 }
 
 #[allow(clippy::cast_possible_truncation)]
-fn encode_single_base_plane(view: PlaneView<'_>, config: &EncodeConfig) -> Result<Vec<u8>> {
+fn encode_single_base_plane(
+    view: PlaneView<'_>,
+    config: &EncodeConfig,
+    max_output_bytes: Option<usize>,
+) -> Result<Vec<u8>> {
     let bih = config.bih;
     let target_yd = config.newlen_yd.unwrap_or(bih.yd);
     let mut effective_bih = bih;
     effective_bih.yd = target_yd;
     let num_stripes = effective_bih.num_stripes();
 
-    let mut out = Vec::with_capacity(256 + (view.data.len() / 8).min(2 * 1024 * 1024));
-    out.extend_from_slice(&bih.to_bytes());
-    for comment in &config.comments {
-        write_comment(&mut out, comment)?;
+    if let Some(limit) = max_output_bytes
+        && limit < crate::bih::BIH_SIZE
+    {
+        return Err(JbigError::OutputLimitExceeded { limit });
     }
 
+    let est = 256usize.saturating_add((view.data.len() / 8).min(2 * 1024 * 1024));
     let mut enc = QmEncoder::new();
-    enc.reserve((view.data.len() / 4).clamp(256, 256 * 1024));
+    if let Some(limit) = max_output_bytes {
+        enc.reserve_exact(est.min(limit));
+        enc.set_max_bytes(Some(limit));
+    } else {
+        enc.reserve(est);
+    }
+    enc.push_raw_bytes(&bih.to_bytes());
+    for comment in &config.comments {
+        write_comment(enc.out_mut(), comment)?;
+    }
     let mut cx = vec![Context::default(); 1024];
     let mut at = AtOffset::default_base(bih.has_lrltwo());
     let mut lntp_prev = 1u8;
@@ -588,22 +614,25 @@ fn encode_single_base_plane(view: PlaneView<'_>, config: &EncodeConfig) -> Resul
             &stripe_moves,
         );
 
+        if let Some(limit) = max_output_bytes
+            && enc.exceeded_limit()
+        {
+            return Err(JbigError::OutputLimitExceeded { limit });
+        }
+
         if config.emit_abort {
-            enc.take_bytes_into(&mut out);
-            out.push(marker::ESC);
-            out.push(marker::ABORT);
-            return Ok(out);
+            enc.push_raw_bytes(&[marker::ESC, marker::ABORT]);
+            return Ok(enc.into_bytes());
         }
 
         enc.flush();
-        enc.take_bytes_into(&mut out);
 
         if let Some(new_yd) = config.newlen_yd
             && !newlen_emitted
             && s + 1 == num_stripes
         {
             let bytes = new_yd.to_be_bytes();
-            out.extend_from_slice(&[
+            enc.push_raw_bytes(&[
                 marker::ESC,
                 marker::NEWLEN,
                 bytes[0],
@@ -618,9 +647,8 @@ fn encode_single_base_plane(view: PlaneView<'_>, config: &EncodeConfig) -> Resul
             .reset_stripes
             .iter()
             .any(|&(rp, rd, rs)| rp == 0 && rd == 0 && rs == s);
-        out.push(marker::ESC);
         if is_reset {
-            out.push(marker::SDRST);
+            enc.push_raw_bytes(&[marker::ESC, marker::SDRST]);
             for c in &mut cx {
                 c.reset();
             }
@@ -628,12 +656,18 @@ fn encode_single_base_plane(view: PlaneView<'_>, config: &EncodeConfig) -> Resul
             lntp_prev = 1;
             y_reset = y_start + h;
         } else {
-            out.push(marker::SDNORM);
+            enc.push_raw_bytes(&[marker::ESC, marker::SDNORM]);
             y_reset = 0;
+        }
+
+        if let Some(limit) = max_output_bytes
+            && enc.exceeded_limit()
+        {
+            return Err(JbigError::OutputLimitExceeded { limit });
         }
     }
 
-    Ok(out)
+    Ok(enc.into_bytes())
 }
 
 #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
@@ -942,6 +976,9 @@ fn encode_base_stripe(
             }
         } else {
             encode_row_general_at(plane, y, y_reset, lrltwo, active_at, row_cur, enc, cx);
+        }
+        if enc.exceeded_limit() {
+            return;
         }
     }
 }
@@ -1378,4 +1415,46 @@ fn write_comment(out: &mut Vec<u8>, comment: &[u8]) -> Result<()> {
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(comment);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_t85_strip_with_limit_covers_success_and_overflow_paths() {
+        // Sub-BIH limit rejects immediately before allocating any output.
+        let zero_small = vec![0u8; 8 * 8 / 8];
+        assert!(matches!(
+            encode_t85_strip_with_limit(&zero_small, 8, 8, false, false, Some(10)),
+            Err(JbigError::OutputLimitExceeded { limit: 10 })
+        ));
+
+        // Tiny limit >= BIH_SIZE hits limit during flush / SDNORM trailer.
+        assert!(matches!(
+            encode_t85_strip_with_limit(&zero_small, 8, 8, false, false, Some(22)),
+            Err(JbigError::OutputLimitExceeded { limit: 22 })
+        ));
+
+        // Large noisy strip hits limit mid-stripe inside encode_base_stripe.
+        let mut noisy = vec![0u8; (256 / 8) * 128];
+        let mut s = 0x9E37_79B9_u32;
+        for b in &mut noisy {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            *b = u8::try_from((s >> 16) & 0xFF).unwrap();
+        }
+        let err = encode_t85_strip_with_limit(&noisy, 256, 128, false, false, Some(128));
+        assert!(matches!(
+            err,
+            Err(JbigError::OutputLimitExceeded { limit: 128 })
+        ));
+
+        // Generous limit succeeds and matches unlimited encode_t85_strip.
+        let unlim = encode_t85_strip(&zero_small, 8, 8, true, true).unwrap();
+        let lim_ok =
+            encode_t85_strip_with_limit(&zero_small, 8, 8, true, true, Some(unlim.len())).unwrap();
+        assert_eq!(lim_ok, unlim);
+    }
 }

@@ -6,16 +6,19 @@
 #![allow(unsafe_code)]
 
 use core::cell::Cell;
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::c_void;
+#[cfg(feature = "c-abi-probes")]
+use core::ffi::{c_char, c_int};
 use std::alloc::{GlobalAlloc, Layout, System};
 
 use c_variadic_abi::printf::{
     ByteSink as _, CStrReader, FormatError, PrintfConfig, SliceByteSink, VecByteSink,
     vformat_c_printf_with, vformat_to_bytes, vformat_to_sink,
 };
+use c_variadic_abi::trampoline::read_cstr_lossy;
+#[cfg(feature = "c-abi-probes")]
 use c_variadic_abi::trampoline::{
     libtiff_rs_varargs_probe_2, libtiff_rs_varargs_probe_mixed, libtiff_rs_vsnprintf_probe,
-    read_cstr_lossy,
 };
 use c_variadic_abi::va_list::{
     Aapcs64VaList, FlatStackVaList, SliceVaList, SysVVaList, VaArgSource, VaValue,
@@ -400,6 +403,7 @@ fn test_printf_all_specifiers_and_c99_conformance() {
     }
 }
 
+#[cfg(feature = "c-abi-probes")]
 #[test]
 fn test_exported_trampolines_and_zero_heap_allocations() {
     let vprobe: unsafe extern "C" fn(u32, u32, ...) -> f64 = unsafe {
@@ -476,12 +480,20 @@ fn test_exported_trampolines_and_zero_heap_allocations() {
         );
         assert_eq!(vsnp(core::ptr::null_mut(), 0, c"%d".as_ptr(), 123i32), 3);
     }
+}
 
-    // SliceByteSink direct coverage including `total_len()`
-    let mut empty = [];
-    let mut empty_sink = SliceByteSink::new(&mut empty);
-    assert_eq!(empty_sink.total_len(), 0);
-    empty_sink.write_byte(b'x');
-    assert_eq!(empty_sink.total_len(), 1);
-    assert_eq!(empty_sink.finish(), 1);
+#[test]
+fn test_slice_byte_sink_total_len() {
+    let ((total0, total1, fin), allocs) = count_allocs(|| {
+        let mut empty = [];
+        let mut empty_sink = SliceByteSink::new(&mut empty);
+        let t0 = empty_sink.total_len();
+        empty_sink.write_byte(b'x');
+        let t1 = empty_sink.total_len();
+        (t0, t1, empty_sink.finish())
+    });
+    assert_eq!(allocs, 0);
+    assert_eq!(total0, 0);
+    assert_eq!(total1, 1);
+    assert_eq!(fin, 1);
 }

@@ -165,3 +165,17 @@ pub fn checked_alloc_bytes(
     }
     Ok(bytes)
 }
+
+/// Reserve capacity for `extra` additional elements on `buf` or return [`LercError::AllocationLimit`].
+#[inline]
+pub(crate) fn reserve_exact_or_limit<T>(
+    buf: &mut Vec<T>,
+    extra: usize,
+    requested: usize,
+    limit: usize,
+) -> Result<()> {
+    if buf.try_reserve_exact(extra).is_err() {
+        return Err(LercError::AllocationLimit { requested, limit });
+    }
+    Ok(())
+}

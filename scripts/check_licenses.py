@@ -33,6 +33,7 @@ CHECKED_EXTENSIONS = {
     ".rs",
     ".c",
     ".h",
+    ".hxx",
     ".py",
     ".sh",
     ".toml",
@@ -40,6 +41,7 @@ CHECKED_EXTENSIONS = {
     ".yaml",
     ".md",
     ".map",
+    ".exports",
     ".def",
     ".inc",
     ".pc",
@@ -83,7 +85,7 @@ def check_spdx_headers(root: Path) -> list[str]:
     return missing
 
 
-def check_cargo_metadata(metadata: dict) -> list[str]:
+def check_cargo_metadata(metadata: dict, allow_path_members: bool = False) -> list[str]:
     """Validate zero external/C-sys/copyleft packages in cargo metadata output."""
     errors: list[str] = []
     workspace_ids = set(metadata.get("workspace_members", []))
@@ -96,11 +98,26 @@ def check_cargo_metadata(metadata: dict) -> list[str]:
             errors.append(f"Forbidden C/sys crate present: {name}")
         if links:
             errors.append(f"Native C linkage attribute (`links = {links}`) in crate {name}")
-        if pkg_id not in workspace_ids:
+        if allow_path_members:
+            if pkg.get("source") is not None:
+                errors.append(f"External non-path crate dependency detected: {name} ({pkg_id})")
+        elif pkg_id not in workspace_ids:
             errors.append(f"Non-workspace external crate dependency detected: {name} ({pkg_id})")
         if lic not in ALLOWED_LICENSES:
             errors.append(f"Disallowed or missing license `{lic}` on crate {name}")
     return errors
+
+
+def _load_cargo_metadata(root: Path, manifest_path: Path | None = None) -> dict | None:
+    """Execute offline `cargo metadata` for the root or nested workspace manifest."""
+    cmd = ["cargo", "metadata", "--format-version", "1", "--offline"]
+    if manifest_path is not None:
+        cmd.extend(["--manifest-path", str(manifest_path)])
+    proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        print(f"ERROR: cargo metadata failed:\n{proc.stderr}", file=sys.stderr)
+        return None
+    return json.loads(proc.stdout)
 
 
 def run_checks(root: Path) -> int:
@@ -112,19 +129,18 @@ def run_checks(root: Path) -> int:
             print(f"  - {m}", file=sys.stderr)
         return 1
 
-    proc = subprocess.run(
-        ["cargo", "metadata", "--format-version", "1", "--offline"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        print(f"ERROR: cargo metadata failed:\n{proc.stderr}", file=sys.stderr)
+    metadata = _load_cargo_metadata(root)
+    if metadata is None:
         return 1
 
-    metadata = json.loads(proc.stdout)
     errors = check_cargo_metadata(metadata)
+    fuzz_manifest = root / "fuzz" / "Cargo.toml"
+    if fuzz_manifest.is_file():
+        fuzz_meta = _load_cargo_metadata(root, fuzz_manifest)
+        if fuzz_meta is None:
+            return 1
+        errors.extend(check_cargo_metadata(fuzz_meta, allow_path_members=True))
+
     if errors:
         print("ERROR: Cargo dependency/license violation(s):", file=sys.stderr)
         for err in errors:

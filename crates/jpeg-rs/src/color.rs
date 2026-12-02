@@ -934,8 +934,16 @@ mod tests {
         let mut dst = vec![99u16; 4];
         upsample_h2v2_fancy_row_u16(&[], &[], &mut dst);
         upsample_h2v1_fancy_row_u16(&[], &mut dst);
+        upsample_h2v2_fancy_row_u16(&[100], &[100], &mut dst[..1]);
+        assert_eq!(dst[0], 100);
+        upsample_h2v2_fancy_row_u16(&[100, 120], &[100, 120], &mut dst[..1]);
+        assert_eq!(dst[0], 100);
         upsample_h2v2_fancy_row_u16(&[100], &[100], &mut dst[..2]);
         assert_eq!(&dst[..2], &[100, 100]);
+        upsample_h2v1_fancy_row_u16(&[123], &mut dst[..1]);
+        assert_eq!(dst[0], 123);
+        upsample_h2v1_fancy_row_u16(&[123, 145], &mut dst[..1]);
+        assert_eq!(dst[0], 123);
         upsample_h2v1_fancy_row_u16(&[123], &mut dst[..2]);
         assert_eq!(&dst[..2], &[123, 123]);
 
@@ -947,14 +955,93 @@ mod tests {
         upsample_h2v1_fancy_row_u16(&[10, 20, 30], &mut even_dst);
         assert_eq!(even_dst[5], 30);
         assert!(raw_mcu_buffer_len(usize::MAX, 1, 2, 2).is_none());
+        assert!(raw_mcu_buffer_len(usize::MAX, usize::MAX, 1, 1).is_none());
         assert!(raw_mcu_buffer_len(2, usize::MAX, 2, 2).is_none());
+        assert!(raw_mcu_buffer_len(4, 4, 0, 2).is_none());
+        assert!(raw_mcu_buffer_len(4, 4, 2, 0).is_none());
+        assert!(raw_mcu_buffer_len(4, 4, 255, 255).is_some());
         assert!(validate_plane_packed(usize::MAX, true, 0, 3, "overflow").is_err());
+        assert!(validate_plane_packed(4, false, 12, 3, "mismatch").is_err());
+        assert!(validate_plane_packed(4, true, 10, 3, "mismatch").is_err());
+        assert!(validate_plane_packed(4, true, 12, 3, "ok").is_ok());
 
         let p8 = [10u8, 20, 30, 40];
         let u8_id = upsample_plane_u8(&p8, 2, 2, 2, 2, 1, 1, 1, 1, true).unwrap();
-        assert!(matches!(u8_id, Cow::Borrowed(_)));
+        assert_eq!(u8_id.as_ptr(), p8.as_ptr());
+        assert_eq!(
+            upsample_plane_u8(&[10u8], 1, 1, 1, 1, 1, 1, 2, 2, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            upsample_plane_u8(&[10u8], 1, 1, 1, 1, 2, 1, 2, 2, false)
+                .unwrap()
+                .len(),
+            1
+        );
         let p16 = [100u16, 200, 300, 400];
         let u16_id = upsample_plane_u16(&p16, 2, 2, 2, 2, 1, 1, 1, 1, true).unwrap();
-        assert!(matches!(u16_id, Cow::Borrowed(_)));
+        assert_eq!(u16_id.as_ptr(), p16.as_ptr());
+        assert_eq!(
+            upsample_plane_u16(&[10u16], 1, 1, 1, 1, 1, 1, 2, 2, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            upsample_plane_u16(&[10u16], 1, 1, 1, 1, 2, 1, 2, 2, false)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        assert!(unpack_raw_mcu_to_planes::<u8>(&[], 4, 4, 0, 1).is_err());
+        assert!(unpack_raw_mcu_to_planes::<u8>(&[0u8; 3], 4, 4, 2, 2).is_err());
+        assert_eq!(
+            unpack_raw_mcu_to_planes::<u8>(&[], 0, 4, 2, 2)
+                .unwrap()
+                .map(|v| v.len()),
+            [0, 0, 0]
+        );
+        assert!(pack_planes_to_raw_mcu::<u8>(&[], &[], &[], usize::MAX, 2, 2, 2).is_err());
+        assert!(pack_planes_to_raw_mcu::<u8>(&[0u8; 2], &[0u8; 1], &[0u8; 1], 2, 2, 2, 2).is_err());
+        assert!(pack_planes_to_raw_mcu::<u8>(&[0u8; 4], &[0u8; 2], &[0u8; 1], 2, 2, 2, 2).is_err());
+        assert!(pack_planes_to_raw_mcu::<u8>(&[0u8; 4], &[0u8; 1], &[0u8; 2], 2, 2, 2, 2).is_err());
+        assert!(
+            pack_planes_to_raw_mcu::<u8>(&[], &[], &[], 0, 4, 2, 2)
+                .unwrap()
+                .is_empty()
+        );
+
+        assert!(unpack_raw_mcu_to_planes::<u16>(&[], 4, 4, 0, 1).is_err());
+        assert!(unpack_raw_mcu_to_planes::<u16>(&[0u16; 3], 4, 4, 2, 2).is_err());
+        assert_eq!(
+            unpack_raw_mcu_to_planes::<u16>(&[], 0, 4, 2, 2)
+                .unwrap()
+                .map(|v| v.len()),
+            [0, 0, 0]
+        );
+        assert!(pack_planes_to_raw_mcu::<u16>(&[], &[], &[], usize::MAX, 2, 2, 2).is_err());
+        assert!(
+            pack_planes_to_raw_mcu::<u16>(&[0u16; 2], &[0u16; 1], &[0u16; 1], 2, 2, 2, 2).is_err()
+        );
+        assert!(
+            pack_planes_to_raw_mcu::<u16>(&[0u16; 4], &[0u16; 2], &[0u16; 1], 2, 2, 2, 2).is_err()
+        );
+        assert!(
+            pack_planes_to_raw_mcu::<u16>(&[0u16; 4], &[0u16; 1], &[0u16; 2], 2, 2, 2, 2).is_err()
+        );
+        assert!(
+            pack_planes_to_raw_mcu::<u16>(&[], &[], &[], 0, 4, 2, 2)
+                .unwrap()
+                .is_empty()
+        );
+        let packed_u16 =
+            pack_planes_to_raw_mcu::<u16>(&[1, 2, 3, 4], &[5], &[6], 2, 2, 2, 2).unwrap();
+        assert_eq!(
+            unpack_raw_mcu_to_planes::<u16>(&packed_u16, 2, 2, 2, 2).unwrap(),
+            [vec![1, 2, 3, 4], vec![5], vec![6]]
+        );
     }
 }
